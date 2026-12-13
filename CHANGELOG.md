@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Assemble all IDR slices before loop filtering, reference insertion and display. Reject duplicate or missing tiles and out-of-order slices.
 - Keep inactive entries in both explicit reference lists for future pictures. This preserves the previous anchor across a 16-picture sub-GOP while releasing pictures absent from both lists.
 - Honour constrained intra prediction in IDR slices when an adjacent block uses intra block copy. Apply the same rule to luma, chroma and Hadamard padding.
 - Check coding order and constrained intra prediction before sampling neighbouring blocks for the Hadamard filter. Replicate unavailable borders from the current block.

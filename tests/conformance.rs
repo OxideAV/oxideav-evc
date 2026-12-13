@@ -86,9 +86,9 @@ struct OutPic {
 }
 
 /// Decode a whole length-prefixed elementary stream, returning the
-/// output pictures in emission order. NALs are fed one per packet; the
-/// queue is drained at every IDR boundary (a coded-video-sequence flush)
-/// and at end of stream, so display order is respected inside each CVS.
+/// output pictures in emission order. Feed one NAL per packet. Drain
+/// completed pictures before each IDR slice, but only flush at end of
+/// stream because consecutive IDR NALs can belong to the same picture.
 fn decode_stream(bytes: &[u8], out: &mut Vec<OutPic>) -> Result<(), String> {
     let nals = iter_length_prefixed(bytes).map_err(|e| format!("framing: {e}"))?;
     let mut dec = EvcDecoder::new();
@@ -96,7 +96,6 @@ fn decode_stream(bytes: &[u8], out: &mut Vec<OutPic>) -> Result<(), String> {
     let mut any_vcl = false;
     for nal in &nals {
         if nal.header.nal_unit_type == NalUnitType::Idr && any_vcl {
-            dec.flush().map_err(|e| format!("flush: {e}"))?;
             drain(&mut dec, out)?;
         }
         if nal.header.nal_unit_type.is_vcl() {

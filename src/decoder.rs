@@ -164,7 +164,7 @@ pub struct EvcDecoder {
     codec_id: CodecId,
     sps: Option<Sps>,
     pps: Option<Pps>,
-    pending_pts: Option<i64>,
+    pending_idr: Option<Box<crate::PendingIdr>>,
     /// Frames waiting to be emitted, sorted by ascending POC.
     out: VecDeque<VideoFrame>,
     /// The output shape of each queued frame (parallel to `out`).
@@ -265,7 +265,7 @@ impl EvcDecoder {
             codec_id: CodecId::new(CODEC_ID_STR),
             sps: None,
             pps: None,
-            pending_pts: None,
+            pending_idr: None,
             out: VecDeque::new(),
             out_shapes: VecDeque::new(),
             shown_shape: None,
@@ -438,6 +438,18 @@ impl Decoder for EvcDecoder {
         let nals = iter_length_prefixed(&packet.data)
             .map_err(|e| Error::invalid(format!("evc decoder: NAL framing: {e}")))?;
         for nal in nals {
+            if self.pending_idr.is_some() {
+                if nal.header.nal_unit_type.is_parameter_set() {
+                    self.pending_idr = None;
+                    return Err(Error::unsupported(
+                        "evc decoder: parameter sets between IDR slices",
+                    ));
+                }
+                if nal.header.nal_unit_type == NalUnitType::NonIdr {
+                    self.pending_idr = None;
+                    return Err(Error::invalid("evc decoder: interrupted IDR picture"));
+                }
+            }
             match nal.header.nal_unit_type {
                 NalUnitType::Sps => {
                     let sps = sps::parse(nal.rbsp())
@@ -466,6 +478,17 @@ impl Decoder for EvcDecoder {
                     // the ALF slice block (per-CTU map + APS ids now
                     // route on IDR pictures too) and the deblocking
                     // controls (`slice_deblocking_filter_flag` honoured).
+                    let Some((picture, pts)) = crate::decode_idr_slice_part(
+                        &sps,
+                        &pps,
+                        nal.rbsp(),
+                        &mut self.pending_idr,
+                        nal.header.nuh_temporal_id,
+                        packet.pts,
+                    )?
+                    else {
+                        continue;
+                    };
                     let crate::IdrDecodeResult {
                         mut pic,
                         stats,
@@ -476,7 +499,7 @@ impl Decoder for EvcDecoder {
                         alf_chroma_aps_id,
                         alf_chroma2_aps_id,
                         layout,
-                    } = crate::decode_idr_slice_full(&sps, &pps, nal.rbsp())?;
+                    } = picture;
                     // §8.3.1: IDR resets POC to 0, flushes the DPB.
                     self.dpb_flush();
                     self.cvs += 1;
@@ -512,7 +535,7 @@ impl Decoder for EvcDecoder {
                     let entry = DpbEntry {
                         pic,
                         poc: 0,
-                        pts: packet.pts,
+                        pts,
                         used_for_reference: true,
                         temporal_id: nal.header.nuh_temporal_id,
                         output_emitted: false,
@@ -644,7 +667,6 @@ impl Decoder for EvcDecoder {
                 }
             }
         }
-        self.pending_pts = packet.pts;
         Ok(())
     }
 
@@ -689,6 +711,11 @@ impl Decoder for EvcDecoder {
     }
 
     fn flush(&mut self) -> Result<()> {
+        if self.pending_idr.take().is_some() {
+            return Err(Error::invalid(
+                "evc decoder: incomplete IDR picture on flush",
+            ));
+        }
         // Round-10 drain: every DPB entry that hasn't yet been pushed
         // to the output queue is emitted now, in ascending POC order.
         // Pictures already in `out` (the typical case for low-delay GOPs

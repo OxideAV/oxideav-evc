@@ -500,18 +500,80 @@ pub struct IdrDecodeResult {
     pub layout: tiles::PicTileLayout,
 }
 
-/// Full-header IDR decode: the §7.3.4 slice-header parse (tile fields,
-/// ALF block, deblocking controls — superseding the round-3 minimal
-/// parse that ignored them), the §7.4.5 tile plumbing, and the
-/// §7.3.8.1 (possibly multi-tile) pixel walk. `slice_deblocking_filter_flag`
-/// and the §8.8.3 alpha/beta offsets are honoured on the IDR path.
+/// Decode an IDR picture contained in a single slice. Use the packet
+/// decoder for pictures spanning multiple slices.
 #[doc(hidden)]
 pub fn decode_idr_slice_full(
     sps: &sps::Sps,
     pps: &pps::Pps,
     slice_nal_rbsp: &[u8],
 ) -> oxideav_core::Result<IdrDecodeResult> {
+    decode_idr_slice_part(sps, pps, slice_nal_rbsp, &mut None, 0, None)?
+        .map(|(picture, _)| picture)
+        .ok_or_else(|| oxideav_core::Error::invalid("evc decoder: incomplete IDR picture"))
+}
+
+/// One IDR picture can span multiple NAL units and packets. Keep the
+/// reconstruction and tile coverage, never the source packets.
+pub(crate) struct PendingIdr {
+    surface: slice_data::IdrSurface,
+    seen: Vec<bool>,
+    remaining: usize,
+    previous: slice_header::SliceHeader,
+    temporal_id: u8,
+    pts: Option<i64>,
+}
+
+impl PendingIdr {
+    fn check_next(
+        &self,
+        h: &slice_header::SliceHeader,
+        temporal_id: u8,
+    ) -> oxideav_core::Result<()> {
+        use oxideav_core::Error;
+        let prev = &self.previous;
+        // §7.4.5 orders slices by first_tile_id, including arbitrary sets.
+        if h.first_tile_id <= prev.first_tile_id
+            || h.slice_pic_parameter_set_id != prev.slice_pic_parameter_set_id
+            || h.no_output_of_prior_pics_flag != prev.no_output_of_prior_pics_flag
+            || temporal_id != self.temporal_id
+        {
+            return Err(Error::invalid(
+                "evc decoder: inconsistent or out-of-order IDR slices",
+            ));
+        }
+        // Per-tile QP and ALF maps are decoded separately. The final
+        // filter pass currently accepts one set of picture-wide controls.
+        if h.slice_deblocking_filter_flag != prev.slice_deblocking_filter_flag
+            || (h.slice_deblocking_filter_flag
+                && (h.slice_alpha_offset != prev.slice_alpha_offset
+                    || h.slice_beta_offset != prev.slice_beta_offset
+                    || h.slice_cb_qp_offset != prev.slice_cb_qp_offset
+                    || h.slice_cr_qp_offset != prev.slice_cr_qp_offset))
+            || h.slice_alf_enabled_flag != prev.slice_alf_enabled_flag
+            || h.slice_alf_chroma_idc != prev.slice_alf_chroma_idc
+            || h.slice_alf_luma_aps_id != prev.slice_alf_luma_aps_id
+            || h.slice_alf_chroma_aps_id != prev.slice_alf_chroma_aps_id
+            || h.slice_alf_chroma2_aps_id != prev.slice_alf_chroma2_aps_id
+        {
+            return Err(Error::unsupported(
+                "evc decoder: different loop filter settings across IDR slices",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn decode_idr_slice_part(
+    sps: &sps::Sps,
+    pps: &pps::Pps,
+    slice_nal_rbsp: &[u8],
+    pending: &mut Option<Box<PendingIdr>>,
+    temporal_id: u8,
+    pts: Option<i64>,
+) -> oxideav_core::Result<Option<(IdrDecodeResult, Option<i64>)>> {
     use oxideav_core::Error;
+    let previous = pending.take();
     let ctx = slice_header::SliceParseContext {
         single_tile_in_pic_flag: pps.single_tile_in_pic_flag,
         arbitrary_slice_present_flag: pps.arbitrary_slice_present_flag,
@@ -596,7 +658,24 @@ pub fn decode_idr_slice_full(
         log2_max_ibc_cand_size,
         sps_htdf_flag: sps.sps_htdf_flag,
     };
-    let (pic, stats) = slice_data::decode_idr_tiled_with_constraints(
+    let (surface, mut seen, mut remaining, pts) = if let Some(prev) = previous {
+        prev.check_next(&header, temporal_id)?;
+        (Some(prev.surface), prev.seen, prev.remaining, prev.pts)
+    } else {
+        let tiles = pps.num_tiles_in_pic() as usize;
+        (None, vec![false; tiles], tiles, pts)
+    };
+    for segment in &plumbing.order.segments {
+        let tile = seen
+            .get_mut(segment.tile_idx as usize)
+            .ok_or_else(|| Error::invalid("evc decoder: IDR tile outside picture"))?;
+        if *tile {
+            return Err(Error::invalid("evc decoder: duplicate IDR tile"));
+        }
+        *tile = true;
+        remaining -= 1;
+    }
+    let surface = slice_data::decode_idr_tiles(
         slice_data_bytes,
         walk,
         decode,
@@ -604,18 +683,34 @@ pub fn decode_idr_slice_full(
         &subset_ranges,
         &plumbing.layout,
         pps.constrained_intra_pred_flag,
+        surface,
     )?;
-    Ok(IdrDecodeResult {
-        pic,
-        stats,
-        luma_alf_enabled: header.slice_alf_enabled_flag,
-        chroma_cb_enabled: header.slice_chroma_alf_enabled_flag,
-        chroma_cr_enabled: header.slice_chroma2_alf_enabled_flag,
-        alf_luma_aps_id: header.slice_alf_luma_aps_id,
-        alf_chroma_aps_id: header.slice_alf_chroma_aps_id,
-        alf_chroma2_aps_id: header.slice_alf_chroma2_aps_id,
-        layout: plumbing.layout,
-    })
+    if remaining != 0 {
+        *pending = Some(Box::new(PendingIdr {
+            surface,
+            seen,
+            remaining,
+            previous: header,
+            temporal_id,
+            pts,
+        }));
+        return Ok(None);
+    }
+    let (pic, stats) = slice_data::finish_idr(surface, walk, decode)?;
+    Ok(Some((
+        IdrDecodeResult {
+            pic,
+            stats,
+            luma_alf_enabled: header.slice_alf_enabled_flag,
+            chroma_cb_enabled: header.slice_chroma_alf_enabled_flag,
+            chroma_cr_enabled: header.slice_chroma2_alf_enabled_flag,
+            alf_luma_aps_id: header.slice_alf_luma_aps_id,
+            alf_chroma_aps_id: header.slice_alf_chroma_aps_id,
+            alf_chroma2_aps_id: header.slice_alf_chroma2_aps_id,
+            layout: plumbing.layout,
+        },
+        pts,
+    )))
 }
 
 /// Helper for [`decode_idr_slice`]: parse the Baseline IDR slice header
@@ -2184,6 +2279,19 @@ mod tests {
         enc.finish()
     }
 
+    fn tile_nal(nut: u8, rbsp: &[u8]) -> Vec<u8> {
+        let nut_plus1: u16 = (nut as u16) + 1;
+        let mut hdr_word: u16 = 0;
+        hdr_word |= (nut_plus1 & 0x3F) << 9;
+        let hdr = [(hdr_word >> 8) as u8, (hdr_word & 0xFF) as u8];
+        let nal_len = (hdr.len() + rbsp.len()) as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(&nal_len.to_be_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(rbsp);
+        out
+    }
+
     /// Round 416 — the full two-tile NAL bitstream (SPS, a 2×1-tile
     /// PPS, a both-tiles IDR and a both-tiles skip-P) plus the two IDR
     /// tile subsets for stitch controls.
@@ -2248,24 +2356,126 @@ mod tests {
         p_rbsp.extend_from_slice(&p_subset_a);
         p_rbsp.extend_from_slice(&p_subset_b);
 
-        fn nal_envelope(nut: u8, rbsp: &[u8]) -> Vec<u8> {
-            let nut_plus1: u16 = (nut as u16) + 1;
-            let mut hdr_word: u16 = 0;
-            hdr_word |= (nut_plus1 & 0x3F) << 9;
-            let hdr = [(hdr_word >> 8) as u8, (hdr_word & 0xFF) as u8];
-            let nal_len = (hdr.len() + rbsp.len()) as u32;
-            let mut out = Vec::new();
-            out.extend_from_slice(&nal_len.to_be_bytes());
-            out.extend_from_slice(&hdr);
-            out.extend_from_slice(rbsp);
-            out
-        }
         let mut bs = Vec::new();
-        bs.extend_from_slice(&nal_envelope(24, &sps_rbsp)); // SPS
-        bs.extend_from_slice(&nal_envelope(25, &pps_rbsp)); // PPS
-        bs.extend_from_slice(&nal_envelope(1, &idr_rbsp)); // IDR
-        bs.extend_from_slice(&nal_envelope(0, &p_rbsp)); // NonIDR
+        bs.extend_from_slice(&tile_nal(24, &sps_rbsp)); // SPS
+        bs.extend_from_slice(&tile_nal(25, &pps_rbsp)); // PPS
+        bs.extend_from_slice(&tile_nal(1, &idr_rbsp)); // IDR
+        bs.extend_from_slice(&tile_nal(0, &p_rbsp)); // NonIDR
         (bs, subset_a, subset_b)
+    }
+
+    /// Encode the same two-tile IDR in two slices, each with one tile.
+    fn split_tile_packets() -> [Vec<u8>; 4] {
+        let (whole, a, b) = build_two_tile_bitstream();
+        let nals = nal::iter_length_prefixed(&whole).unwrap();
+        let idr = |tile: u32, subset: &[u8]| {
+            let mut h = BitEmitter::new();
+            h.ue(0); // slice_pps_id
+            h.u(1, 1); // single_tile_in_slice_flag
+            h.u(1, tile);
+            h.ue(2); // I
+            h.u(1, 0); // no_output_of_prior_pics_flag
+            h.u(1, 0); // deblock
+            h.u(6, 51);
+            h.ue(0);
+            h.ue(0);
+            while !h.bit_position().is_multiple_of(8) {
+                h.u(1, 0);
+            }
+            let mut rbsp = h.into_bytes();
+            rbsp.extend_from_slice(subset);
+            tile_nal(1, &rbsp)
+        };
+        [
+            [tile_nal(24, nals[0].rbsp()), tile_nal(25, nals[1].rbsp())].concat(),
+            idr(0, &a),
+            idr(1, &b),
+            tile_nal(0, nals[3].rbsp()),
+        ]
+    }
+
+    #[test]
+    fn split_idr_matches_whole_picture_and_feeds_the_next_reference() {
+        use oxideav_core::{Decoder, Error, Frame, Packet, TimeBase};
+        let (whole, _, _) = build_two_tile_bitstream();
+        let mut reference = decoder::EvcDecoder::new();
+        reference
+            .send_packet(&Packet::new(0, TimeBase::MILLIS, whole))
+            .unwrap();
+        let Frame::Video(expected) = reference.receive_frame().unwrap() else {
+            panic!("expected IDR")
+        };
+        for combined in [false, true] {
+            let mut decoder = decoder::EvcDecoder::new();
+            let packets = split_tile_packets();
+            if combined {
+                decoder
+                    .send_packet(&Packet::new(0, TimeBase::MILLIS, packets.concat()).with_pts(1))
+                    .unwrap();
+            } else {
+                for (n, bytes) in packets.into_iter().enumerate() {
+                    decoder
+                        .send_packet(&Packet::new(0, TimeBase::MILLIS, bytes).with_pts(n as i64))
+                        .unwrap();
+                    if n < 2 {
+                        assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+                    }
+                }
+            }
+            decoder.flush().unwrap();
+            for pts in [1, if combined { 1 } else { 3 }] {
+                let Frame::Video(pic) = decoder.receive_frame().unwrap() else {
+                    panic!("expected video")
+                };
+                assert_eq!(pic.pts, Some(pts));
+                assert_eq!(pic.planes.len(), 3);
+                for (a, b) in pic.planes.iter().zip(&expected.planes) {
+                    assert_eq!(a.data, b.data);
+                }
+            }
+            assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+        }
+    }
+
+    #[test]
+    fn consecutive_split_idrs_emit_distinct_pictures_in_order() {
+        use oxideav_core::{Decoder, Error, Frame, Packet, TimeBase};
+        let [params, left, right, _] = split_tile_packets();
+        let mut decoder = decoder::EvcDecoder::new();
+        decoder
+            .send_packet(&Packet::new(0, TimeBase::MILLIS, params))
+            .unwrap();
+        for pts in [42, 84] {
+            let data = [left.as_slice(), right.as_slice()].concat();
+            decoder
+                .send_packet(&Packet::new(0, TimeBase::MILLIS, data).with_pts(pts))
+                .unwrap();
+        }
+        decoder.flush().unwrap();
+        for pts in [42, 84] {
+            let Frame::Video(pic) = decoder.receive_frame().unwrap() else {
+                panic!("expected IDR")
+            };
+            assert_eq!(pic.pts, Some(pts));
+        }
+        assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+    }
+
+    #[test]
+    fn incomplete_repeated_and_out_of_order_idr_tiles_never_emit_a_partial_picture() {
+        use oxideav_core::{Decoder, Error, Packet, TimeBase};
+        let packets = split_tile_packets();
+        for (first, next) in [(1, None), (1, Some(1)), (2, Some(1)), (1, Some(3))] {
+            let mut decoder = decoder::EvcDecoder::new();
+            let packet = |n: usize| Packet::new(0, TimeBase::MILLIS, packets[n].clone());
+            decoder.send_packet(&packet(0)).unwrap();
+            decoder.send_packet(&packet(first)).unwrap();
+            match next {
+                Some(index) => assert!(decoder.send_packet(&packet(index)).is_err()),
+                None => assert!(decoder.flush().is_err()),
+            }
+            assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+        }
     }
 
     /// Round 416 — end-to-end **multi-tile** decode through the

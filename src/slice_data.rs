@@ -2024,6 +2024,38 @@ pub(crate) fn decode_idr_tiled_with_constraints(
     layout: &crate::tiles::PicTileLayout,
     constrained_intra: bool,
 ) -> Result<(YuvPicture, SliceDecodeStats)> {
+    let surface = decode_idr_tiles(
+        rbsp,
+        walk,
+        decode,
+        order,
+        subset_ranges,
+        layout,
+        constrained_intra,
+        None,
+    )?;
+    finish_idr(surface, walk, decode)
+}
+
+/// Picture-wide working state for slices that own disjoint sets of tiles.
+/// The CABAC engine and QP predictor restart at every tile.
+pub(crate) struct IdrSurface {
+    pic: YuvPicture,
+    stats: SliceDecodeStats,
+    side_info: SideInfoGrid,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_idr_tiles(
+    rbsp: &[u8],
+    walk: SliceWalkInputs,
+    decode: SliceDecodeInputs,
+    order: &SliceTileWalkOrder,
+    subset_ranges: &[core::ops::Range<usize>],
+    layout: &crate::tiles::PicTileLayout,
+    constrained_intra: bool,
+    previous: Option<IdrSurface>,
+) -> Result<IdrSurface> {
     if walk.ctb_log2_size_y < 5 || walk.ctb_log2_size_y > 7 {
         return Err(Error::invalid(format!(
             "evc decode: CtbLog2SizeY {} out of Baseline range [5, 7]",
@@ -2055,24 +2087,37 @@ pub(crate) fn decode_idr_tiled_with_constraints(
             order.segments.len()
         )));
     }
-    let mut pic = YuvPicture::new(
-        walk.pic_width,
-        walk.pic_height,
-        walk.chroma_format_idc,
-        decode.bit_depth_luma,
-    )?;
-    let mut stats = SliceDecodeStats {
-        alf_ctb_map: crate::alf::AlfCtbMap::new(
+    let IdrSurface {
+        mut pic,
+        mut stats,
+        mut side_info,
+    } = if let Some(surface) = previous {
+        surface
+    } else {
+        let pic = YuvPicture::new(
             walk.pic_width,
             walk.pic_height,
-            walk.ctb_log2_size_y,
-        ),
-        ..Default::default()
+            walk.chroma_format_idc,
+            decode.bit_depth_luma,
+        )?;
+        let stats = SliceDecodeStats {
+            alf_ctb_map: crate::alf::AlfCtbMap::new(
+                walk.pic_width,
+                walk.pic_height,
+                walk.ctb_log2_size_y,
+            ),
+            ..Default::default()
+        };
+        let mut side_info = SideInfoGrid::new(walk.pic_width, walk.pic_height);
+        // §8.8.2/§8.8.3: tile-boundary edges are exempt from deblocking
+        // when loop_filter_across_tiles_enabled_flag == 0.
+        side_info.tile_bounds = crate::tiles::TileBounds::for_loop_filters(layout);
+        IdrSurface {
+            pic,
+            stats,
+            side_info,
+        }
     };
-    let mut side_info = SideInfoGrid::new(walk.pic_width, walk.pic_height);
-    // §8.8.2/§8.8.3: tile-boundary edges are exempt from deblocking
-    // when loop_filter_across_tiles_enabled_flag == 0.
-    side_info.tile_bounds = crate::tiles::TileBounds::for_loop_filters(layout);
     let n_pic_ctus = walk
         .pic_width_in_ctus()
         .checked_mul(walk.pic_height_in_ctus())
@@ -2181,10 +2226,26 @@ pub(crate) fn decode_idr_tiled_with_constraints(
             ));
         }
     }
-    // The walk is over — the retained grid serves whole-picture
-    // consumers (deblock below, ALF/ColPic later), none of which are
-    // scoped to one tile.
     side_info.cur_tile = None;
+    Ok(IdrSurface {
+        pic,
+        stats,
+        side_info,
+    })
+}
+
+/// §8.8 deblocks the reconstructed picture after all slices have supplied
+/// their samples and per-CU side information.
+pub(crate) fn finish_idr(
+    surface: IdrSurface,
+    walk: SliceWalkInputs,
+    decode: SliceDecodeInputs,
+) -> Result<(YuvPicture, SliceDecodeStats)> {
+    let IdrSurface {
+        mut pic,
+        mut stats,
+        side_info,
+    } = surface;
     if decode.enable_deblock {
         if decode.sps_addb_flag {
             // §8.8.3 advanced deblocking.
