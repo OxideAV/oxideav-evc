@@ -4688,6 +4688,51 @@ struct AffineCuMotion {
     motion_model_idc: u32,
 }
 
+impl AffineCuMotion {
+    /// Both lists use the same subblock centres (§8.5.3.8). Derive the
+    /// grid from both active models before evaluating either field.
+    fn from_control_points(
+        width: u32,
+        height: u32,
+        num_cp: u32,
+        chroma_format: u32,
+        lists: [Option<(u32, [MotionVector; 3])>; 2],
+    ) -> Result<Self> {
+        use crate::affine::{
+            affine_center_mv, affine_model_params, affine_subblock_size, field_for_geometry,
+        };
+        let (sub_w, sub_h) = match chroma_format {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        let models =
+            lists.map(|list| list.map(|(_, cp)| affine_model_params(width, height, num_cp, &cp)));
+        let active = models[0]
+            .or(models[1])
+            .ok_or_else(|| Error::invalid("evc affine: no active prediction list"))?;
+        let geom = affine_subblock_size(
+            width,
+            height,
+            models.map(|model| model.is_some()),
+            models.map(|model| model.unwrap_or(active)),
+        );
+        let [l0, l1] = [0, 1].map(|i| {
+            let (ref_idx, cp) = lists[i]?;
+            Some(AffineListMotion {
+                ref_idx,
+                field: field_for_geometry(models[i]?, geom, sub_w, sub_h),
+                center: affine_center_mv(width, height, num_cp, &cp),
+            })
+        });
+        Ok(Self {
+            l0,
+            l1,
+            motion_model_idc: num_cp - 1,
+        })
+    }
+}
+
 /// The resolved per-CU motion: translational (single MV pair, the
 /// Baseline shape) or affine (per-subblock fields).
 enum CuMotion {
@@ -5024,40 +5069,23 @@ fn admvp_affine_merge_motion(
         .ok_or_else(|| {
             Error::invalid("evc admvp affine-merge: affine_merge_idx past candidate list")
         })?;
-    let (sub_w_c, sub_h_c) = match inputs.walk.chroma_format_idc {
-        1 => (2, 2),
-        2 => (2, 1),
-        _ => (1, 1),
+    let active = |lm: crate::affine_cand::AffineListMv| {
+        (lm.pred_flag && lm.ref_idx >= 0).then_some((lm.ref_idx as u32, lm.cp_mv))
     };
-    let num_cp = cand.num_cp_mv();
-    let derive_list = |lm: crate::affine_cand::AffineListMv| -> Option<AffineListMotion> {
-        if !lm.pred_flag || lm.ref_idx < 0 {
-            return None;
-        }
-        Some(AffineListMotion {
-            ref_idx: lm.ref_idx as u32,
-            field: crate::affine::affine_subblock_mvs(
-                n_cb_w, n_cb_h, num_cp, &lm.cp_mv, sub_w_c, sub_h_c,
-            ),
-            center: crate::affine::affine_center_mv(n_cb_w, n_cb_h, num_cp, &lm.cp_mv),
-        })
-    };
-    let l0 = derive_list(cand.l0);
-    let l1 = if inputs.slice_is_b {
-        derive_list(cand.l1)
-    } else {
-        None
-    };
-    if l0.is_none() && l1.is_none() {
-        return Err(Error::invalid(
-            "evc admvp affine-merge: selected candidate has no active list",
-        ));
-    }
-    Ok(AffineCuMotion {
-        l0,
-        l1,
-        motion_model_idc: cand.motion_model_idc,
-    })
+    AffineCuMotion::from_control_points(
+        n_cb_w,
+        n_cb_h,
+        cand.num_cp_mv(),
+        inputs.walk.chroma_format_idc,
+        [
+            active(cand.l0),
+            if inputs.slice_is_b {
+                active(cand.l1)
+            } else {
+                None
+            },
+        ],
+    )
 }
 
 /// §8.5.3.5/.6 + §8.5.3.1 — resolve an explicit-affine CU's motion: per
@@ -5079,17 +5107,10 @@ fn admvp_affine_amvp_motion(
     n_cb_h: u32,
 ) -> Result<AffineCuMotion> {
     let num_cp_mv = aff.num_cp_mv();
-    let (sub_w_c, sub_h_c) = match inputs.walk.chroma_format_idc {
-        1 => (2, 2),
-        2 => (2, 1),
-        _ => (1, 1),
-    };
     let pos = crate::affine_cand::affine_merge_nb_positions(x0 as i32, y0 as i32, n_cb_w, n_cb_h);
     let ctb_size = 1i32 << inputs.walk.ctb_log2_size_y;
 
-    let derive_list = |entry: &crate::inter_cu_syntax::ExplicitAffineList,
-                       list_x: u8|
-     -> Result<AffineListMotion> {
+    let derive_list = |entry: &crate::inter_cu_syntax::ExplicitAffineList, list_x: u8| {
         // §8.5.3.6 refIdx-matched corner resolution: corner 0 B2→B3→A2,
         // corner 1 B0→B1→C2, corner 2 A1→A0, corner 3 C1→C0; a corner is
         // available only when the neighbour uses list X with the same
@@ -5167,33 +5188,19 @@ fn admvp_affine_amvp_motion(
             &entry.mvd_cp,
             num_cp_mv,
         );
-        Ok(AffineListMotion {
-            ref_idx: entry.ref_idx,
-            field: crate::affine::affine_subblock_mvs(
-                n_cb_w, n_cb_h, num_cp_mv, &cp_mv, sub_w_c, sub_h_c,
-            ),
-            center: crate::affine::affine_center_mv(n_cb_w, n_cb_h, num_cp_mv, &cp_mv),
-        })
+        (entry.ref_idx, cp_mv)
     };
 
-    let l0 = match &aff.l0 {
-        Some(e) => Some(derive_list(e, 0)?),
-        None => None,
-    };
-    let l1 = match &aff.l1 {
-        Some(e) => Some(derive_list(e, 1)?),
-        None => None,
-    };
-    if l0.is_none() && l1.is_none() {
-        return Err(Error::invalid(
-            "evc explicit-affine: no active prediction list",
-        ));
-    }
-    Ok(AffineCuMotion {
-        l0,
-        l1,
-        motion_model_idc: num_cp_mv - 1,
-    })
+    AffineCuMotion::from_control_points(
+        n_cb_w,
+        n_cb_h,
+        num_cp_mv,
+        inputs.walk.chroma_format_idc,
+        [
+            aff.l0.as_ref().map(|e| derive_list(e, 0)),
+            aff.l1.as_ref().map(|e| derive_list(e, 1)),
+        ],
+    )
 }
 
 /// Build the §8.5.2.3.6 HMVP merge candidates for the current CU from the
@@ -15969,6 +15976,38 @@ mod tests {
     /// B-slice bi-pred inheritance: the store carries both lists' fields
     /// independently — an affine-merge CU inherits a per-list §8.5.3.3
     /// projection (distinct L0 / L1 models, distinct refIdx).
+    #[test]
+    fn affine_bipred_uses_one_grid_for_translation_and_zoom() {
+        // A translation alone needs one subblock. The other list varies
+        // across the CU and forces subdivision in both prediction fields.
+        let translation = [MotionVector { x: 8, y: 0 }; 3];
+        let zoom = [
+            MotionVector::default(),
+            MotionVector { x: 8, y: 0 },
+            MotionVector::default(),
+        ];
+        for (l0, l1) in [(zoom, translation), (translation, zoom)] {
+            let motion =
+                AffineCuMotion::from_control_points(16, 16, 2, 1, [Some((0, l0)), Some((1, l1))])
+                    .unwrap();
+            let f0 = &motion.l0.as_ref().unwrap().field;
+            let f1 = &motion.l1.as_ref().unwrap().field;
+            assert_eq!((f0.size_sb_x, f0.size_sb_y), (4, 4));
+            assert_eq!((f1.size_sb_x, f1.size_sb_y), (4, 4));
+            let mut grid = SideInfoGrid::new(16, 16);
+            stamp_affine_side_info(&mut grid, &motion, 0, 0, 16, 16, 0, 22);
+            for (field, cp) in [(f0, l0), (f1, l1)] {
+                assert_eq!(field.mvs.len(), 16);
+                assert_eq!(
+                    field.at(0, 0).luma == field.at(3, 3).luma,
+                    cp == translation
+                );
+            }
+            assert_eq!(grid.at(3, 3).ref_idx_l0, 0);
+            assert_eq!(grid.at(3, 3).ref_idx_l1, 1);
+        }
+    }
+
     #[test]
     fn round387_affine_merge_inherits_both_lists() {
         let mut grid = SideInfoGrid::new(64, 64);
