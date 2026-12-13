@@ -1,43 +1,14 @@
-//! EVC `slice_data()` walker (ISO/IEC 23094-1 §7.3.8).
+//! Parse and reconstruct EVC slices (ISO/IEC 23094-1 §7.3.8).
 //!
-//! Round-2 scope: drive the CABAC engine through every `ae(v)` syntax
-//! element of a Baseline-profile bitstream so that:
+//! [`walk_baseline_idr_slice`] collects syntax statistics without
+//! allocating a picture. For reconstruction, [`decode_baseline_idr_slice`]
+//! predicts intra blocks and adds the decoded residuals.
+//! [`decode_baseline_inter_slice`] also uses reference pictures and
+//! motion information supplied in [`InterDecodeInputs`].
 //!
-//! * every bin is consumed in spec-correct order (matching the syntax
-//!   tables in §7.3.8.1 through §7.3.8.7), and
-//! * the engine reaches the end of the slice cleanly via the
-//!   `end_of_tile_one_bit` terminate decision (§7.3.8.1).
-//!
-//! Pixel emission, transform/quant inversion, intra/inter prediction,
-//! deblocking, ALF, DRA — *all* deferred to round 3+. The walker just
-//! advances the CABAC state and surfaces the parsed values via callbacks
-//! so the test fixtures (and round-3 pixel pipeline) can observe them
-//! without paying for re-parsing.
-//!
-//! ## Profile constraints we exploit
-//!
-//! Baseline profile (Annex A.3.2) forces:
-//!
-//! * `sps_btt_flag == 0` (only quad-split via `split_cu_flag`),
-//! * `sps_suco_flag == 0`, `sps_admvp_flag == 0`, `sps_eipd_flag == 0`,
-//! * `sps_cm_init_flag == 0` → each context starts at (256, 0),
-//! * `sps_alf_flag == 0`, `sps_addb_flag == 0`, `sps_dquant_flag == 0`,
-//!   `sps_ats_flag == 0`, `sps_ibc_flag == 0`, `sps_dra_flag == 0`,
-//!   `sps_adcc_flag == 0` → run-length residual coding,
-//! * `single_tile_in_pic_flag == 1` (one tile per picture).
-//!
-//! For an IDR slice in Baseline, `slice_type == I` so `predModeConstraint`
-//! becomes `INTRA_IBC` at the CU split point and the subsequent
-//! `coding_unit()` is invoked twice — once for `DUAL_TREE_LUMA` and once
-//! for `DUAL_TREE_CHROMA` — per §7.3.8.3 lines 2789–2799.
-//!
-//! ## Surface
-//!
-//! [`walk_baseline_idr_slice`] takes the slice's RBSP, the active SPS/PPS
-//! state and a [`SliceWalkInputs`] descriptor; it returns the number of
-//! `coding_unit()` invocations parsed. The walker stops cleanly on the
-//! terminate decision, then verifies the bitstream is byte-aligned per
-//! §7.3.8.1 trailing logic.
+//! Each path starts at the byte-aligned slice payload after the header.
+//! Multi-tile callers use the corresponding `_tiled` entry points to
+//! start a separate arithmetic decoder for each tile.
 
 use oxideav_core::{Error, Result};
 
@@ -47,10 +18,8 @@ use crate::dequant::scale_and_inverse_transform;
 use crate::intra::IntraMode;
 use crate::picture::YuvPicture;
 
-/// Static SPS/PPS state that the walker needs to make
-/// per-syntax-element decisions. Only the fields actually consulted by
-/// the Baseline-profile path are surfaced; the rest are tracked
-/// implicitly (e.g. `sps_btt_flag = 0` is hard-wired in the walker).
+/// Picture geometry and syntax gates derived from the active parameter
+/// sets and slice header. Reconstruction also uses [`SliceDecodeInputs`].
 #[derive(Clone, Copy, Debug)]
 pub struct SliceWalkInputs {
     /// `pic_width_in_luma_samples` (§7.4.3.1).
@@ -10671,10 +10640,8 @@ mod tests {
     }
 
     /// IDR with `enable_deblock = true` runs the deblocking pass and
-    /// reports `deblock_edges > 0`. With all CUs intra (DC) and
-    /// `cbf_luma = 0`, every edge has bS = 0, so the picture is
-    /// unchanged — but the deblock loop still iterates every 4×4-grid
-    /// edge.
+    /// reports `deblock_edges > 0`. Uniform DC prediction with no
+    /// residual leaves no sample differences for the filter to smooth.
     #[test]
     fn idr_decode_with_deblock_enabled_no_op() {
         use crate::cabac::CabacEncoder;
@@ -10720,7 +10687,7 @@ mod tests {
         // plane × 2 planes × 2 directions = 480 chroma edges.
         // Total = 480 + 480 = 960.
         assert_eq!(stats.deblock_edges, 960);
-        // All intra + cbf=0 → bS=0 everywhere → no filtering.
+        // The uniform picture stays constant across every edge.
         assert!(pic.y.iter().all(|&v| v == 128));
         assert!(pic.cb.iter().all(|&v| v == 128));
         assert!(pic.cr.iter().all(|&v| v == 128));

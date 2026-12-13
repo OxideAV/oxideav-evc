@@ -1,79 +1,17 @@
 //! Pure-Rust **EVC** — MPEG-5 Essential Video Coding (ISO/IEC 23094-1).
 //!
-//! Round-10 status: a working **Baseline-profile IDR + P + B** decoder
-//! with residual coding (RLE + dequant + IDCT for nTbS up to 64),
-//! deblocking (§8.8.2 luma + chroma path), Main-profile CABAC init
-//! tables (Tables 40-90, §9.3.4.2 ctxInc helpers, eq. 1425/1426),
-//! full **reference-picture-list parsing** (§7.3.7 / §7.4.8) for
-//! non-IDR slices (`sps_rpl_flag = 1`), the **HMVP candidate list**
-//! (§8.5.2.7 / §8.5.2.4.4) wired through the inter pipeline, the
-//! round-9 **multi-ref DPB + POC reordering**, and the round-10
-//! **spatial-neighbour MV grid AMVP** (§8.5.2.4) +
-//! **LTRP RPL → DPB resolution** (§8.3.2 / §8.3.5) +
-//! **`flush()` drain** of the output queue.
+//! Use [`probe`] for stream metadata or [`register`] to install both
+//! codec factories. The encoder and decoder consume or produce
+//! length-prefixed NAL units.
 //!
-//! The crate decomposes into:
+//! The decoder is experimental. Some intra-only streams match the
+//! reference hashes. Other streams diverge during the first picture
+//! or in subsequent frames. The [ISO/IEC 23094-4 test results][iso]
+//! include instructions for reproducing both conformance runs.
 //!
-//! * [`bitreader`] — MSB-first bit reader (§9.2 helpers).
-//! * [`nal`] — 2-byte NAL header (§7.3.1.2) + length-prefixed framing.
-//! * [`sps`] / [`pps`] / [`aps`] — parameter-set parsers (§7.3.2.x).
-//! * [`slice_header`] — `slice_header()` parse (§7.3.4).
-//! * [`cabac`] — full CABAC parsing process (§9.3): arithmetic decoding
-//!   engine (regular + bypass + terminate) plus the FL / U / TR / EGk
-//!   binarization helpers. The Baseline `sps_cm_init_flag == 0` path uses
-//!   a single ctxTable=0 / ctxIdx=0 context.
-//! * [`cabac_init`] — Main-profile (`sps_cm_init_flag == 1`) initValue
-//!   tables (Tables 40-90 of §9.3.5) + the §9.3.2.2 init pipeline
-//!   ([`cabac_init::init_main_profile_contexts`]) + the §9.3.4.2 per-
-//!   syntax-element ctxInc helpers (`btt_split_flag`,
-//!   `last_sig_coeff_x/y_prefix`, `sig_coeff_flag`,
-//!   `coeff_abs_level_greaterA/B_flag`, etc.).
-//! * [`slice_data`] — `slice_data()` walker plus the round-3 IDR pixel
-//!   pipeline ([`slice_data::decode_baseline_idr_slice`]) **and** the
-//!   round-4 inter pipeline ([`slice_data::decode_baseline_inter_slice`]).
-//! * [`intra`] — intra prediction (§8.4.4) for the Baseline 5-mode set
-//!   (DC, HOR, VER, UL, UR; `sps_eipd_flag == 0` path).
-//! * [`inter`] — round-4 inter prediction (§8.5): MV resolution + 8-tap
-//!   luma + 4-tap chroma sub-pel interpolation (Tables 25 / 27 — Baseline
-//!   subset only) + AMVP candidate construction + default-weighted bipred.
-//! * [`transform`] — inverse DCT-II for nTbS ∈ {2, 4, 8, 16, 32, 64}
-//!   (eq. 1062-1076). The 64-point matrix is built from the closed-form
-//!   `M[m][n] = round(64·√2·cos(π·m·(2n+1)/128))` (m≥1, `M[0][n]`=64),
-//!   verified against every printed entry of eq. 1072 / 1074.
-//! * [`dequant`] — scaling + transform + final renorm (§8.7.2 / §8.7.3 /
-//!   §8.7.4) for the `sps_iqt_flag == 0` Baseline path.
-//! * [`picture`] — yuv420p 8-bit picture buffer + per-CU intra
-//!   reconstruct glue (§8.7.5).
-//! * [`decoder`] — registered decoder factory returning a working
-//!   `Decoder` for Baseline IDR + P/B bitstreams (8-bit 4:2:0, no
-//!   residuals, single reference).
-//! * [`rpl`] — round-8 `ref_pic_list_struct()` parser (§7.3.7 /
-//!   §7.4.8). Handles STRP + LTRP entries with the per-entry
-//!   `delta_poc_st` / `strp_entry_sign_flag` / `poc_lsb_lt` shape.
-//! * [`hmvp`] — round-8 history-based MV prediction (§8.5.2.7 LRU
-//!   update + §8.5.2.4.4 derive_default_mv walk). 23-entry list with
-//!   per-CTU-row reset.
+//! [iso]: https://github.com/OxideAV/oxideav-evc#isoiec-23094-4-conformance
 //!
-//! Round-8 deliberate omissions (pending follow-up rounds):
-//!
-//! * 10-bit support,
-//! * advanced deblocking (`sps_addb_flag = 1` — round-6 supports the
-//!   `sps_addb_flag = 0` baseline filter only, now for both luma and
-//!   chroma; addb is a Main-profile feature),
-//! * multi-reference DPB + reference list reordering (round 8 parses
-//!   the RPL and the slice-side `num_ref_idx_active_minus1[]`, but the
-//!   inter pipeline still keys off the previous picture only),
-//! * **Main-profile decode** — round 7 lands the CABAC infrastructure
-//!   (Tables 40-90 + ctxInc helpers); round 8 lands the RPL parse path
-//!   and the HMVP candidate list. The actual Main-profile syntax
-//!   decode (BTT / SUCO / ADMVP / EIPD / IBC / ATS / ADCC / ALF / DRA
-//!   / AMVR / MMVD / affine / DMVR) still bubbles up
-//!   `Error::Unsupported`.
-//!
-//! All section / clause numbers refer to **ISO/IEC 23094-1:2020(E)** at
-//! `docs/video/evc/ISO_IEC_23094-1-EVC-2020.pdf`. Every module is
-//! spec-only — clauses, equations, and table numbers cite the
-//! Recommendation directly.
+//! Clause, equation and table references refer to ISO/IEC 23094-1:2020(E).
 
 // Internal syntax/recon plumbing — kept `pub` so tests and fixture tooling
 // can drive each stage directly, but `#[doc(hidden)]` so the documented API
@@ -260,10 +198,7 @@ fn info_from_nal(nal_ref: &nal::NalRef<'_>) -> Option<EvcFileInfo> {
 /// across the rest of the RBSP. Returns the [`slice_data::SliceWalkStats`]
 /// once the engine terminates cleanly.
 ///
-/// **Round-2 scope**: Baseline-profile IDR slices only. Errors out on any
-/// SPS toolset combination not yet supported by the walker (see
-/// [`slice_data::walk_baseline_idr_slice`] for the constraint set).
-// Internal round-2 harness over hidden parser types — not a stable API.
+/// This syntax-only helper accepts a subset of Baseline IDR slices.
 #[doc(hidden)]
 pub fn walk_idr_slice(
     sps: &sps::Sps,
@@ -379,15 +314,8 @@ pub fn walk_idr_slice(
     slice_data::walk_baseline_idr_slice(slice_data_bytes, inputs)
 }
 
-/// **Round-3** end-to-end decode of a Baseline-profile IDR slice.
-///
-/// Mirrors [`walk_idr_slice`] but invokes the pixel-emission pipeline:
-/// returns a freshly-reconstructed [`picture::YuvPicture`] populated by
-/// per-CU intra prediction and the spec's picture-construction step
-/// (§8.7.5). Round-3 fixtures must use `cbf_luma == cbf_cb == cbf_cr ==
-/// 0` for every CU; non-zero CBFs trigger `Error::Unsupported` (round-4
-/// scope).
-// Internal round-3 harness over hidden parser types — not a stable API.
+/// Reconstruct one single-tile IDR slice and collect decoding statistics.
+/// Use [`decode_idr_slice_full`] for tiled pictures and filter metadata.
 #[doc(hidden)]
 pub fn decode_idr_slice(
     sps: &sps::Sps,
@@ -395,35 +323,6 @@ pub fn decode_idr_slice(
     slice_nal_rbsp: &[u8],
 ) -> oxideav_core::Result<(picture::YuvPicture, slice_data::SliceDecodeStats)> {
     use oxideav_core::Error;
-    // Round 384: sps_admvp_flag no longer gates the IDR path — the ADMVP
-    // toolset only alters inter coding-unit syntax (§7.3.8.4) and the
-    // slice-header temporal-MVP group (P/B only); an intra slice decodes
-    // identically under either value.
-    // Round 391: sps_btt_flag and sps_suco_flag are lifted — the pixel
-    // walker decodes the full §7.3.8.3 split_unit() syntax (BTT split
-    // group + split_unit_coding_order_flag) via the threaded
-    // `CodingTreeGates`.
-    // Round 397: sps_cm_init_flag is lifted — the walkers initialise the
-    // §9.3.2.2 Main-profile context tables at the slice QP and route
-    // every regular bin through the §9.3.4.2.1
-    // `ctxIdx = ctxIdxOffset + ctxInc` selection (`CtxSel`).
-    // Round 397: sps_dquant_flag is lifted — the walkers thread the
-    // §7.3.8.3 cuQpDeltaCode marks, the §7.3.8.5 code/latch presence
-    // gate and the §8.7.1 eq. 1042 QpY chain.
-    // Round 397: sps_eipd_flag is lifted — the coding_unit() walker
-    // decodes the §7.3.8.4 MPM/PIMS/rem-mode group + the chroma mode
-    // and reconstructs through the §8.4.4 EIPD kernels.
-    // Round 397: sps_adcc_flag is lifted — residual_coding() routes to
-    // the §7.3.8.8 residual_coding_adv() layer.
-    // Round 397: sps_addb_flag is lifted — deblocking dispatches to the
-    // §8.8.3 advanced filter.
-    // Round 404: sps_ats_flag is lifted on the IDR path — the intra
-    // `transform_unit()` reads the §7.3.8.5 `ats_cu_intra_flag` group and
-    // the §8.7.4.2 DST-VII / DCT-VIII kernels drive the luma inverse
-    // transform (an IDR slice has no inter CUs, so ATS-intra fully covers
-    // it). `CodingTreeGates::from_sps` carries `sps_ats_flag` to the walker.
-    // sps_alf_flag and sps_dra_flag are handled by the round-11 post-filter
-    // pipeline and no longer gate this function.
     if !pps.single_tile_in_pic_flag {
         return Err(Error::unsupported(
             "evc decode_idr_slice: round-3 requires single_tile_in_pic_flag == 1",
@@ -780,12 +679,10 @@ fn parse_slice_header_consume(
     Ok(())
 }
 
-/// Register the EVC implementation with a codec registry: the working
-/// Baseline/Main decoder plus the encoder (round 429 intra bootstrap;
-/// round 431 `sps_cm_init_flag` context modelling and low-delay P
-/// GOPs). The dual-API convention holds — [`decoder::make_decoder`]
-/// and [`encoder::make_encoder`] stay directly callable alongside the
-/// registry factories.
+/// Register the experimental EVC decoder and encoder.
+///
+/// The same factories are available directly as [`decoder::make_decoder`]
+/// and [`encoder::make_encoder`].
 pub fn register(reg: &mut CodecRegistry) {
     let caps = CodecCapabilities::video("evc_sw")
         .with_lossy(true)
