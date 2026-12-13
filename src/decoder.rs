@@ -1,27 +1,21 @@
-//! Registry glue + minimal decode pipeline for the EVC crate.
+//! Decode length-prefixed EVC packets with [`make_decoder`].
 //!
-//! Round-9 status: a working decoder for **Baseline-profile** bitstreams
-//! that satisfy:
+//! Send the sequence and picture parameter sets before the first IDR.
+//! They can share a packet with that picture. After each packet, call
+//! `receive_frame` until it returns `Error::NeedMore`. At end of input,
+//! call `flush` and drain again to receive delayed pictures in display
+//! order. A change in size, chroma format or bit depth produces a
+//! `Frame::StreamParams` event before the first frame of the new format.
 //!
-//! * 8-bit luma + chroma,
-//! * `slice_deblocking_filter_flag = 0`,
-//! * every CU has `cbf_luma == cbf_cb == cbf_cr == 0` (pure intra/inter
-//!   prediction with no residual; round-5 wires real residual decoding),
-//! * Inter MVs land on the Baseline 1/4-pel grid (sub-pel phases 4, 8, 12
-//!   for luma; 4, 8, 12, 16, 20, 24, 28 for chroma).
+//! # Interoperability
 //!
-//! Round-9 lifts the round-4 single-reference constraint: an in-memory
-//! DPB keeps every previously-decoded short-term reference picture
-//! indexed by POC, and at each non-IDR slice the decoder builds the
-//! L0 / L1 lists by walking the slice's `ref_pic_list_struct()` deltas
-//! (relative to `slice_pic_order_cnt_lsb`). Each inter CU's
-//! `RefIdxL0` / `RefIdxL1` then resolves to the right DPB entry.
-//! Output ordering follows POC, not coding order.
-//!
-//! Anything else (non-Baseline, 10-bit, deblocked, residuals present,
-//! sub-pel outside Baseline grid) bubbles up as `Error::Unsupported`.
-//! The decoder consumes length-prefixed NAL units (Annex B raw
-//! bitstream framing) per ISO/IEC 23094-1.
+//! Some reference-list and collocated-picture indices in ISO/IEC 23094-4
+//! streams use different binarizations from those described in ISO/IEC
+//! 23094-1:2020 §7.3.4. The decoder tries the reference-stream layout
+//! first, checking indices, tile entry points and alignment padding.
+//! If those checks fail it retries the published layout. No flag
+//! distinguishes the two, so a header valid under both interpretations
+//! can select the wrong reference or shift the start of slice data.
 
 use std::collections::VecDeque;
 
@@ -150,7 +144,8 @@ struct NonIdrDecodeResult {
     tile_layout: crate::tiles::PicTileLayout,
 }
 
-/// Build the round-3 decoder for the registry.
+/// Create an experimental EVC decoder with an empty picture buffer.
+/// The active stream parameters come from the in-band parameter sets.
 pub fn make_decoder(_params: &CodecParameters) -> Result<Box<dyn Decoder>> {
     Ok(Box::new(EvcDecoder::new()))
 }
