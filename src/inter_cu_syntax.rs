@@ -463,17 +463,15 @@ pub struct ExplicitAmvpStats {
     pub affine: AffineSyntaxStats,
 }
 
-/// §7.3.8.4 — read one `abs_mvd` (EG0; Table 95 codes bin 0 regular with
-/// ctxInc 0 under both entropy shapes, the rest bypass) + optional
-/// `mvd_sign_flag` (bypass) component, returning the signed value (spec
-/// lines 2918-2925).
+/// §7.3.8.4 motion difference magnitude followed by a bypass sign
+/// when nonzero. See `CabacEngine::decode_abs_mvd` for prefix coding.
 fn read_signed_mvd_component(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
     stats: &mut ExplicitAmvpStats,
 ) -> Result<i32> {
     let (t, i) = ctx.resolve_same(MainCtxTable::AbsMvd, 0);
-    let abs = eng.decode_eg0_first_regular(t, i)?;
+    let abs = eng.decode_abs_mvd(t, i)?;
     stats.abs_mvd_bins += 1;
     if abs == 0 {
         return Ok(0);
@@ -901,7 +899,7 @@ mod tests {
     /// has two zero components, each coded as a single regular EG0 bin.
     #[test]
     fn explicit_amvp_p_unipred_structure() {
-        let bs = regular_bins(&[(73, 0, 0), (73, 0, 0)]);
+        let bs = regular_bins(&[(73, 0, 1), (73, 0, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = ExplicitAmvpStats::default();
         let d = read_explicit_amvp(
@@ -935,10 +933,10 @@ mod tests {
         let toks = [
             (69, 0, 0), // inter_pred_idc = 0 (PRED_BI)
             (71, 0, 0), // bi_pred_idx "0" → 0 (both lists' MVD present)
-            (73, 0, 0), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
-            (73, 0, 0), // L0 mvd_y abs
-            (73, 0, 0), // L1 mvd_x abs
-            (73, 0, 0), // L1 mvd_y abs
+            (73, 0, 1), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
+            (73, 0, 1), // L0 mvd_y abs
+            (73, 0, 1), // L1 mvd_x abs
+            (73, 0, 1), // L1 mvd_y abs
         ];
         let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
@@ -975,8 +973,8 @@ mod tests {
             (69, 0, 0), // inter_pred_idc = 0 (PRED_BI)
             (71, 0, 1), // bi_pred_idx bin 0
             (71, 1, 0), // bi_pred_idx bin 1 → value 1
-            (73, 0, 0), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
-            (73, 0, 0), // L0 mvd_y abs
+            (73, 0, 1), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
+            (73, 0, 1), // L0 mvd_y abs
                         // L1 MVD suppressed (bi_pred_idx == 1).
         ];
         let bs = regular_bins(&toks);
@@ -1010,8 +1008,8 @@ mod tests {
     fn explicit_amvp_ref_idx_present() {
         let toks = [
             (72, 0, 1), // ref_idx_l0 "1" → 1 (cMax 1 saturates)
-            (73, 0, 0), // mvd_x abs
-            (73, 0, 0), // mvd_y abs
+            (73, 0, 1), // mvd_x abs
+            (73, 0, 1), // mvd_y abs
         ];
         let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
@@ -1165,10 +1163,10 @@ mod tests {
             (57, 0, 0), // affine_mode_flag → 4-param
             (58, 0, 0), // affine_mvp_flag_l0
             (59, 0, 1), // affine_mvd_flag_l0
-            (73, 0, 0), // v0 mvd_x abs = 0
-            (73, 0, 0), // v0 mvd_y abs = 0
-            (73, 0, 0), // v1 mvd_x abs = 0
-            (73, 0, 0), // v1 mvd_y abs = 0
+            (73, 0, 1), // v0 mvd_x abs = 0
+            (73, 0, 1), // v0 mvd_y abs = 0
+            (73, 0, 1), // v1 mvd_x abs = 0
+            (73, 0, 1), // v1 mvd_y abs = 0
         ];
         let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
@@ -1262,7 +1260,7 @@ mod tests {
 
         // Gate off (8×8) → the first bin is bi_pred-body territory; on a
         // P slice with no ref_idx the two MVD pairs read immediately.
-        let toks = [(73, 0, 0), (73, 0, 0)];
+        let toks = [(73, 0, 1), (73, 0, 1)];
         let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = ExplicitAmvpStats::default();

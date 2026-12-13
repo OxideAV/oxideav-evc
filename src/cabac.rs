@@ -403,13 +403,34 @@ impl<'a> CabacEngine<'a> {
         }
     }
 
-    /// Decode an EG0 value (§9.3.3.4) whose **first bin is
-    /// regular-coded** and every later bin is bypass — the Table 95
-    /// shape of `abs_mvd_l0` / `abs_mvd_l1` under `sps_cm_init_flag ==
-    /// 1` (bin0 on Table 73 at the initType ctxIdxOffset, the rest of
-    /// the prefix and every suffix bit bypass). The historical
-    /// all-bypass read ([`Self::decode_egk_bypass`] with k = 0) remains
-    /// the `sps_cm_init_flag == 0` path.
+    /// Decode the unsigned magnitude of a motion-vector difference.
+    ///
+    /// Table 95 and §9.3.3.4 suggest a one-first EG0 with one regular
+    /// bin. ISO/IEC 23094-4 IBC_B and IBC_C require a zero-run prefix
+    /// ending in one. The first two prefix bins, when present, both use
+    /// Table 73. The remaining prefix, suffix and separate sign bypass
+    /// the context model. The same coding occurs in ADMVP_K inter CUs.
+    pub(crate) fn decode_abs_mvd(&mut self, table: usize, idx: usize) -> Result<u32> {
+        for zeros in 0..32 {
+            let end = if zeros < 2 {
+                self.decode_decision(table, idx)?
+            } else {
+                self.decode_bypass()?
+            };
+            if end != 0 {
+                let base = (1u32 << zeros) - 1;
+                let value = base + self.decode_fl_bypass(base)?;
+                if value > i32::MAX as u32 {
+                    break;
+                }
+                return Ok(value);
+            }
+        }
+        Err(Error::invalid("evc: motion-vector difference out of range"))
+    }
+
+    /// Decode an EG0 value (§9.3.3.4) with a regular first bin and
+    /// bypass-coded remaining bins. Uses the generic one-run prefix.
     pub fn decode_eg0_first_regular(&mut self, ctx_table: usize, ctx_idx: usize) -> Result<u32> {
         let mut k = 0u32;
         let mut abs_v: u32 = 0;
@@ -757,7 +778,7 @@ pub trait BinSink {
 
     /// Encode an EG0 value (§9.3.3.4, k = 0) with every bin bypass —
     /// the write dual of [`CabacEngine::decode_egk_bypass`] with
-    /// `k_in = 0` (the `sps_cm_init_flag == 0` `abs_mvd` shape). The
+    /// `k_in = 0`. The
     /// prefix is `p` 1-bins (where `2^p − 1 <= value`), a 0-bin, then
     /// `p` suffix bits of `value − (2^p − 1)`, MSB first.
     fn encode_eg0_bypass(&mut self, value: u32) {
@@ -775,10 +796,8 @@ pub trait BinSink {
         }
     }
 
-    /// Encode an EG0 value whose **first bin is regular-coded** — the
-    /// write dual of [`CabacEngine::decode_eg0_first_regular`] (the
-    /// Table 95 `abs_mvd` shape under `sps_cm_init_flag == 1`: bin0 on
-    /// Table 73, the rest of the prefix and every suffix bit bypass).
+    /// Encode the generic EG0 code with one regular bin, the write
+    /// dual of [`CabacEngine::decode_eg0_first_regular`].
     fn encode_eg0_first_regular(&mut self, ctx_table: usize, ctx_idx: usize, value: u32) {
         let mut p = 0u32;
         while (1u64 << (p + 1)) - 1 <= value as u64 {
@@ -800,6 +819,24 @@ pub trait BinSink {
         for i in (0..p).rev() {
             self.encode_bypass(((suffix >> i) & 1) as u8);
         }
+    }
+}
+
+/// Write the motion-vector magnitude read by `decode_abs_mvd`.
+/// The payload after the leading zeros is the binary value of `abs + 1`.
+pub(crate) fn encode_abs_mvd<S: BinSink>(enc: &mut S, table: usize, idx: usize, abs: u32) {
+    let code = u64::from(abs) + 1;
+    let zeros = code.ilog2();
+    for i in 0..=zeros {
+        let bin = u8::from(i == zeros);
+        if i < 2 {
+            enc.encode_decision(table, idx, bin);
+        } else {
+            enc.encode_bypass(bin);
+        }
+    }
+    for i in (0..zeros).rev() {
+        enc.encode_bypass(((code >> i) & 1) as u8);
     }
 }
 
@@ -1256,12 +1293,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn motion_differences_use_two_regular_prefix_bins_and_a_bypass_suffix() {
+        // Magnitude, Table 73 bins, then bypass bins. Magnitudes 1 and
+        // 2 have a regular stop bit. Larger values stop in bypass.
+        let cases: &[(u32, &[u8], &[u8])] = &[
+            (0, &[1], &[]),
+            (1, &[0, 1], &[0]),
+            (2, &[0, 1], &[1]),
+            (3, &[0, 0], &[1, 0, 0]),
+            (4, &[0, 0], &[1, 0, 1]),
+            (7, &[0, 0], &[0, 1, 0, 0, 0]),
+            (32, &[0, 0], &[0, 0, 0, 1, 0, 0, 0, 0, 1]),
+        ];
+        let mut expected = CabacEncoder::new();
+        let mut writer = CabacEncoder::new();
+        for &(abs, regular, bypass) in cases {
+            for &bin in regular {
+                expected.encode_decision(73, 1, bin);
+            }
+            for &bin in bypass {
+                expected.encode_bypass(bin);
+            }
+            encode_abs_mvd(&mut writer, 73, 1, abs);
+        }
+        expected.encode_terminate(true);
+        writer.encode_terminate(true);
+        let rbsp = expected.finish();
+        assert_eq!(writer.finish(), rbsp);
+        let mut eng = CabacEngine::new(&rbsp).unwrap();
+        for &(abs, _, _) in cases {
+            assert_eq!(eng.decode_abs_mvd(73, 1).unwrap(), abs);
+        }
+        assert!(eng.decode_terminate().unwrap());
+    }
+
+    #[test]
+    fn motion_difference_rejects_an_unbounded_prefix() {
+        let mut eng = CabacEngine::new(&[0; 16]).unwrap();
+        assert!(eng.decode_abs_mvd(73, 1).is_err());
+    }
+
     /// Round 431 — the two EG0 writers are exact duals of their
     /// readers across the value range, in both entropy shapes.
     #[test]
     fn eg0_writers_round_trip() {
         let values: Vec<u32> = (0..40).chain([63, 64, 100, 500, 4095]).collect();
-        // All-bypass shape (sps_cm_init_flag == 0 abs_mvd).
+        // All-bypass generic EG0.
         let mut enc = CabacEncoder::new();
         for &v in &values {
             enc.encode_eg0_bypass(v);
@@ -1273,7 +1351,7 @@ mod tests {
             assert_eq!(eng.decode_egk_bypass(0).unwrap(), v, "bypass EG0 {v}");
         }
         assert!(eng.decode_terminate().unwrap());
-        // First-bin-regular shape (Table 95 abs_mvd under cm_init) —
+        // Generic first-bin-regular shape —
         // contexts must track on both sides.
         let mut enc = CabacEncoder::new();
         enc.init_main_profile(InitType::Pb, 30);

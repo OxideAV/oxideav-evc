@@ -594,7 +594,7 @@ pub struct SliceWalkStats {
     /// `ibc_flag = 1`. Disjoint from the intra count tracked via
     /// `intra_pred_mode_bins`.
     pub ibc_cus: u32,
-    /// `abs_mvd_l0[0/1]` EG-0 bypass invocations consumed by the IBC
+    /// `abs_mvd_l0[0/1]` motion differences consumed by the IBC
     /// `coding_unit()` branch (two per IBC CU — x and y components).
     pub ibc_abs_mvd_bins: u32,
     /// `mvd_l0_sign_flag` bypass bits consumed by the IBC `coding_unit()`
@@ -968,7 +968,7 @@ fn walk_split_unit(
 /// the walker emits the `ibc_flag` regular-coded bin (Table 90:
 /// ctxTable = Table 66, ctxIdxOffset = 0; under sps_cm_init_flag = 0
 /// the only ctxIdx is 0). When the bin is 1, the IBC syntax path runs:
-/// two `abs_mvd_l0` EG-0 bypass values (x then y) each optionally
+/// two `abs_mvd_l0` magnitudes (x then y) each optionally
 /// followed by a `mvd_l0_sign_flag` bypass bit per the §7.3.8.4 IBC
 /// branch (spec lines 2868–2876). `intra_pred_mode` and the chroma
 /// reconstruction route are skipped; `transform_unit()` still runs (the
@@ -1013,14 +1013,10 @@ fn walk_coding_unit(
             stats.ibc_cus += 1;
             // Spec lines 2868–2876: abs_mvd_l0[x0][y0][0], optional
             // sign, abs_mvd_l0[x0][y0][1], optional sign. The abs_mvd
-            // binariser is EG-0 with a regular bin 0 (Table 95 — the
-            // pixel walker's `decode_signed_mvd` shape); the sign is
-            // bypass.
+            // prefix matches the pixel walker's `decode_signed_mvd`.
             for _comp in 0..2 {
-                let abs = eng.decode_eg0_first_regular(
-                    crate::cabac_init::MainCtxTable::AbsMvd.as_usize(),
-                    0,
-                )?;
+                let abs =
+                    eng.decode_abs_mvd(crate::cabac_init::MainCtxTable::AbsMvd.as_usize(), 0)?;
                 stats.ibc_abs_mvd_bins += 1;
                 if abs != 0 {
                     let _sign = eng.decode_bypass()?;
@@ -1904,7 +1900,7 @@ pub struct SliceDecodeStats {
     /// Coding units that resolved `CuPredMode == MODE_IBC` after
     /// `ibc_flag = 1` and were reconstructed via `decode_ibc_cu`.
     pub ibc_cus: u32,
-    /// `abs_mvd_l0[0/1]` EG-0 bypass invocations consumed by the IBC
+    /// `abs_mvd_l0[0/1]` motion differences consumed by the IBC
     /// `coding_unit()` branch (two per IBC CU).
     pub ibc_abs_mvd_bins: u32,
     /// `mvd_l0_sign_flag` bypass bits consumed by the IBC `coding_unit()`
@@ -2784,7 +2780,7 @@ fn decode_coding_unit(
     // holds, decode `ibc_flag` regular-coded bin (Table 90 →
     // Table 66 init; sps_cm_init_flag = 0 → single ctxIdx 0). When
     // the flag is 1, follow the IBC syntax path (spec lines
-    // 2868–2876): two `abs_mvd_l0` EG-0 bypass magnitudes (x then
+    // 2868–2876): two `abs_mvd_l0` magnitudes (x then
     // y) each with optional `mvd_l0_sign_flag` bypass bit; then
     // call `ibc::decode_ibc_cu` to populate luma + chroma prediction
     // from the current picture's already-reconstructed region per
@@ -2826,7 +2822,7 @@ fn decode_coding_unit(
             stats.ibc_cus += 1;
             // Parse abs_mvd_l0[0/1] + optional signs (IBC syntax in
             // spec lines 2868–2876). `decode_signed_mvd` already
-            // implements `abs (EG-0 bypass) + optional sign bypass`.
+            // implements `magnitude + optional bypass sign`.
             let mvd_x = decode_signed_mvd(
                 eng,
                 sel,
@@ -3961,7 +3957,7 @@ pub struct InterDecodeStats {
     /// `ibc::decode_ibc_cu`. Disjoint from `uni_pred_cus` /
     /// `bi_pred_cus`.
     pub ibc_cus: u32,
-    /// Round 95: `abs_mvd_l0[0/1]` EG-0 bypass invocations consumed by
+    /// Round 95: `abs_mvd_l0[0/1]` motion differences consumed by
     /// the inter-path IBC branch (two per IBC CU — x and y components).
     pub ibc_abs_mvd_bins: u32,
     /// Round 95: `mvd_l0_sign_flag` bypass bits consumed by the
@@ -5794,7 +5790,7 @@ fn decode_inter_coding_unit(
             if ibc_bin != 0 {
                 stats.ibc_cus += 1;
                 // §7.3.8.4 lines 2868-2876: two `abs_mvd_l0`
-                // EG-0 bypass magnitudes (x then y) each with
+                // magnitudes (x then y) each with
                 // an optional `mvd_l0_sign_flag` bypass bit.
                 let mvd_x = decode_signed_mvd(
                     eng,
@@ -7588,10 +7584,10 @@ fn decode_signed_mvd(
     abs_count: &mut u32,
     sign_count: &mut u32,
 ) -> Result<i32> {
-    // Table 73: bin 0 regular (ctxInc 0), remaining EG0 bins bypass.
+    // Table 73 uses the same context for both regular prefix bins.
     let abs = {
         let (t, i) = sel.ctx(crate::cabac_init::MainCtxTable::AbsMvd, 0);
-        eng.decode_eg0_first_regular(t, i)?
+        eng.decode_abs_mvd(t, i)?
     };
     *abs_count += 1;
     if abs == 0 {
@@ -10188,8 +10184,8 @@ mod tests {
         for i in 3..6 {
             enc.encode_decision(48, i, 1); // mvp_idx prefix
         }
-        enc.encode_decision(73, 1, 0); // abs_mvd_l0[0]
-        enc.encode_decision(73, 1, 0); // abs_mvd_l0[1]
+        enc.encode_decision(73, 1, 1); // abs_mvd_l0[0]
+        enc.encode_decision(73, 1, 1); // abs_mvd_l0[1]
         enc.encode_decision(74, 1, 1); // cbf_all
         enc.encode_decision(76, 1, 0); // cbf_cb
         enc.encode_decision(77, 1, 0); // cbf_cr → cbf_luma inferred 1
@@ -10293,8 +10289,8 @@ mod tests {
         for b in 0..3usize {
             enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3 (TR cMax=3)
         }
-        enc.encode_decision(73, 1, 0); // abs_mvd_l0[0] EG0 = 0 (bin 0 regular)
-        enc.encode_decision(73, 1, 0); // abs_mvd_l0[1] EG0 = 0 (bin 0 regular)
+        enc.encode_decision(73, 1, 1); // abs_mvd_l0[0] EG0 = 0 (bin 0 regular)
+        enc.encode_decision(73, 1, 1); // abs_mvd_l0[1] EG0 = 0 (bin 0 regular)
         enc.encode_decision(74, 1, 1); // cbf_all = 1
         enc.encode_decision(76, 1, 0); // cbf_cb = 0
         enc.encode_decision(77, 1, 0); // cbf_cr = 0 → cbf_luma inferred 1
@@ -10390,8 +10386,8 @@ mod tests {
         for b in 0..3usize {
             enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3
         }
-        enc.encode_decision(73, 1, 0); // abs_mvd_l0[0] EG0 = 0 (bin 0 regular)
-        enc.encode_decision(73, 1, 0); // abs_mvd_l0[1] EG0 = 0 (bin 0 regular)
+        enc.encode_decision(73, 1, 1); // abs_mvd_l0[0] EG0 = 0 (bin 0 regular)
+        enc.encode_decision(73, 1, 1); // abs_mvd_l0[1] EG0 = 0 (bin 0 regular)
         enc.encode_decision(74, 1, 1); // cbf_all = 1
         enc.encode_decision(76, 1, 0); // cbf_cb = 0
         enc.encode_decision(77, 1, 0); // cbf_cr = 0 → cbf_luma inferred 1
@@ -12446,8 +12442,8 @@ mod tests {
         // no inter_pred_idc (PRED_L0). num_ref_idx=0 → no ref_idx. MVD:
         // abs_mvd_x "0" (EG0 → no sign), abs_mvd_y "0".
         enc.encode_decision(70, 1, 0); // merge_mode_flag = 0
-        enc.encode_decision(73, 1, 0); // abs_mvd_l0[0] EG0 = 0 (bin 0 regular)
-        enc.encode_decision(73, 1, 0); // abs_mvd_l0[1] EG0 = 0 (bin 0 regular)
+        enc.encode_decision(73, 1, 1); // abs_mvd_l0[0] EG0 = 0 (bin 0 regular)
+        enc.encode_decision(73, 1, 1); // abs_mvd_l0[1] EG0 = 0 (bin 0 regular)
         // round 431: explicit CU signals cbf_all (§7.3.8.4 line 3028);
         // 0 elides the whole transform_unit().
         enc.encode_decision(74, 1, 0); // cbf_all = 0
@@ -15803,12 +15799,12 @@ mod tests {
         enc.encode_decision(57, 1, 0); // affine_mode_flag = 0 (4-param)
         enc.encode_decision(58, 1, 0); // affine_mvp_flag_l0 = 0
         enc.encode_decision(59, 1, 1); // affine_mvd_flag_l0 = 1
-        enc.encode_eg0_first_regular(73, 1, 4); // v0 mvd_x abs = 4 (bin 0 regular)
+        crate::cabac::encode_abs_mvd(&mut enc, 73, 1, 4); // v0 mvd_x abs = 4 (bin 0 regular)
         enc.encode_bypass(0); //            v0 mvd_x sign = +
-        enc.encode_eg0_first_regular(73, 1, 0); // v0 mvd_y abs = 0
-        enc.encode_eg0_first_regular(73, 1, 8); // v1 mvd_x abs = 8
+        crate::cabac::encode_abs_mvd(&mut enc, 73, 1, 0); // v0 mvd_y abs = 0
+        crate::cabac::encode_abs_mvd(&mut enc, 73, 1, 8); // v1 mvd_x abs = 8
         enc.encode_bypass(0); //            v1 mvd_x sign = +
-        enc.encode_eg0_first_regular(73, 1, 0); // v1 mvd_y abs = 0
+        crate::cabac::encode_abs_mvd(&mut enc, 73, 1, 0); // v1 mvd_y abs = 0
         // round 431: explicit CU → cbf_all = 0 elides the TU.
         enc.encode_decision(74, 1, 0); // cbf_all = 0
         // --- CU1 (16, 0): skip, affine merge, merge_idx 0 (inherited).
@@ -17987,9 +17983,9 @@ mod tests {
         // CU 1 (4×4 at (4,0)): MODE_IBC, BV = (−4, 0). The abs_mvd
         // binarization is EG0 with a regular bin 0 (Table 95).
         enc.encode_decision(66, 0, 1); // ibc_flag = 1
-        enc.encode_eg0_first_regular(73, 0, 4); // abs_mvd_l0[0] = 4
+        crate::cabac::encode_abs_mvd(&mut enc, 73, 0, 4); // abs_mvd_l0[0] = 4
         enc.encode_bypass(1); // mvd_l0_sign_flag → −4
-        enc.encode_eg0_first_regular(73, 0, 0); // abs_mvd_l0[1] = 0 (no sign)
+        crate::cabac::encode_abs_mvd(&mut enc, 73, 0, 0); // abs_mvd_l0[1] = 0 (no sign)
         tail(&mut enc);
         enc.encode_terminate(true);
         enc.finish()

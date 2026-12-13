@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Terminate the longest explicit chroma mode and code motion differences with a zero-run prefix. Updated the generated P/B stream hashes and two reconstructed video hashes because the new bin costs change encoder mode choices. The Baseline reconstruction is unchanged.
 - Corrected EVC CABAC bypass intervals and independent context adaptation, quad-tree edge flags, Baseline intra mode ranks, quad delta-QP signalling, ADCC prefix order and B-slice prediction directions.
 - Corrected transform orientation and coefficient gain, default chroma QPs and intra-picture deblocking. Replaced the synthetic encoder stream and reconstructed-frame MD5 pins because the matching writer and reconstruction changes alter both. QP values now give coarser quantization than earlier builds at the same setting.
 

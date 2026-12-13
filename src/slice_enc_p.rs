@@ -2360,16 +2360,11 @@ fn emit_ref_idx<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32, n_refs: u32) {
     }
 }
 
-/// Signed `abs_mvd` + `mvd_sign_flag` write — the dual of the decoder's
-/// `decode_signed_mvd` (EG0 bin0 regular on Table 73 under cm_init,
-/// all-bypass otherwise; sign bypass when non-zero).
+/// Motion difference with a separate bypass sign for nonzero values.
 fn emit_signed_mvd<S: BinSink>(enc: &mut S, sel: CtxSel, v: i32) {
     let abs = v.unsigned_abs();
-    // Table 95: bin0 regular under both entropy shapes, rest bypass.
-    {
-        let (t, i) = sel.ctx(MainCtxTable::AbsMvd, 0);
-        enc.encode_eg0_first_regular(t, i, abs);
-    }
+    let (t, i) = sel.ctx(MainCtxTable::AbsMvd, 0);
+    crate::cabac::encode_abs_mvd(enc, t, i, abs);
     if abs != 0 {
         enc.encode_bypass(u8::from(v < 0));
     }
