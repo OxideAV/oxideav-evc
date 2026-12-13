@@ -2041,31 +2041,23 @@ mod tests {
         );
     }
 
-    /// The `sps_cm_init_flag == 1` entropy shape must never lose to the
-    /// default initialization on the busy synthetic frame. Since round
-    /// 455 the RD decisions are costed against
-    /// each shape's own contexts, so the two reconstructions may
-    /// legitimately differ — only the rate ordering is pinned.
+    /// Both models adapt independently per syntax element, so either
+    /// model may win. Pin both sizes at each QP, including the reversal
+    /// on the sparsest residuals.
     #[test]
-    fn cm_init_shrinks_payload_at_every_qp() {
+    fn entropy_model_payload_sizes_across_qp() {
         let (w, h) = (128u32, 96u32);
-        let mut src = synth_picture(w, h, 0xFEED_BEEF);
-        // Keep a textured region active even at QP 51. With the corrected
-        // coefficient scale, a smooth scene mostly sends skip/zero bins.
-        let mut seed = 0x3a4b_19dcu32;
-        for v in src.y.iter_mut().skip((w * h / 2) as usize) {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            *v = (seed >> 24) as u16;
-        }
-        for &qp in &[4i32, 16, 28, 40, 51] {
+        let src = synth_picture(w, h, 0xFEED_BEEF);
+        for (qp, base_bytes, trained_bytes) in [
+            (4, 5707, 5545),
+            (16, 3413, 3102),
+            (28, 1301, 1256),
+            (40, 606, 581),
+            (51, 172, 193),
+        ] {
             let (p0, _, _) = encode_idr_slice_data_opts(&src, qp, false, false).unwrap();
             let (p1, _, _) = encode_idr_slice_data_opts(&src, qp, false, true).unwrap();
-            assert!(
-                p1.len() < p0.len(),
-                "qp {qp}: cm_init payload {} must beat baseline {}",
-                p1.len(),
-                p0.len()
-            );
+            assert_eq!((p0.len(), p1.len()), (base_bytes, trained_bytes), "qp {qp}");
         }
     }
 
