@@ -63,7 +63,7 @@ use crate::merge::NeighbourMv;
 use crate::neighbour::AvailLr;
 use crate::tmvp::{AvailableFlagCol, CollocatedMv, PicBounds, PocContext, tmvp_collocated_mv};
 
-/// `Clip3(−2¹⁵, 2¹⁵ − 1, ·)` — the eqs. 808/809/814/815/820/821/834/835/872
+/// `Clip3(−2¹⁵, 2¹⁵ − 1, ·)` — the eqs. 808/809/814/815/820/821/872
 /// 16-bit CPMV clip applied to constructed-candidate components.
 #[inline]
 fn clip_cpmv_component(v: i32) -> i32 {
@@ -779,21 +779,22 @@ fn two_corner_const(
             // shift = 7 + Log2(cbWidth) − Log2(cbHeight / cbWidth)
             //       = 7 + log2_w − (log2_h − log2_w) = 7 + 2*log2_w − log2_h.
             let shift = 7 + 2 * log2_w - log2_h;
-            let cp1x_pre = (m0.x << 7) + ((m1.y - m0.y) << shift);
-            let cp1y_pre = (m0.y << 7) - ((m1.x - m0.x) << shift);
-            // §8.5.3.10 rightShift = 7, leftShift = 0.
-            let rounded = crate::inter::round_motion_vector(
+            // A wide block can require more than 32 bits before rounding.
+            // The signed 16-bit endpoints are exactly representable on the
+            // 7-bit fractional grid, so clipping there before the monotone
+            // §8.5.3.10 rounding gives the same result as eqs. 834/835.
+            let component = |base: i32, a: i32, b: i32| {
+                let value = (i64::from(base) << 7) + ((i64::from(a) - i64::from(b)) << shift);
+                value.clamp(i64::from(i16::MIN) << 7, i64::from(i16::MAX) << 7) as i32
+            };
+            crate::inter::round_motion_vector(
                 MotionVector {
-                    x: cp1x_pre,
-                    y: cp1y_pre,
+                    x: component(m0.x, m1.y, m0.y),
+                    y: component(m0.y, m0.x, m1.x),
                 },
                 7,
                 0,
-            );
-            MotionVector {
-                x: clip_cpmv_component(rounded.x),
-                y: clip_cpmv_component(rounded.y),
-            }
+            )
         } else {
             m1
         };
@@ -1221,6 +1222,19 @@ mod tests {
         // cp1y_pre = (20<<7) − ((14−10)<<11) = 2560 − 8192 = −5632
         // round(−5632,7) = (−5632 + 64 − 0) >> 7 = −5568 >> 7 = −44
         assert_eq!(c6.l0.cp_mv[1], mv(106, -44));
+    }
+
+    #[test]
+    fn const6_wide_block_clips_after_control_point_completion() {
+        // At 64×16 the corner difference is shifted by 15. The sum with
+        // the top-left term can exceed i32 even for signed 16-bit MVs.
+        for (start, end) in [(32767, -32768), (-32768, 32767)] {
+            let mut corners = AffineCorners::default();
+            corners.corner[0] = corner(true, true, 0, mv(start, end));
+            corners.corner[2] = corner(true, true, 0, mv(end, start));
+            let cand = constructed_merge_candidates(&corners, 64, 16)[5].unwrap();
+            assert_eq!(cand.l0.cp_mv[1], mv(start, start));
+        }
     }
 
     /// The merge list is filled to exactly 5 entries: with no inherited
