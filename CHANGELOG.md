@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Select the affine motion flag context from available neighbours in the current tile for skip, merge and explicit motion prediction.
 - Correct the EIPD remaining-mode order, extend only reconstructed samples and use the first top sample when the corner is missing. Both editions of EIPD_B now match all 50 pictures. Updated the generated P and B stream and output hashes because these predictors affect encoder mode choices. The Baseline fixture is unchanged.
 - Select ADCC significance and magnitude contexts by block size and component, correct the luma last-position context initialization and decode the escape suffix at the active Rice order. Reject coefficient levels and shifts outside the supported range.
 - Start delta-QP groups at implicit picture-edge splits, so a partial group reads the same first delta as a complete one.

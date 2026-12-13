@@ -235,14 +235,8 @@ fn read_merge_branch(
     }
 
     if affine_flag_present_in_merge(gates.sps_affine_flag, log2_cb_width, log2_cb_height) {
-        // This helper uses default (unavailable) neighbours for affine_flag.
         let mut affine_stats = AffineSyntaxStats::default();
-        let affine_flag = crate::affine_syntax::read_affine_flag(
-            eng,
-            ctx,
-            crate::affine_syntax::AffineFlagNeighbours::default(),
-            &mut affine_stats,
-        )?;
+        let affine_flag = crate::affine_syntax::read_cu_affine_flag(eng, ctx, &mut affine_stats)?;
         if affine_flag {
             let affine_merge_idx =
                 crate::affine_syntax::read_affine_merge_idx(eng, ctx, &mut affine_stats)?;
@@ -321,12 +315,7 @@ pub fn read_cu_skip_main(
 
     if affine_flag_present_in_merge(gates.sps_affine_flag, log2_cb_width, log2_cb_height) {
         let mut affine_stats = AffineSyntaxStats::default();
-        let affine_flag = crate::affine_syntax::read_affine_flag(
-            eng,
-            ctx,
-            crate::affine_syntax::AffineFlagNeighbours::default(),
-            &mut affine_stats,
-        )?;
+        let affine_flag = crate::affine_syntax::read_cu_affine_flag(eng, ctx, &mut affine_stats)?;
         if affine_flag {
             let affine_merge_idx =
                 crate::affine_syntax::read_affine_merge_idx(eng, ctx, &mut affine_stats)?;
@@ -648,12 +637,7 @@ pub fn read_explicit_amvp(
         log2_cb_height,
         amvr_idx,
     ) {
-        let affine_flag = crate::affine_syntax::read_affine_flag(
-            eng,
-            ctx,
-            crate::affine_syntax::AffineFlagNeighbours::default(),
-            &mut stats.affine,
-        )?;
+        let affine_flag = crate::affine_syntax::read_cu_affine_flag(eng, ctx, &mut stats.affine)?;
         if affine_flag {
             let affine_mode_flag =
                 crate::affine_syntax::read_affine_mode_flag(eng, ctx, &mut stats.affine)?;
@@ -1047,6 +1031,31 @@ mod tests {
         assert_eq!(d, CuSkipDecision::Merge { merge_idx: 0 });
         assert_eq!(stats.mmvd.flag_bins, 1);
         assert_eq!(stats.gate.merge_idx_bins, 1);
+    }
+
+    #[test]
+    fn skip_updates_the_affine_context_selected_by_its_neighbours() {
+        let mut ctx = EipdCtx::for_slice(true, crate::cabac::InitType::Pb);
+        ctx.affine_flag_inc = 1;
+        let table = ctx.table(MainCtxTable::AffineFlag);
+        let base = ctx.offset(MainCtxTable::AffineFlag);
+        let merge = MainCtxTable::MergeIdx;
+        let bs = regular_bins(&[
+            (table, base + 1, 0),
+            (ctx.table(merge), ctx.offset(merge), 0),
+        ]);
+        let mut eng = CabacEngine::new(&bs).unwrap();
+        let mut stats = InterCuSyntaxStats::default();
+        let gates = InterToolGates {
+            sps_admvp_flag: true,
+            sps_affine_flag: true,
+            ..Default::default()
+        };
+        let before = eng.context(table, base).val_state;
+        let decision = read_cu_skip_main(&mut eng, ctx, gates, false, 4, 4, &mut stats).unwrap();
+        assert_eq!(decision, CuSkipDecision::Merge { merge_idx: 0 });
+        assert_eq!(eng.context(table, base).val_state, before);
+        assert_ne!(eng.context(table, base + 1).val_state, before);
     }
 
     /// cu_skip Baseline (sps_admvp_flag == 0) P-slice: mmvd 0, no affine

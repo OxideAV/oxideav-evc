@@ -129,11 +129,21 @@ fn ctx1(ctx: EipdCtx, table: MainCtxTable, ctx_inc: usize) -> (usize, usize) {
 /// §9.3.4.2.4 neighbour-derived ctxInc.
 pub fn read_affine_flag(
     eng: &mut CabacEngine,
-    ctx: EipdCtx,
+    mut ctx: EipdCtx,
     neighbours: AffineFlagNeighbours,
     stats: &mut AffineSyntaxStats,
 ) -> Result<bool> {
-    let (t, i) = ctx1(ctx, MainCtxTable::AffineFlag, neighbours.ctx_inc());
+    ctx.affine_flag_inc = neighbours.ctx_inc();
+    read_cu_affine_flag(eng, ctx, stats)
+}
+
+/// The inter walker has already resolved neighbour availability for this CU.
+pub(crate) fn read_cu_affine_flag(
+    eng: &mut CabacEngine,
+    ctx: EipdCtx,
+    stats: &mut AffineSyntaxStats,
+) -> Result<bool> {
+    let (t, i) = ctx1(ctx, MainCtxTable::AffineFlag, ctx.affine_flag_inc);
     let v = eng.decode_decision(t, i)? != 0;
     stats.flag_bins += 1;
     Ok(v)

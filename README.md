@@ -6,8 +6,8 @@ Pure-Rust encoder and decoder for MPEG-5 Essential Video Coding (EVC,
 ISO/IEC 23094-1). The crate can run standalone or register with
 [OxideAV](https://github.com/OxideAV/oxideav-workspace).
 
-**Interoperability is partial.** The decoder passes 10 of the 223
-external conformance streams tested. All ten contain a single picture.
+**Interoperability is partial.** The decoder passes 42 of the 223
+external conformance cases tested, including 30 with multiple pictures.
 Expect some inputs to fail during entropy decoding or produce incorrect
 samples. The encoder passes internal round-trip tests. We have not
 verified its output with an independent EVC decoder.
@@ -38,8 +38,8 @@ The implementation includes Baseline intra prediction and motion
 compensation, binary and ternary splits, advanced motion prediction,
 extended intra prediction, intra block copy, adaptive transforms,
 deblocking and loop filters. These tools still have interoperability
-gaps. In particular, many Main streams fail on the first picture, and
-most streams with a matching IDR fail on subsequent pictures.
+gaps. Many Main streams produce incorrect samples in the first picture.
+Another 28 cases match the first picture but diverge later.
 
 For implementation details, start with `src/decoder.rs` for the picture
 queue, `src/slice_data.rs` for coding units, and `src/cabac_init.rs` for
@@ -50,16 +50,14 @@ syntax element, including when default initialization is selected.
 
 | Corpus | All pictures matched | First picture matched |
 | --- | ---: | ---: |
-| First edition | 5 / 99 | 28 / 99 |
-| Amendment 1 | 5 / 124 | 35 / 124 |
+| First edition | 19 / 99 | 30 / 99 |
+| Amendment 1 | 23 / 124 | 40 / 124 |
 
-The same five single-picture cases pass in both sets. They are
-`BP_SET_B_Samsung_1`, `BTT_G_Samsung_1`, `IQT_F_Huawei_1`,
-`MP_MIN_B_Samsung_1` and `SUCO_F_Samsung_1`. The first-picture
-counts include these passes. A matching prefix helps locate a later
-failure. A stream passes only if decoding finishes, the picture count
-matches and every output picture matches the reference hashes for
-Y, Cb and Cr in output order.
+Each edition counts separately, including cases present in both. A case
+passes when decoding finishes with the expected picture count and all
+Y, Cb and Cr hashes match in output order. The first-picture column
+includes complete passes. Of those passes, 13 in the first edition and
+17 in Amendment 1 contain multiple pictures.
 
 The external corpus is distributed separately. Set `EVC_CONFORMANCE_DIR`
 to the directory containing `streams` and `streams-amd1`, or use the

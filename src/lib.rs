@@ -4,7 +4,7 @@
 //! codec factories. The encoder and decoder consume or produce
 //! length-prefixed NAL units.
 //!
-//! The decoder is experimental. Some intra-only streams match the
+//! The decoder is experimental. Some multi-picture streams match the
 //! reference hashes. Other streams diverge during the first picture
 //! or in subsequent frames. The [ISO/IEC 23094-4 test results][iso]
 //! include instructions for reproducing both conformance runs.

@@ -47,13 +47,12 @@ use crate::cabac::CabacEngine;
 use crate::cabac_init::MainCtxTable;
 use crate::eipd_mode::{ModeSelector, NeighbourMode, derive_chroma_mode, derive_mode_lists};
 
-/// Resolves the `(ctxTable, ctxIdx)` pair for a single-context EIPD
-/// syntax element, honouring `sps_cm_init_flag`.
-///
-/// Each element uses ctxInc 0 (Table 95).
+/// CABAC context selector for intra and inter syntax. Slice defaults
+/// represent a block with no available affine neighbours.
 #[derive(Clone, Copy, Debug)]
 pub struct EipdCtx {
     cm_init: bool,
+    pub(crate) affine_flag_inc: usize,
     init_type: crate::cabac::InitType,
 }
 
@@ -61,10 +60,7 @@ impl EipdCtx {
     /// Build the context selector for the slice's `sps_cm_init_flag`
     /// with the I-slice init type (`initType = 0`).
     pub fn new(sps_cm_init_flag: bool) -> Self {
-        Self {
-            cm_init: sps_cm_init_flag,
-            init_type: crate::cabac::InitType::I,
-        }
+        Self::for_slice(sps_cm_init_flag, crate::cabac::InitType::I)
     }
 
     /// Build the selector for an arbitrary §9.3.2.2 `initType` (P/B
@@ -74,6 +70,7 @@ impl EipdCtx {
     pub fn for_slice(sps_cm_init_flag: bool, init_type: crate::cabac::InitType) -> Self {
         Self {
             cm_init: sps_cm_init_flag,
+            affine_flag_inc: 0,
             init_type,
         }
     }

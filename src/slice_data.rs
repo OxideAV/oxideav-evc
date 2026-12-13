@@ -5306,6 +5306,32 @@ fn admvp_merge_branch_to_pair(
     }
 }
 
+/// Table 96 uses the same neighbours for the skip, merge and explicit
+/// AMVP paths. A nonzero motion model marks a decoded affine block.
+fn inter_cu_ctx(
+    side_info: &SideInfoGrid,
+    walk: &SliceWalkInputs,
+    x0: u32,
+    y0: u32,
+    log2_cb_width: u32,
+    log2_cb_height: u32,
+) -> EipdCtx {
+    let mut ctx = EipdCtx::for_slice(walk.tree_gates.sps_cm_init_flag, crate::cabac::InitType::Pb);
+    if ctx.is_cm_init() && log2_cb_width >= 3 && log2_cb_height >= 3 {
+        ctx.affine_flag_inc = ctx_inc_neighbour_cells(
+            side_info,
+            walk,
+            x0,
+            y0,
+            log2_cb_width,
+            log2_cb_height,
+            2,
+            |cell| cell.motion_model_idc != 0,
+        );
+    }
+    ctx
+}
+
 /// §7.3.8.4 Main-profile cu_skip merge CU. Drives [`read_cu_skip_main`]
 /// then reconstructs the per-CU motion from the resolved
 /// [`CuSkipDecision`].
@@ -5323,12 +5349,17 @@ fn decode_admvp_skip_cu(
 ) -> Result<CuMotion> {
     let n_cb_w = 1u32 << log2_cb_width;
     let n_cb_h = 1u32 << log2_cb_height;
+    let ctx = inter_cu_ctx(
+        side_info,
+        &inputs.walk,
+        x0,
+        y0,
+        log2_cb_width,
+        log2_cb_height,
+    );
     let decision = crate::inter_cu_syntax::read_cu_skip_main(
         eng,
-        EipdCtx::for_slice(
-            inputs.walk.tree_gates.sps_cm_init_flag,
-            crate::cabac::InitType::Pb,
-        ),
+        ctx,
         inputs.inter_tool_gates,
         inputs.slice_is_b,
         log2_cb_width,
@@ -5416,12 +5447,17 @@ fn decode_admvp_nonskip_inter_cu(
 ) -> Result<(CuMotion, bool)> {
     let n_cb_w = 1u32 << log2_cb_width;
     let n_cb_h = 1u32 << log2_cb_height;
+    let ctx = inter_cu_ctx(
+        side_info,
+        &inputs.walk,
+        x0,
+        y0,
+        log2_cb_width,
+        log2_cb_height,
+    );
     let decision = crate::inter_cu_syntax::read_inter_cu_mode(
         eng,
-        EipdCtx::for_slice(
-            inputs.walk.tree_gates.sps_cm_init_flag,
-            crate::cabac::InitType::Pb,
-        ),
+        ctx,
         inputs.inter_tool_gates,
         log2_cb_width,
         log2_cb_height,
@@ -5482,10 +5518,7 @@ fn decode_admvp_nonskip_inter_cu(
     let mut explicit_stats = crate::inter_cu_syntax::ExplicitAmvpStats::default();
     let amvp = crate::inter_cu_syntax::read_explicit_amvp(
         eng,
-        EipdCtx::for_slice(
-            inputs.walk.tree_gates.sps_cm_init_flag,
-            crate::cabac::InitType::Pb,
-        ),
+        ctx,
         inputs.inter_tool_gates,
         decision.amvr_idx,
         inputs.slice_is_b,
@@ -16748,6 +16781,51 @@ mod tests {
         let mut base = walk;
         base.tree_gates.sps_cm_init_flag = false;
         assert_eq!(btt_num_smaller(&grid, &base, 16, 16, 4, 4), 0);
+    }
+
+    #[test]
+    fn affine_flag_uses_only_available_neighbours_in_the_current_tile() {
+        let mut walk = SliceWalkInputs {
+            pic_width: 64,
+            pic_height: 64,
+            tree_gates: CodingTreeGates {
+                sps_cm_init_flag: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (x, y) in [(8, 16), (16, 8), (24, 16)] {
+            let mut grid = SideInfoGrid::new(64, 64);
+            let context = |grid: &SideInfoGrid, walk: &SliceWalkInputs| {
+                inter_cu_ctx(grid, walk, 16, 16, 3, 3)
+            };
+            assert_eq!(context(&grid, &walk).affine_flag_inc, 0);
+            grid.stamp_block(
+                x,
+                y,
+                8,
+                8,
+                CuSideInfo {
+                    pred_mode: CuPredMode::Inter,
+                    motion_model_idc: 1,
+                    cu_log2_w: 3,
+                    cu_log2_h: 3,
+                    ..Default::default()
+                },
+            );
+            let ctx = context(&grid, &walk);
+            assert_eq!(ctx.affine_flag_inc, 1);
+            walk.tree_gates.sps_cm_init_flag = false;
+            assert_eq!(context(&grid, &walk).affine_flag_inc, 0);
+            walk.tree_gates.sps_cm_init_flag = true;
+            grid.cur_tile = Some(crate::tiles::TileRect {
+                x0: 16,
+                y0: 16,
+                x1: 24,
+                y1: 24,
+            });
+            assert_eq!(context(&grid, &walk).affine_flag_inc, 0);
+        }
     }
 
     /// Round 397: `ctx_inc_neighbour_cells` (§9.3.4.2.4 eq. 1438 +
