@@ -945,41 +945,45 @@ mod tests {
         assert_eq!(stats.abs_mvd_bins, 4);
     }
 
-    /// bi_pred_idx == 1 suppresses the L1 MVD (Table 71): only the L0 MVD
-    /// pair is read after the regular-coded "0 1 0" prefix
-    /// (inter_pred_idc PRED_BI, bi_pred_idx 1). The bin budget proves the
-    /// suppression — exactly two abs_mvd components, not four.
+    /// §7.4.9.4 omits both reference indices and one list's MVD for a
+    /// nonzero bi_pred_idx. Use a nonzero vector to distinguish the lists.
     #[test]
-    fn explicit_amvp_bi_pred_idx_one_suppresses_l1_mvd() {
-        let toks = [
-            (69, 0, 0), // inter_pred_idc = 0 (PRED_BI)
-            (71, 0, 1), // bi_pred_idx bin 0
-            (71, 1, 0), // bi_pred_idx bin 1 → value 1
-            (73, 0, 1), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
-            (73, 0, 1), // L0 mvd_y abs
-                        // L1 MVD suppressed (bi_pred_idx == 1).
-        ];
-        let bs = regular_bins(&toks);
-        let mut eng = CabacEngine::new(&bs).unwrap();
-        let mut stats = ExplicitAmvpStats::default();
-        let d = read_explicit_amvp(
-            &mut eng,
-            EipdCtx::new(false),
-            InterToolGates::default(),
-            0,
-            true,
-            3,
-            3,
-            [0, 0],
-            &mut stats,
-        )
-        .unwrap();
-        assert_eq!(d.inter_pred_idc, PRED_BI);
-        assert_eq!(d.bi_pred_idx, 1);
-        assert!(d.l1.is_some()); // L1 active (ref present) but MVD suppressed
-        // Only two abs_mvd components consumed (L0 only) — the L1 MVD pair
-        // was skipped by the bi_pred_idx == 1 gate.
-        assert_eq!(stats.abs_mvd_bins, 2);
+    fn explicit_amvp_bi_pred_idx_omits_l0_for_one_and_l1_for_two() {
+        use crate::cabac::{CabacEncoder, encode_abs_mvd};
+
+        let zero = MotionVector::default();
+        let coded = MotionVector { x: -4, y: 0 };
+        for (idx, expected) in [(1, [zero, coded]), (2, [coded, zero])] {
+            let mut enc = CabacEncoder::new();
+            enc.encode_decision(69, 0, 0); // PRED_BI
+            enc.encode_decision(71, 0, 1);
+            enc.encode_decision(71, 1, (idx - 1) as u8);
+            encode_abs_mvd(&mut enc, 73, 0, 4);
+            enc.encode_bypass(1); // negative x
+            encode_abs_mvd(&mut enc, 73, 0, 0);
+            enc.encode_terminate(true);
+            let bs = enc.finish();
+            let mut eng = CabacEngine::new(&bs).unwrap();
+            let mut stats = ExplicitAmvpStats::default();
+            let d = read_explicit_amvp(
+                &mut eng,
+                EipdCtx::new(false),
+                InterToolGates::default(),
+                0,
+                true,
+                3,
+                3,
+                [1, 1],
+                &mut stats,
+            )
+            .unwrap();
+            assert_eq!(d.inter_pred_idc, PRED_BI);
+            assert_eq!(d.bi_pred_idx, idx);
+            assert_eq!([d.l0.unwrap().mvd, d.l1.unwrap().mvd], expected);
+            assert_eq!(stats.ref_idx_bins, 0);
+            assert_eq!(stats.abs_mvd_bins, 2);
+            assert!(eng.decode_terminate().unwrap());
+        }
     }
 
     /// ref_idx is present when num_ref_idx_active_minus1 > 0 && bi_pred_idx
