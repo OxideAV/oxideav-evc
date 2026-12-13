@@ -2530,10 +2530,12 @@ fn emit_leaf_bins<S: BinSink>(
             if is_b {
                 let (t, i) = sel.ctx(MainCtxTable::DirectModeFlag, 0);
                 enc.encode_decision(t, i, 0); // direct_mode_flag = 0
+                // Table 12, first column. Baseline always permits both lists.
                 let idc = match (l0.is_some(), l1.is_some()) {
-                    (true, false) => 0,
-                    (false, true) => 1,
-                    _ => 2,
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => unreachable!("explicit inter CU needs a reference"),
                 };
                 emit_inter_pred_idc(enc, sel, idc);
             }
@@ -3484,8 +3486,8 @@ mod tests {
         assert_eq!(st.direct_cus, out.stats.direct_cus);
         assert_eq!(
             st.inter_pred_idc_bins,
-            out.stats.inter_cus - out.stats.direct_cus,
-            "inter_pred_idc on every explicit CU"
+            2 * (out.stats.inter_cus - out.stats.direct_cus) - out.stats.bi_cus,
+            "inter_pred_idc has one bin for bi-prediction and two for uni-prediction"
         );
         assert_eq!(
             st.bi_pred_cus,

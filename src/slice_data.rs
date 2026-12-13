@@ -5920,18 +5920,18 @@ fn decode_inter_coding_unit(
             }
         }
         // MODE_INTER explicit MV (Baseline sps_admvp_flag == 0).
-        let mut inter_pred_idc = 0u32; // PRED_L0 default
+        let mut direction = crate::inter::PRED_L0;
         if inputs.slice_is_b {
             // Baseline + sps_admvp_flag = 0 → cMax = 2 (TR). Table 69,
             // per-bin ctxInc 0,1 under `sps_cm_init_flag == 1`.
             let table = crate::cabac_init::MainCtxTable::InterPredIdc;
             let (t, off) = sel.ctx(table, 0);
-            inter_pred_idc = eng.decode_tr_regular(2, 0, t, |b| off + (b as usize).min(1))?;
-            stats.inter_pred_idc_bins += 1;
+            let index = eng.decode_tr_regular(2, 0, t, |b| off + (b as usize).min(1))?;
+            direction = crate::inter::inter_pred_direction(index, 2);
+            stats.inter_pred_idc_bins += if index == 0 { 1 } else { 2 };
         }
-        // PRED_L0 = 0, PRED_L1 = 1, PRED_BI = 2 (Table 8 mapping).
-        let use_l0 = inter_pred_idc != 1;
-        let use_l1 = inputs.slice_is_b && inter_pred_idc != 0;
+        let use_l0 = direction != crate::inter::PRED_L1;
+        let use_l1 = direction != crate::inter::PRED_L0;
         let mut mvl0 = MotionVector::default();
         let mut mvl1 = MotionVector::default();
         let mut ref_idx_l0 = 0u32;

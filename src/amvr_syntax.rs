@@ -143,10 +143,8 @@ pub fn read_merge_idx(
 /// §7.3.8.4 + §9.3.3 + Table 69 — read `inter_pred_idc` (TR `cMax =
 /// ( !sps_admvp_flag || nCbW + nCbH > 12 ) ? 2 : 1`; per-bin ctxInc 0,1).
 ///
-/// Resolves the B-slice prediction direction: 0 = PRED_L0, 1 = PRED_L1,
-/// 2 = PRED_BI (Table 8). Present only when `slice_type == B` (spec line
-/// 2913); the caller applies that gate. The dimensions are in luma
-/// samples so the §9.3.3 area-dependent `cMax` matches.
+/// Returns the Table 12 prediction direction for a B slice. A small
+/// ADMVP block can use only one list. Dimensions are in luma samples.
 pub fn read_inter_pred_idc(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
@@ -164,7 +162,7 @@ pub fn read_inter_pred_idc(
         off + inter_pred_idc_ctx_inc(bin_idx).unwrap_or(0)
     })?;
     stats.inter_pred_idc_bins += bins;
-    Ok(v)
+    Ok(crate::inter::inter_pred_direction(v, c_max))
 }
 
 /// §7.3.8.4 + §9.3.3 + Table 71 — read `bi_pred_idx` (TR cMax = 2;
@@ -343,28 +341,25 @@ mod tests {
         assert_eq!(stats.merge_idx_bins, 3);
     }
 
-    /// inter_pred_idc value 2 (PRED_BI) on a large admvp block (cMax 2):
-    /// "1 1" with no terminator → value 2 in two bins.
     #[test]
-    fn inter_pred_idc_bi_large_block() {
-        let bs = tr_bins_capped(2, 2, 1);
-        let mut eng = CabacEngine::new(&bs).unwrap();
-        let mut stats = InterModeGateStats::default();
-        let v = read_inter_pred_idc(&mut eng, EipdCtx::new(false), true, 8, 8, &mut stats).unwrap();
-        assert_eq!(v, crate::inter::PRED_BI);
-        assert_eq!(stats.inter_pred_idc_bins, 2);
-    }
-
-    /// inter_pred_idc on a small admvp block saturates at cMax 1: a single
-    /// "1" bin (no terminator) reads PRED_L1.
-    #[test]
-    fn inter_pred_idc_small_block_caps_unipred() {
-        let bs = tr_bins_capped(1, 1, 1);
-        let mut eng = CabacEngine::new(&bs).unwrap();
-        let mut stats = InterModeGateStats::default();
-        let v = read_inter_pred_idc(&mut eng, EipdCtx::new(false), true, 4, 4, &mut stats).unwrap();
-        assert_eq!(v, crate::inter::PRED_L1);
-        assert_eq!(stats.inter_pred_idc_bins, 1);
+    fn inter_pred_idc_uses_the_table_12_alphabet() {
+        use crate::inter::{PRED_BI, PRED_L0, PRED_L1};
+        for (admvp, width, c_max, directions) in [
+            (false, 4, 2, &[PRED_BI, PRED_L0, PRED_L1][..]),
+            (true, 4, 1, &[PRED_L0, PRED_L1][..]),
+            (true, 8, 2, &[PRED_BI, PRED_L0, PRED_L1][..]),
+        ] {
+            for (index, &expected) in directions.iter().enumerate() {
+                let bs = tr_bins_capped(index as u32, c_max, 1);
+                let mut eng = CabacEngine::new(&bs).unwrap();
+                let mut stats = InterModeGateStats::default();
+                let direction =
+                    read_inter_pred_idc(&mut eng, EipdCtx::new(false), admvp, width, 8, &mut stats)
+                        .unwrap();
+                assert_eq!(direction, expected);
+                assert_eq!(stats.inter_pred_idc_bins, (index as u32 + 1).min(c_max));
+            }
+        }
     }
 
     /// bi_pred_idx value 0 (both MVDs present): single leading-0 bin.

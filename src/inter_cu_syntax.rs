@@ -432,7 +432,7 @@ impl ExplicitAffineDecision {
 /// on the `sps_admvp_flag == 1` path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExplicitAmvpDecision {
-    /// `inter_pred_idc` — PRED_L0 / PRED_L1 / PRED_BI (Table 8). For a
+    /// `inter_pred_idc` — PRED_L0 / PRED_L1 / PRED_BI (Table 12). For a
     /// P slice this is forced PRED_L0 (the element is absent).
     pub inter_pred_idc: u32,
     /// `bi_pred_idx` — the per-list MVD-present selector (0 when not
@@ -926,15 +926,14 @@ mod tests {
         assert_eq!(stats.abs_mvd_bins, 2);
     }
 
-    /// Explicit-AMVP B-slice bi-pred: inter_pred_idc PRED_BI ("1 1",
+    /// Explicit-AMVP B-slice bi-pred: inter_pred_idc PRED_BI ("0",
     /// cMax 2 large block) then bi_pred_idx "0" (both lists' MVD present).
     /// These are regular-coded so decode exactly; the L0/L1 presence +
     /// the inter_pred_idc / bi_pred_idx bin counts are contractual.
     #[test]
     fn explicit_amvp_b_bipred_both_lists() {
         let toks = [
-            (69, 0, 1), // inter_pred_idc bin 0
-            (69, 1, 1), // inter_pred_idc bin 1 → value 2 = PRED_BI
+            (69, 0, 0), // inter_pred_idc = 0 (PRED_BI)
             (71, 0, 0), // bi_pred_idx "0" → 0 (both lists' MVD present)
             (73, 0, 0), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
             (73, 0, 0), // L0 mvd_y abs
@@ -960,21 +959,20 @@ mod tests {
         assert_eq!(d.bi_pred_idx, 0);
         assert!(d.l0.is_some());
         assert!(d.l1.is_some());
-        assert_eq!(stats.gate.inter_pred_idc_bins, 2);
+        assert_eq!(stats.gate.inter_pred_idc_bins, 1);
         assert_eq!(stats.gate.bi_pred_idx_bins, 1);
         // four abs_mvd EG0 components (two per list).
         assert_eq!(stats.abs_mvd_bins, 4);
     }
 
     /// bi_pred_idx == 1 suppresses the L1 MVD (Table 71): only the L0 MVD
-    /// pair is read after the regular-coded "1 1 1 0" prefix
+    /// pair is read after the regular-coded "0 1 0" prefix
     /// (inter_pred_idc PRED_BI, bi_pred_idx 1). The bin budget proves the
     /// suppression — exactly two abs_mvd components, not four.
     #[test]
     fn explicit_amvp_bi_pred_idx_one_suppresses_l1_mvd() {
         let toks = [
-            (69, 0, 1), // inter_pred_idc bin 0
-            (69, 1, 1), // bin 1 → PRED_BI
+            (69, 0, 0), // inter_pred_idc = 0 (PRED_BI)
             (71, 0, 1), // bi_pred_idx bin 0
             (71, 1, 0), // bi_pred_idx bin 1 → value 1
             (73, 0, 0), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)

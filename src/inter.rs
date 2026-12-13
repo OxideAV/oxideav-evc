@@ -1033,12 +1033,24 @@ pub fn merge_idx_ctx_inc(bin_idx: u32) -> Result<usize> {
 //   * `bi_pred_idx` — TR, `cMax = 2`, cRiceParam 0. The §9.3.4.2 ctxInc
 //     is positional 0,1 (Table 71).
 
-/// PRED_L0 (uni-directional, list 0). Table 8 mapping.
+/// PRED_L0 (uni-directional, list 0). Internal direction identifier.
 pub const PRED_L0: u32 = 0;
-/// PRED_L1 (uni-directional, list 1). Table 8 mapping.
+/// PRED_L1 (uni-directional, list 1). Internal direction identifier.
 pub const PRED_L1: u32 = 1;
-/// PRED_BI (bi-directional). Table 8 mapping.
+/// PRED_BI (bi-directional). Internal direction identifier.
 pub const PRED_BI: u32 = 2;
+
+/// Table 12 maps a coded index to a direction. The small-block ADMVP
+/// alphabet omits bi-prediction, so its two indices already match our
+/// list identifiers. The other alphabet puts bi-prediction first.
+pub(crate) fn inter_pred_direction(index: u32, c_max: u32) -> u32 {
+    debug_assert!(index <= c_max);
+    if c_max == 1 {
+        index
+    } else {
+        [PRED_BI, PRED_L0, PRED_L1][index as usize]
+    }
+}
 
 /// §9.3.3 — `inter_pred_idc` TR `cMax` on the §7.3.8.4 inter path:
 /// `( !sps_admvp_flag || nCbW + nCbH > 12 ) ? 2 : 1`. The `cMax = 1`
@@ -2210,7 +2222,7 @@ mod tests {
         assert_eq!(bi_pred_idx_ctx_inc(0).unwrap(), 0);
         assert_eq!(bi_pred_idx_ctx_inc(1).unwrap(), 1);
         assert!(bi_pred_idx_ctx_inc(BI_PRED_IDX_MAX).is_err());
-        // Table 8 direction constants.
+        // Keep the public direction identifiers stable.
         assert_eq!((PRED_L0, PRED_L1, PRED_BI), (0, 1, 2));
     }
 
