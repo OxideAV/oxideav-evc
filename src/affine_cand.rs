@@ -428,13 +428,12 @@ fn corner_from_collocated<C>(
     x_cb: i32,
     y_cb: i32,
     ctb_log2_size_y: u32,
-    poc: PocContext,
     bounds: PicBounds,
     slice_is_b: bool,
     mut col_at: C,
 ) -> CornerMv
 where
-    C: FnMut(i32, i32) -> CollocatedMv,
+    C: FnMut(i32, i32) -> Option<(CollocatedMv, PocContext)>,
 {
     // The §8.5.3.4 same-CTB-row + in-picture gate.
     let in_bounds = (y_cb >> ctb_log2_size_y) == (y_col >> ctb_log2_size_y)
@@ -446,7 +445,10 @@ where
     // Snap to the 8×8 collocated grid and run §8.5.2.3.4.
     let x_col_cb = (x_col >> 3) << 3;
     let y_col_cb = (y_col >> 3) << 3;
-    let res = tmvp_collocated_mv(col_at(x_col_cb, y_col_cb), poc, x_cb, y_cb, bounds);
+    let Some((mv, poc)) = col_at(x_col_cb, y_col_cb) else {
+        return CornerMv::default();
+    };
+    let res = tmvp_collocated_mv(mv, poc, x_cb, y_cb, bounds);
 
     // eqs. 778-784 / 791-797: refIdxLXCorner = 0; list 1 is B-slice-only.
     let l0 = matches!(
@@ -515,12 +517,46 @@ pub fn resolve_affine_corners<N, C>(
     ctb_log2_size_y: u32,
     poc: PocContext,
     bounds: PicBounds,
-    mut nb_at: N,
+    nb_at: N,
     mut col_at: C,
 ) -> AffineCorners
 where
     N: FnMut(i32, i32) -> NeighbourMv,
     C: FnMut(i32, i32) -> CollocatedMv,
+{
+    resolve_affine_corners_with_poc(
+        x_cb,
+        y_cb,
+        cb_width,
+        cb_height,
+        avail_lr,
+        slice_is_b,
+        ctb_log2_size_y,
+        bounds,
+        nb_at,
+        |x, y| Some((col_at(x, y), poc)),
+    )
+}
+
+/// In LR_00 both bottom corners use temporal motion. Their collocated
+/// cells can refer to different pictures, so obtain the scaling distances
+/// together with each vector at the snapped sample location.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_affine_corners_with_poc<N, C>(
+    x_cb: i32,
+    y_cb: i32,
+    cb_width: u32,
+    cb_height: u32,
+    avail_lr: AvailLr,
+    slice_is_b: bool,
+    ctb_log2_size_y: u32,
+    bounds: PicBounds,
+    mut nb_at: N,
+    mut col_at: C,
+) -> AffineCorners
+where
+    N: FnMut(i32, i32) -> NeighbourMv,
+    C: FnMut(i32, i32) -> Option<(CollocatedMv, PocContext)>,
 {
     use AffineNbName::*;
     let pos = affine_merge_nb_positions(x_cb, y_cb, cb_width, cb_height);
@@ -557,7 +593,6 @@ where
             x_cb,
             y_cb,
             ctb_log2_size_y,
-            poc,
             bounds,
             slice_is_b,
             &mut col_at,
@@ -576,7 +611,6 @@ where
             x_cb,
             y_cb,
             ctb_log2_size_y,
-            poc,
             bounds,
             slice_is_b,
             &mut col_at,
@@ -841,9 +875,9 @@ pub fn build_affine_merge_cand_list(
 ///
 /// Returns the `affineMergeCandList[ affine_merge_idx ]` entry; the caller
 /// reads its `num_cp_mv()` + per-list CPMVs/refIdx/predFlag for the
-/// §8.5.3.7 subblock-MV derivation (eqs. 735-741). `merge_idx` is bounded
-/// by 4 (the TR-coded `affine_merge_idx`, cMax = 4); an out-of-range index
-/// returns `None`.
+/// §8.5.3.7 subblock-MV derivation (eqs. 735-741). The TR binarization
+/// can represent 5, but §8.5.3.2 defines only slots 0 through 4. An
+/// out-of-range index returns `None`.
 pub fn select_affine_merge_candidate(list: &[AffineCand], merge_idx: usize) -> Option<AffineCand> {
     list.get(merge_idx).copied()
 }
@@ -1207,6 +1241,8 @@ mod tests {
         let corners = AffineCorners::default();
         let list = build_affine_merge_cand_list(&inherited, &corners, false, 0, 0, 16, 16, 128);
         assert_eq!(list.len(), 5);
+        assert_eq!(select_affine_merge_candidate(&list, 4), Some(list[4]));
+        assert_eq!(select_affine_merge_candidate(&list, 5), None);
         for cand in &list {
             assert_eq!(cand.motion_model_idc, 1);
             assert!(cand.l0.pred_flag);

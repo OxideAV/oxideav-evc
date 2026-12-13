@@ -5011,7 +5011,7 @@ fn admvp_temporal_merge_cands(
 /// corner-cell MVs onto the current block per §8.5.3.3 (after the
 /// step-4 same-covering-CU pruning). The §8.5.3.4 constructed candidates
 /// Const1..Const6 (from the grid-resolved corners, including the
-/// corner-3 collocated fallback when a `ColPic` is threaded) and the
+/// temporal bottom corners when a `ColPic` is threaded) and the
 /// step-9 zero-CPMV tail fill the rest of the list.
 #[allow(clippy::too_many_arguments)]
 fn admvp_affine_merge_motion(
@@ -5028,12 +5028,20 @@ fn admvp_affine_merge_motion(
         pic_width_in_luma_samples: inputs.walk.pic_width as i32,
         pic_height_in_luma_samples: inputs.walk.pic_height as i32,
     };
-    // LR_10 has only the bottom-right temporal corner. Resolve the
-    // motion and its reference POCs together, as for translational merge.
-    let (col_mv, poc_ctx) = match (inputs.col_pic.as_ref(), inputs.pocs.ref_pocs_l0.first()) {
-        (Some(col), Some(&r0)) => {
-            let x_col = ((x0 + n_cb_w) as i32 >> 3) << 3;
-            let y_col = ((y0 + n_cb_h) as i32 >> 3) << 3;
+    let lr = admvp_avail_lr(side_info, x0 as i32, y0 as i32, n_cb_w as i32);
+    let corners = crate::affine_cand::resolve_affine_corners_with_poc(
+        x0 as i32,
+        y0 as i32,
+        n_cb_w,
+        n_cb_h,
+        lr,
+        inputs.slice_is_b,
+        inputs.walk.ctb_log2_size_y,
+        bounds,
+        |xn, yn| merge_neighbour_mv_from_grid(side_info, xn, yn),
+        |x_col, y_col| {
+            let col = inputs.col_pic.as_ref()?;
+            let &r0 = inputs.pocs.ref_pocs_l0.first()?;
             let cell = col.cell_at(x_col, y_col, source);
             let poc = crate::tmvp::PocInputs {
                 curr_poc: inputs.pocs.curr_poc,
@@ -5042,44 +5050,20 @@ fn admvp_affine_merge_motion(
                 col_pic_poc: col.col_poc,
             }
             .derive(cell.col_ref_l0_poc, cell.col_ref_l1_poc);
-            (cell.mv, poc)
-        }
-        _ => (
-            crate::tmvp::CollocatedMv::default(),
-            crate::tmvp::PocContext {
-                curr_poc_diff_l0: 1,
-                curr_poc_diff_l1: 1,
-                col_poc_diff_l0: 0,
-                col_poc_diff_l1: 0,
-            },
-        ),
-    };
-    let corners = crate::affine_cand::resolve_affine_corners(
-        x0 as i32,
-        y0 as i32,
-        n_cb_w,
-        n_cb_h,
-        crate::neighbour::AvailLr::Lr10,
-        inputs.slice_is_b,
-        inputs.walk.ctb_log2_size_y,
-        poc_ctx,
-        bounds,
-        |xn, yn| merge_neighbour_mv_from_grid(side_info, xn, yn),
-        |_, _| col_mv,
+            Some((cell.mv, poc))
+        },
     );
-    // §8.5.3.2 steps 2-4 — the five inherited (model-based) neighbours,
-    // resolved from the per-CU CPMV store in the §8.5.3.2 step-3 visiting
-    // order (Baseline split order ⇒ availLR = LR_10 ⇒ A1, B1, B0, A0,
-    // B2), then the step-4 same-covering-CU pruning.
+    // §8.5.3.2 steps 2-4 use the same neighbour availability as the
+    // corner scan, including right-first partitions.
     let nb_pos =
         crate::affine_cand::affine_merge_nb_positions(x0 as i32, y0 as i32, n_cb_w, n_cb_h);
-    let order = crate::affine_cand::affine_merge_inherited_order(crate::neighbour::AvailLr::Lr10);
+    let order = crate::affine_cand::affine_merge_inherited_order(lr);
     let mut inherited: crate::affine_cand::InheritedNeighbours = Default::default();
     for (slot, name) in order.iter().enumerate() {
         let (xn, yn) = name.location(&nb_pos);
         inherited[slot] = affine_neighbour_from_grid(side_info, xn, yn);
     }
-    prune_inherited_neighbours_lr10(&mut inherited);
+    prune_inherited_neighbours(&mut inherited);
     let list = crate::affine_cand::build_affine_merge_cand_list(
         &inherited,
         &corners,
@@ -7171,13 +7155,10 @@ fn affine_neighbour_from_grid(
     }
 }
 
-/// §8.5.3.2 step-4, `availLR != LR_01` shape — drop a later inherited
-/// neighbour whose covering coding block (`CbPosX/CbPosY`) equals an
-/// earlier one's. Slots in the step-3 visiting order:
-/// `0 = A1, 1 = B1, 2 = B0, 3 = A0, 4 = B2`; the rules are
-/// `B1 == B0 → drop B0`, `A1 == A0 → drop A0`, `B1 == B2 → drop B2`,
-/// `A1 == B2 → drop B2`.
-fn prune_inherited_neighbours_lr10(inherited: &mut crate::affine_cand::InheritedNeighbours) {
+/// §8.5.3.2 step 4 compares the same slot pairs in both visiting
+/// orders. LR_01 visits C1, B3, B2, C0, B0. All other cases visit
+/// A1, B1, B0, A0, B2.
+fn prune_inherited_neighbours(inherited: &mut crate::affine_cand::InheritedNeighbours) {
     let same_cb = |a: &crate::affine_cand::AffineNeighbour,
                    b: &crate::affine_cand::AffineNeighbour| {
         a.available_flag
@@ -7185,17 +7166,10 @@ fn prune_inherited_neighbours_lr10(inherited: &mut crate::affine_cand::Inherited
             && a.src_l0.x_nb == b.src_l0.x_nb
             && a.src_l0.y_nb == b.src_l0.y_nb
     };
-    if same_cb(&inherited[1], &inherited[2]) {
-        inherited[2].available_flag = false; // B1 == B0 → drop B0
-    }
-    if same_cb(&inherited[0], &inherited[3]) {
-        inherited[3].available_flag = false; // A1 == A0 → drop A0
-    }
-    if same_cb(&inherited[1], &inherited[4]) {
-        inherited[4].available_flag = false; // B1 == B2 → drop B2
-    }
-    if same_cb(&inherited[0], &inherited[4]) {
-        inherited[4].available_flag = false; // A1 == B2 → drop B2
+    for (earlier, later) in [(1, 2), (0, 3), (1, 4), (0, 4)] {
+        if same_cb(&inherited[earlier], &inherited[later]) {
+            inherited[later].available_flag = false;
+        }
     }
 }
 
@@ -15895,6 +15869,65 @@ mod tests {
         assert_ne!(expect, MotionVector::default(), "non-trivial inheritance");
     }
 
+    #[test]
+    fn affine_merge_inherits_from_the_right_when_decoded_first() {
+        // A right-first partition gives LR_01. Its first inherited
+        // candidate is C1 on the right, even with no coded top row.
+        let mut grid = SideInfoGrid::new(64, 64);
+        let mv = MotionVector::quarter_pel(12, -4);
+        let right =
+            AffineCuMotion::from_control_points(16, 16, 2, 1, [Some((0, [mv; 3])), None]).unwrap();
+        stamp_affine_side_info(&mut grid, &right, 16, 0, 16, 16, 0, 22);
+        let inputs = cpmv_store_inputs();
+        let motion =
+            admvp_affine_merge_motion(&inputs, TmvpSource::PerList, &grid, 0, 0, 0, 16, 16)
+                .unwrap();
+        assert_eq!(motion.l0.unwrap().center, mv);
+    }
+
+    #[test]
+    fn affine_merge_temporal_corners_resolve_their_own_reference_pocs() {
+        // LR_00 with only B2 spatially available. Const3 uses that
+        // zero top-left and two distinct temporal bottom corners.
+        let mut spatial = SideInfoGrid::new(64, 64);
+        let cell = |ref_idx_l0, mv_l0_x, mv_l0_y| CuSideInfo {
+            pred_mode: CuPredMode::Inter,
+            ref_idx_l0,
+            mv_l0_x,
+            mv_l0_y,
+            cu_log2_w: 2,
+            cu_log2_h: 2,
+            ..Default::default()
+        };
+        spatial.stamp_block(12, 12, 4, 4, cell(0, 0, 0));
+        let mut col = SideInfoGrid::new(64, 64);
+        col.stamp_block(8, 32, 4, 4, cell(0, 0, 8));
+        col.stamp_block(32, 32, 4, 4, cell(1, 12, 0));
+        let mut inputs = cpmv_store_inputs();
+        inputs.walk.ctb_log2_size_y = 6;
+        inputs.pocs = InterPocs {
+            curr_poc: 8,
+            ref_pocs_l0: &[4],
+            ref_pocs_l1: &[],
+        };
+        inputs.col_pic = Some(ColPicInputs {
+            grid: &col,
+            col_poc: 10,
+            ref_pocs_l0: &[8, 6],
+            ref_pocs_l1: &[],
+        });
+        let motion =
+            admvp_affine_merge_motion(&inputs, TmvpSource::PerList, &spatial, 0, 16, 16, 16, 16)
+                .unwrap();
+        assert_eq!(motion.motion_model_idc, 2);
+        // BL scales by 4/2 to (0,16). BR scales by 4/4 to (12,0).
+        // Complete the missing top-right from BR + TL - BL (eq. 813).
+        let mv = MotionVector::quarter_pel;
+        let cp = [mv(0, 0), mv(12, -16), mv(0, 16)];
+        let expected = crate::affine::affine_subblock_mvs(16, 16, 3, &cp, 2, 2);
+        assert_eq!(motion.l0.unwrap().field, expected);
+    }
+
     /// §8.5.3.5 — an explicit-affine CU at (16, 0) with `mvp_flag = 0`
     /// selects the inherited group-A predictor (A1 matched on refIdx 0)
     /// rather than the constructed/corner fallback.
@@ -15964,7 +15997,7 @@ mod tests {
         // All five from the same covering CU at (0, 0):
         // [A1, B1, B0, A0, B2].
         let mut all_same = [nb_at(0, 0); 5];
-        prune_inherited_neighbours_lr10(&mut all_same);
+        prune_inherited_neighbours(&mut all_same);
         assert!(all_same[0].available_flag, "A1 kept");
         assert!(all_same[1].available_flag, "B1 kept (no A1-vs-B1 rule)");
         assert!(!all_same[2].available_flag, "B0 dropped (== B1)");
@@ -15978,7 +16011,7 @@ mod tests {
             nb_at(0, 16),
             nb_at(48, 0),
         ];
-        prune_inherited_neighbours_lr10(&mut distinct);
+        prune_inherited_neighbours(&mut distinct);
         assert!(distinct.iter().all(|n| n.available_flag));
         // B2 sharing only A1's CU is dropped by the fourth rule.
         let mut a1_b2 = [
@@ -15988,7 +16021,7 @@ mod tests {
             nb_at(0, 16),
             nb_at(0, 0),
         ];
-        prune_inherited_neighbours_lr10(&mut a1_b2);
+        prune_inherited_neighbours(&mut a1_b2);
         assert!(!a1_b2[4].available_flag, "B2 dropped (== A1)");
     }
 
