@@ -2383,13 +2383,10 @@ impl QpState {
     }
 }
 
-/// §7.3.8.3 dquant block — derive the subtree's new `cuQpDeltaCode`
-/// (spec lines 2660-2677). Fires only when `cu_qp_delta_enabled_flag &&
-/// sps_dquant_flag` on the `sps_btt_flag == 1` path, inside the same
-/// presence region as the BTT group (`(log2CbWidth > 2 ||
-/// log2CbHeight > 2) && in-picture`). Returns `Some(newCode)` when the
-/// marking fires — the caller then resets the `isCuQpDeltaCoded` latch
-/// for the subtree — or `None` to inherit the current code + latch.
+/// §7.3.8.3 DQUANT marking. A new code resets the once-per-area
+/// latch, while `None` keeps the enclosing area's state. The printed
+/// syntax nests this block under BTT. The ISO DQP_B and ADDB_A streams
+/// also use it on quad trees, with `split_cu_flag` as the split test.
 fn derive_cu_qp_delta_code(
     walk: &SliceWalkInputs,
     r: &SplitResolution,
@@ -2398,7 +2395,7 @@ fn derive_cu_qp_delta_code(
     cb_within_picture: bool,
     inherited_code: u8,
 ) -> Option<u8> {
-    if !(walk.cu_qp_delta_enabled && walk.sps_dquant_flag && walk.tree_gates.sps_btt_flag) {
+    if !(walk.cu_qp_delta_enabled && walk.sps_dquant_flag) {
         return None;
     }
     if !cb_within_picture || (log2_cb_width <= 2 && log2_cb_height <= 2) {
@@ -2406,7 +2403,7 @@ fn derive_cu_qp_delta_code(
     }
     let logsum = log2_cb_width + log2_cb_height;
     let area = walk.cu_qp_delta_area;
-    if !r.btt_flag && logsum >= area && inherited_code != 2 {
+    if !r.btt_flag && !r.split_cu_flag && logsum >= area && inherited_code != 2 {
         if log2_cb_width > walk.max_tb_log2_size_y || log2_cb_height > walk.max_tb_log2_size_y {
             Some(2)
         } else {
@@ -17061,6 +17058,51 @@ mod tests {
             crate::eipd_syntax::EipdCtx::new(true).offset(MainCtxTable::MergeIdx),
             0
         );
+    }
+
+    #[test]
+    fn dquant_quad_areas_gate_delta_once_and_restart_at_next_ctu() {
+        use crate::cabac::CabacEncoder;
+        let mut enc = CabacEncoder::new();
+        // A split 32×32 area (code 2) reads one delta even though all
+        // four leaves have zero CBFs. The next unsplit area (code 1)
+        // reads a fresh delta alongside its luma DC residual.
+        enc.encode_decision(41, 0, 1);
+        for leaf in 0..5 {
+            enc.encode_decision(41, 0, 0); // unsplit
+            enc.encode_decision(62, 0, 0); // intra_pred_mode
+            enc.encode_decision(76, 0, 0); // cbf_cb
+            enc.encode_decision(77, 0, 0); // cbf_cr
+            enc.encode_decision(75, 0, u8::from(leaf == 4));
+            if leaf == 0 || leaf == 4 {
+                enc.encode_decision(78, 0, 1); // abs delta 1
+                enc.encode_decision(78, 0, 0);
+                enc.encode_bypass(u8::from(leaf == 4));
+            }
+        }
+        enc.encode_decision(84, 0, 0);
+        enc.encode_decision(85, 0, 0);
+        enc.encode_bypass(0);
+        enc.encode_decision(86, 0, 1);
+        enc.encode_terminate(true);
+        let walk = SliceWalkInputs {
+            pic_width: 64,
+            pic_height: 32,
+            cu_qp_delta_enabled: true,
+            sps_dquant_flag: true,
+            cu_qp_delta_area: 10,
+            ..Default::default()
+        };
+        let decode = SliceDecodeInputs {
+            slice_qp: 22,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            ..Default::default()
+        };
+        let (_, stats) = decode_baseline_idr_slice(&enc.finish(), walk, decode).unwrap();
+        assert_eq!(stats.coding_units, 5);
+        assert_eq!(stats.cu_qp_delta_abs_bins, 2);
+        assert_eq!(stats.coeff_runs, 1);
     }
 
     /// Round 397: §7.3.8.3 DQUANT `cuQpDeltaCode = 1` + the §7.3.8.5
