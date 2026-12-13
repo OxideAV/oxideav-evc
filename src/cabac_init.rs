@@ -241,7 +241,11 @@ pub const TABLE_86_COEFF_LAST_FLAG_INIT: &[u16] = &[421, 337, 33, 790];
 pub const TABLE_87_LAST_SIG_COEFF_X_PREFIX_INIT: &[u16] = &[
     762, 310, 288, 828, 342, 451, 502, 51, // 0..7
     97, 416, 662, 890, 340, 146, 20, 337, // 8..15
-    468, 216, 66, 54, 216, 892, 84, 581, // 16..23
+    // The 2020 printing repeats 216 at 17 and 20. Separating the
+    // final 64-point context from the three chroma contexts gives
+    // pre = 330 at QP 29 (ADCC_A) and 260 at QP 34 (AFF_A and
+    // DMVR_A). Equation 1425 gives seed 975 for that slope.
+    468, 975, 216, 66, 54, 892, 84, 581, // 16..23
     600, 278, 419, 372, 568, 408, 485, 338, // 24..31
     632, 666, 732, 16, 178, 180, 585, 581, // 32..39
     34, 257, // 40..41
@@ -1086,6 +1090,11 @@ mod tests {
         assert_eq!(t.len(), 42);
         assert_eq!(t[0], 762);
         assert_eq!(t[11], 890);
+        assert_eq!(&t[17..21], &[975, 216, 66, 54]);
+        let ctx = init_contexts_from_init_value(t[17], 29);
+        assert_eq!((ctx.val_mps, ctx.val_state), (0, 182));
+        let ctx = init_contexts_from_init_value(t[17], 34);
+        assert_eq!((ctx.val_mps, ctx.val_state), (0, 252));
         assert_eq!(t[21], 892);
         assert_eq!(t[34], 732);
         assert_eq!(t[41], 257);

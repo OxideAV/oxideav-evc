@@ -25,7 +25,7 @@
 //!    `numNZ > 8`): `coeff_abs_level_remaining` per §9.3.3.8 — all
 //!    **bypass**: a TR prefix over `cMax = numBinRem << cRiceParam`
 //!    (Table 94 `numBinRem`, the §9.3.4.2.10 eqs. 1466-1471 +
-//!    Table 98 Rice parameter) chained to a `k = cRiceParam + 1` EGk
+//!    Table 98 Rice parameter) chained to a `k = cRiceParam` EGk
 //!    suffix, added onto the §7.3.8.8 `baseLevel` (2 + countFirstBCoef
 //!    for the first 8 coefficients until a level ≥ 2 lands, 1 after);
 //! 5. `coeff_signs_group` — one **bypass** bin per non-zero
@@ -71,6 +71,20 @@ pub struct AdccStats {
 
 /// Table 94 — `numBinRem` per `cRiceParam`.
 const NUM_BIN_REM: [u32; 4] = [6, 5, 6, 3];
+
+/// Tables 89 and 90 are partitioned within each initType. The
+/// increments in §9.3.4.2.7–9 are local to these groups. Table 89
+/// holds three groups of 13 luma contexts and eight chroma contexts.
+/// Rectangular blocks use the shorter transform dimension. Table 90
+/// has 13 luma and five chroma contexts shared by both level flags.
+fn context_offsets(c_idx: u32, log2_w: u32, log2_h: u32) -> (usize, usize) {
+    if c_idx == 0 {
+        let size_class = log2_w.min(log2_h).clamp(2, 4) - 2;
+        (13 * size_class as usize, 0)
+    } else {
+        (39, 13)
+    }
+}
 
 /// §9.3.4.2.7/.8/.9/.10 neighbour stencil over the (partially decoded)
 /// `TransCoeffLevel` array: fold the five neighbours
@@ -167,7 +181,7 @@ fn decode_last_sig_suffix(
 
 /// §9.3.3.8 — decode one `coeff_abs_level_remaining` (all bypass): the
 /// TR prefix over `cMax = numBinRem << cRiceParam` chained to the
-/// `k = cRiceParam + 1` EGk suffix.
+/// `k = cRiceParam` EGk suffix.
 fn decode_abs_level_remaining(eng: &mut CabacEngine, c_rice_param: u32) -> Result<u32> {
     let num_bin_rem = NUM_BIN_REM[c_rice_param.min(3) as usize];
     let c_max = num_bin_rem << c_rice_param;
@@ -186,8 +200,10 @@ fn decode_abs_level_remaining(eng: &mut CabacEngine, c_rice_param: u32) -> Resul
         }
         Ok((prefix << c_rice_param) + suffix)
     } else {
-        // All-ones prefix → eq. 1433 EGk suffix with k = cRiceParam + 1.
-        let suffix = eng.decode_egk_bypass(c_rice_param + 1)?;
+        // The ISO 23094-4 streams continue at the same Rice order.
+        // The extra increment printed after eq. 1433 would consume
+        // an additional suffix bit, displacing the following signs.
+        let suffix = eng.decode_egk_bypass(c_rice_param)?;
         Ok(c_max + suffix)
     }
 }
@@ -225,6 +241,7 @@ pub(crate) fn decode_residual_coding_adv(
         )));
     }
     stats.blocks += 1;
+    let (sig_offset, level_offset) = context_offsets(c_idx, log2_tb_width, log2_tb_height);
 
     // §7.3.8.8 codes both TR prefixes before either FL suffix.
     let prefix_x = decode_last_sig_prefix(
@@ -283,7 +300,7 @@ pub(crate) fn decode_residual_coding_adv(
                         stencil_sum(levels, xc, yc, log2_tb_width, log2_tb_height, |v| {
                             (v != 0) as u32
                         });
-                    ctx_inc_sig_coeff_flag(c_idx, xc, yc, num_flags)
+                    sig_offset + ctx_inc_sig_coeff_flag(c_idx, xc, yc, num_flags)
                 } else {
                     0
                 };
@@ -316,7 +333,7 @@ pub(crate) fn decode_residual_coding_adv(
                 let num_flags = stencil_sum(levels, xc, yc, log2_tb_width, log2_tb_height, |v| {
                     (v.unsigned_abs() > 1) as u32
                 });
-                ctx_inc_coeff_abs_level_greater_a(c_idx, xc, yc, is_last, num_flags)
+                level_offset + ctx_inc_coeff_abs_level_greater_a(c_idx, xc, yc, is_last, num_flags)
             } else {
                 0
             };
@@ -343,7 +360,7 @@ pub(crate) fn decode_residual_coding_adv(
                 let num_flags = stencil_sum(levels, xc, yc, log2_tb_width, log2_tb_height, |v| {
                     (v.unsigned_abs() > 2) as u32
                 });
-                ctx_inc_coeff_abs_level_greater_b(c_idx, xc, yc, is_last, num_flags)
+                level_offset + ctx_inc_coeff_abs_level_greater_b(c_idx, xc, yc, is_last, num_flags)
             } else {
                 0
             };
@@ -438,7 +455,7 @@ fn encode_last_sig_suffix<S: BinSink>(enc: &mut S, (suffix, suffix_len): (u32, u
 
 /// §9.3.3.8 — write one `coeff_abs_level_remaining` (all bypass): the
 /// TR prefix over `cMax = numBinRem << cRiceParam` chained to the
-/// `k = cRiceParam + 1` EGk suffix — the dual of `decode_abs_level_remaining`.
+/// `k = cRiceParam` EGk suffix — the dual of `decode_abs_level_remaining`.
 fn encode_abs_level_remaining<S: BinSink>(enc: &mut S, c_rice_param: u32, value: u32) {
     let num_bin_rem = NUM_BIN_REM[c_rice_param.min(3) as usize];
     let c_max = num_bin_rem << c_rice_param;
@@ -455,7 +472,7 @@ fn encode_abs_level_remaining<S: BinSink>(enc: &mut S, c_rice_param: u32, value:
         for _ in 0..num_bin_rem {
             enc.encode_bypass(1);
         }
-        encode_egk_bypass(enc, c_rice_param + 1, value - c_max);
+        encode_egk_bypass(enc, c_rice_param, value - c_max);
     }
 }
 
@@ -599,6 +616,7 @@ fn encode_group<S: BinSink>(
     };
     let mut escape_data_present = false;
     let mut nz: [(usize, u32, u32); 16] = [(0, 0, 0); 16];
+    let (sig_offset, level_offset) = context_offsets(c_idx, log2_tb_width, log2_tb_height);
     let mut num_nz = 0usize;
     for i_pos in (sub_block_pos..=top).rev() {
         let blk_pos = scan[i_pos] as usize;
@@ -610,7 +628,7 @@ fn encode_group<S: BinSink>(
                 let num_flags = stencil_sum(dv, xc, yc, log2_tb_width, log2_tb_height, |v| {
                     (v != 0) as u32
                 });
-                ctx_inc_sig_coeff_flag(c_idx, xc, yc, num_flags)
+                sig_offset + ctx_inc_sig_coeff_flag(c_idx, xc, yc, num_flags)
             } else {
                 0
             };
@@ -635,7 +653,7 @@ fn encode_group<S: BinSink>(
             let num_flags = stencil_sum(dv, xc, yc, log2_tb_width, log2_tb_height, |v| {
                 (v.unsigned_abs() > 1) as u32
             });
-            ctx_inc_coeff_abs_level_greater_a(c_idx, xc, yc, is_last, num_flags)
+            level_offset + ctx_inc_coeff_abs_level_greater_a(c_idx, xc, yc, is_last, num_flags)
         } else {
             0
         };
@@ -659,7 +677,7 @@ fn encode_group<S: BinSink>(
             let num_flags = stencil_sum(dv, xc, yc, log2_tb_width, log2_tb_height, |v| {
                 (v.unsigned_abs() > 2) as u32
             });
-            ctx_inc_coeff_abs_level_greater_b(c_idx, xc, yc, is_last, num_flags)
+            level_offset + ctx_inc_coeff_abs_level_greater_b(c_idx, xc, yc, is_last, num_flags)
         } else {
             0
         };
@@ -1159,6 +1177,50 @@ pub fn rdoq_adcc(
 mod tests {
     use super::*;
     use crate::cabac::{CabacEncoder, CabacEngine, InitType};
+
+    #[test]
+    fn adcc_context_groups_follow_component_and_short_side() {
+        for (w, h, base) in [
+            (2, 2, 0),
+            (2, 5, 0),
+            (3, 3, 13),
+            (4, 3, 13),
+            (4, 6, 26),
+            (6, 6, 26),
+        ] {
+            assert_eq!(context_offsets(0, w, h), (base, 0));
+            assert_eq!(context_offsets(0, h, w), (base, 0));
+            for c in [1, 2] {
+                assert_eq!(context_offsets(c, w, h), (39, 13));
+            }
+        }
+    }
+
+    #[test]
+    fn adcc_escape_uses_rice_order_and_preserves_next_bin() {
+        // Rice-0 threshold 6, remaining 10. The suffix codes 4 as
+        // EG0 11001. Rice-1 threshold 10, remaining 13. The suffix
+        // codes 3 as EG1 1001. Follow both with a sentinel sign.
+        let mut hand = CabacEncoder::new();
+        for &bin in &[
+            1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1,
+        ] {
+            hand.encode_bypass(bin);
+        }
+        hand.encode_terminate(true);
+        let expected = hand.finish();
+        let mut eng = CabacEngine::new(&expected).unwrap();
+        assert_eq!(decode_abs_level_remaining(&mut eng, 0).unwrap(), 10);
+        assert_eq!(decode_abs_level_remaining(&mut eng, 1).unwrap(), 13);
+        assert_eq!(eng.decode_bypass().unwrap(), 1);
+        assert!(eng.decode_terminate().unwrap());
+        let mut writer = CabacEncoder::new();
+        encode_abs_level_remaining(&mut writer, 0, 10);
+        encode_abs_level_remaining(&mut writer, 1, 13);
+        writer.encode_bypass(1);
+        writer.encode_terminate(true);
+        assert_eq!(writer.finish(), expected);
+    }
 
     /// Round 458: the writer is the exact dual of the reader — random
     /// level blocks of every size (skewed toward small magnitudes with
