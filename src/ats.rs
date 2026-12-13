@@ -230,10 +230,9 @@ pub struct AtsInter {
     pub used: bool,
     /// `ats_cu_inter_quad_flag` (quarter split vs half).
     pub quad: bool,
-    /// `ats_cu_inter_horizontal_flag` (split the width vs the height).
+    /// `ats_cu_inter_horizontal_flag` (true reduces the height).
     pub horizontal: bool,
-    /// `ats_cu_inter_pos_flag` (residual sub-block at the top/left vs
-    /// bottom/right of the CB).
+    /// `ats_cu_inter_pos_flag` (true aligns the bottom-right corners).
     pub pos: bool,
     /// `TrafoLog2Width` of the residual sub-block.
     pub trafo_log2_w: u32,
@@ -286,8 +285,11 @@ impl AtsInter {
         }
     }
 
-    /// Spec lines 3103-3127 — derive the sub-block transform geometry from
-    /// the decoded flags + the CB log2 size.
+    /// Follow the flag semantics in §7.4.9.5 and the luma and chroma
+    /// reconstruction processes in §8.5.6. The §7.3.8.5 syntax table
+    /// reverses both axes and positions. Applying it literally to a
+    /// horizontal quarter of an 8×32 block would select a 2×32 transform
+    /// for which §8.7.4.2 defines no two-point DST-VII or DCT-VIII.
     fn derive_geometry(
         quad: bool,
         horizontal: bool,
@@ -296,26 +298,20 @@ impl AtsInter {
         log2_cb_height: u32,
     ) -> (u32, u32, u32, u32) {
         let shift = if quad { 2 } else { 1 };
-        if horizontal {
-            // Width split (the TB width is reduced).
-            let trafo_log2_w = log2_cb_width - shift;
-            let trafo_log2_h = log2_cb_height;
-            let trafo_x0 = if pos {
-                0
-            } else {
-                (1u32 << log2_cb_width) - (1u32 << trafo_log2_w)
-            };
-            (trafo_log2_w, trafo_log2_h, trafo_x0, 0)
+        let (lw, lh) = if horizontal {
+            (log2_cb_width, log2_cb_height - shift)
         } else {
-            // Height split (the TB height is reduced).
-            let trafo_log2_w = log2_cb_width;
-            let trafo_log2_h = log2_cb_height - shift;
-            let trafo_y0 = if pos {
-                0
-            } else {
-                (1u32 << log2_cb_height) - (1u32 << trafo_log2_h)
-            };
-            (trafo_log2_w, trafo_log2_h, 0, trafo_y0)
+            (log2_cb_width - shift, log2_cb_height)
+        };
+        if pos {
+            (
+                lw,
+                lh,
+                (1 << log2_cb_width) - (1 << lw),
+                (1 << log2_cb_height) - (1 << lh),
+            )
+        } else {
+            (lw, lh, 0, 0)
         }
     }
 }
@@ -457,20 +453,8 @@ pub const ATS_INTRA_CHOICES: [AtsIntra; 4] = [
 ];
 
 impl AtsInter {
-    /// Every sub-block transform an encoder may choose on a CB under
-    /// `allow` (round 458): each (quad, horizontal) pair whose
-    /// orientation flag is **signalled** — both orientations allowed at
-    /// that granularity — with both `pos` values, geometry resolved per
-    /// spec lines 3103-3127.
-    ///
-    /// The single-orientation shapes are deliberately left out. The
-    /// §7.3.8.5 syntax table reduces the *width* on
-    /// `ats_cu_inter_horizontal_flag == 1` (lines 3104-3108) while the
-    /// §7.4.9.5 semantics say the flag marks a *height* split and infer
-    /// the absent flag from `allowAtsInterHor{Half,Quad}` (line 6144) —
-    /// the two readings agree only while the flag is signalled, so the
-    /// encoder never relies on the inference (docs ask filed in the
-    /// round-458 report).
+    /// Encoder search candidates. For each size with an explicit
+    /// orientation flag, try both orientations and both positions.
     pub fn choices(allow: AllowAtsInter, log2_cb_width: u32, log2_cb_height: u32) -> Vec<Self> {
         let mut out = Vec::with_capacity(8);
         for quad in [false, true] {
@@ -886,21 +870,24 @@ mod tests {
         assert!(!ver_only.horizontal_flag_present(false));
     }
 
-    /// Geometry derivation (lines 3103-3127): half + horizontal (width
-    /// split) + pos 0 places the residual sub-block at the right half.
     #[test]
-    fn ats_inter_geometry_half_horizontal() {
-        // CB 32×16 (log2 5×4), half (shift 1), horizontal (width split),
-        // pos 0 → trafo_log2_w = 4 (16), trafo_x0 = 32 - 16 = 16.
-        let (lw, lh, x0, y0) = AtsInter::derive_geometry(false, true, false, 5, 4);
-        assert_eq!((lw, lh, x0, y0), (4, 4, 16, 0));
-        // pos 1 → x0 = 0 (left half).
-        let (_, _, x0p, _) = AtsInter::derive_geometry(false, true, true, 5, 4);
-        assert_eq!(x0p, 0);
-        // quad (shift 2), vertical (height split), pos 0 → trafo_log2_h =
-        // 4 - 2 = 2 (4), trafo_y0 = 16 - 4 = 12.
-        let (lw2, lh2, x02, y02) = AtsInter::derive_geometry(true, false, false, 5, 4);
-        assert_eq!((lw2, lh2, x02, y02), (5, 2, 0, 12));
+    fn ats_inter_geometry_matches_reconstruction() {
+        // 32×16 block, both half and quarter splits, near and far edges.
+        for (quad, horizontal, lw, lh, far_x, far_y) in [
+            (false, false, 4, 4, 16, 0),
+            (false, true, 5, 3, 0, 8),
+            (true, false, 3, 4, 24, 0),
+            (true, true, 5, 2, 0, 12),
+        ] {
+            assert_eq!(
+                AtsInter::derive_geometry(quad, horizontal, false, 5, 4),
+                (lw, lh, 0, 0)
+            );
+            assert_eq!(
+                AtsInter::derive_geometry(quad, horizontal, true, 5, 4),
+                (lw, lh, far_x, far_y)
+            );
+        }
     }
 
     /// ctxInc derivations: eq. 1472 (flag) + eq. 1473 (horizontal).
@@ -928,7 +915,7 @@ mod tests {
     }
 
     /// End-to-end ATS-inter decode: bins `flag=1, quad=0, horizontal=1,
-    /// pos=0` under cm_init=0 → half width split, right half.
+    /// pos=0` under cm_init=0 → top half.
     #[test]
     fn ats_inter_decode_half_horizontal() {
         // CB 32×16 (log2 5×4). allow: ver/hor half + ver quad available.
@@ -940,8 +927,8 @@ mod tests {
         let mut stats = AtsInterStats::default();
         let ats = read_ats_inter(&mut eng, EipdCtx::new(false), allow, 5, 4, &mut stats).unwrap();
         assert!(ats.used && !ats.quad && ats.horizontal && !ats.pos);
-        assert_eq!((ats.trafo_log2_w, ats.trafo_log2_h), (4, 4));
-        assert_eq!((ats.trafo_x0, ats.trafo_y0), (16, 0));
+        assert_eq!((ats.trafo_log2_w, ats.trafo_log2_h), (5, 3));
+        assert_eq!((ats.trafo_x0, ats.trafo_y0), (0, 0));
         assert_eq!(stats.cu_inter_flag_bins, 1);
         assert_eq!(stats.quad_flag_bins, 1);
         assert_eq!(stats.horizontal_flag_bins, 1);
@@ -962,32 +949,22 @@ mod tests {
         assert_eq!(stats.quad_flag_bins, 0);
     }
 
-    /// When only one orientation is available the horizontal_flag is not
-    /// read; it is inferred from the available allow flag (no extra bin).
     #[test]
     fn ats_inter_horizontal_inferred_single_orientation() {
-        // CB 8×32 (log2 3×5), MinTb 2 MaxTb 6: VerHalf W>=3 ✓ VerQuad W>=4 ✗;
-        // HorHalf H>=3 ✓ HorQuad H>=4 ✓. quad_flag present (half &&
-        // quad: ver_half||hor_half ✓, ver_quad||hor_quad ✓). If quad
-        // chosen, horizontal present needs ver_quad && hor_quad → ✗
-        // (ver_quad false) → inferred = hor_quad = true.
-        let allow = AllowAtsInter::derive(3, 5, 2, 6);
-        assert!(!allow.ver_quad && allow.hor_quad);
-        let bs = regular_bins(&[(80, 0, 1), (81, 0, 1), (83, 0, 1)]);
-        let mut eng = CabacEngine::new(&bs).unwrap();
-        let mut stats = AtsInterStats::default();
-        let ats = read_ats_inter(&mut eng, EipdCtx::new(false), allow, 3, 5, &mut stats).unwrap();
-        assert!(ats.used);
-        if ats.quad {
-            // quad: horizontal_flag_present needs ver_quad && hor_quad
-            // (ver_quad false) → inferred = hor_quad = true.
-            assert!(ats.horizontal);
+        // Only the longer side permits a quarter split. A signalled
+        // far-edge position must keep both dimensions at least four.
+        for (lw, lh, horizontal, offset) in [(3, 5, true, (0, 24)), (5, 3, false, (24, 0))] {
+            let allow = AllowAtsInter::derive(lw, lh, 2, 6);
+            let bs = regular_bins(&[(80, 0, 1), (81, 0, 1), (83, 0, 1)]);
+            let mut eng = CabacEngine::new(&bs).unwrap();
+            let mut stats = AtsInterStats::default();
+            let ats =
+                read_ats_inter(&mut eng, EipdCtx::new(false), allow, lw, lh, &mut stats).unwrap();
+            assert!(ats.used && ats.quad && ats.pos);
             assert_eq!(stats.horizontal_flag_bins, 0);
-            // width split, shift 2 → trafo_log2_w = 3 - 2 = 1.
-            assert_eq!(ats.trafo_log2_w, 1);
-        } else {
-            // half: ver_half && hor_half both true → horizontal IS read.
-            assert_eq!(stats.horizontal_flag_bins, 1);
+            assert_eq!(ats.horizontal, horizontal);
+            assert_eq!((ats.trafo_log2_w, ats.trafo_log2_h), (3, 3));
+            assert_eq!((ats.trafo_x0, ats.trafo_y0), offset);
         }
     }
 }

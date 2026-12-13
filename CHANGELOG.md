@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Decode both reference index layouts found in the published syntax and the ISO conformance streams.
+- Resolve inter transform dimensions and offsets from the split direction and position. A quarter split of an 8×32 block now uses an 8×8 transform. Updated the P and B fixture hashes because the encoder evaluates residuals at the corrected positions. The fixture with ATS disabled is unchanged.
 - Applied signalled chroma QP tables during reconstruction and Baseline deblocking. Corrected interpolation between pivots and selected the centre luma mode for separate chroma trees.
 - Prevented an out-of-bounds access when the two affine predictors derive different subblock sizes.
 

@@ -10267,7 +10267,7 @@ mod tests {
 
     /// Round 404: end-to-end ATS-inter (sub-block transform, `sps_ats_flag
     /// == 1`) on an 8×8 P-slice CU. The §7.3.8.5 `ats_cu_inter_*` group is
-    /// read (flag=1, no quad on 8×8, horizontal=0, pos=0 → an 8×4 bottom
+    /// read (flag=1, no quad on 8×8, horizontal=0, pos=0 → a 4×8 left
     /// sub-block, Table-31 trTypes `(2, 1)`), the residual decodes at the
     /// sub-block size and reconstructs without desync. The load-bearing
     /// assertions are the exact syntax tallies + a clean decode.
@@ -10308,7 +10308,7 @@ mod tests {
         enc.encode_decision(80, 1, 1); // ats_cu_inter_flag = 1
         enc.encode_decision(82, 1, 0); // ats_cu_inter_horizontal_flag = 0
         enc.encode_decision(83, 1, 0); // ats_cu_inter_pos_flag = 0
-        // luma residual at the 8×4 sub-block (single DC coeff):
+        // luma residual at the 4×8 sub-block (single DC coeff):
         enc.encode_decision(84, 4, 0); // coeff_zero_run = 0
         enc.encode_decision(85, 4, 0); // coeff_abs_level_minus1 = 0
         enc.encode_bypass(0); // coeff_sign_flag = 0
@@ -10330,7 +10330,7 @@ mod tests {
             ..Default::default()
         };
         let decode = SliceDecodeInputs {
-            slice_qp: 22,
+            slice_qp: 46, // Make the single coefficient visible after rounding.
             bit_depth_luma: 8,
             bit_depth_chroma: 8,
             enable_deblock: false,
@@ -10365,14 +10365,17 @@ mod tests {
         assert!(pic.cb.iter().all(|&v| v == 100));
         assert!(pic.cr.iter().all(|&v| v == 80));
         assert_eq!(pic.y.len(), 8 * 8);
+        // Only the left half of each row can carry a residual.
+        let (rows, _) = pic.y.as_chunks::<8>();
+        assert!(rows.iter().any(|row| row[..4].iter().any(|&v| v != 200)));
+        assert!(rows.iter().all(|row| row[4..].iter().all(|&v| v == 200)));
     }
 
     /// Round 404: ATS-inter **quad** sub-block transform on a 16×16
     /// P-slice CU. A 16×16 CU (log2 4) makes all four allow flags true, so
     /// the `ats_cu_inter_quad_flag` and `ats_cu_inter_horizontal_flag` are
-    /// both present. quad=1 / horizontal=1 / pos=1 → a 4×16 left sub-block
-    /// (§7.3.8.5 line 3113 `TrafoLog2Width = log2 − 2`), Table-31 trTypes
-    /// `(1, 1)`. Exercises the quad branch + the width-split scatter.
+    /// both present. A horizontal quarter at the far edge occupies the
+    /// bottom four rows and uses Table 31 transform types (1, 1).
     #[test]
     fn round404_ats_inter_quad_sub_block_transform_16x16() {
         use crate::cabac::CabacEncoder;
@@ -10406,7 +10409,7 @@ mod tests {
         enc.encode_decision(81, 1, 1); // ats_cu_inter_quad_flag = 1
         enc.encode_decision(82, 1, 1); // ats_cu_inter_horizontal_flag = 1
         enc.encode_decision(83, 1, 1); // ats_cu_inter_pos_flag = 1
-        // luma residual at the 4×16 sub-block (single DC coeff):
+        // luma residual at the 16×4 sub-block (single DC coeff):
         enc.encode_decision(84, 4, 0); // coeff_zero_run = 0
         enc.encode_decision(85, 4, 0); // coeff_abs_level_minus1 = 0
         enc.encode_bypass(0); // coeff_sign_flag = 0
@@ -10428,7 +10431,7 @@ mod tests {
             ..Default::default()
         };
         let decode = SliceDecodeInputs {
-            slice_qp: 22,
+            slice_qp: 46, // Make the single coefficient visible after rounding.
             bit_depth_luma: 8,
             bit_depth_chroma: 8,
             enable_deblock: false,
@@ -10461,6 +10464,9 @@ mod tests {
         assert!(pic.cb.iter().all(|&v| v == 100));
         assert!(pic.cr.iter().all(|&v| v == 80));
         assert_eq!(pic.y.len(), 16 * 16);
+        // The residual occupies the last four rows of the 16×16 picture.
+        assert!(pic.y[..12 * 16].iter().all(|&v| v == 200));
+        assert!(pic.y[12 * 16..].iter().any(|&v| v != 200));
     }
 
     /// Round 404: ATS-intra on a MODE_INTRA CU **inside a P slice**
