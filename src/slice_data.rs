@@ -2315,12 +2315,19 @@ fn eipd_neighbours(
     )
 }
 
-/// The co-located luma `IntraPredModeY` a chroma coding unit inherits
-/// (§8.4.3): the stored mode of the luma cell at `(x0, y0)`, or
-/// `INTRA_DC` when that cell is `MODE_IBC` (or not intra at all).
-fn colocated_luma_mode(side_info: &SideInfoGrid, x0: u32, y0: u32) -> i32 {
-    let xc = (x0 >> 2) as usize;
-    let yc = (y0 >> 2) as usize;
+/// A separate chroma tree may cover several independently predicted
+/// luma blocks. Use the luma cell at the centre of the chroma footprint,
+/// in luma coordinates, when deriving IntraPredModeC (§8.4.3). The
+/// upper-left cell can have a different mode after a binary split.
+fn colocated_luma_mode(
+    side_info: &SideInfoGrid,
+    x0: u32,
+    y0: u32,
+    log2_w: u32,
+    log2_h: u32,
+) -> i32 {
+    let xc = ((x0 + ((1 << log2_w) >> 1)) >> 2) as usize;
+    let yc = ((y0 + ((1 << log2_h) >> 1)) >> 2) as usize;
     if xc < side_info.w_cells && yc < side_info.h_cells {
         let cell = side_info.at(xc, yc);
         if cell.pred_mode == CuPredMode::Intra {
@@ -2884,7 +2891,7 @@ fn decode_coding_unit(
         } else {
             // DUAL_TREE_CHROMA: §8.4.3 consults the co-located
             // IntraPredModeY.
-            colocated_luma_mode(side_info, x0, y0)
+            colocated_luma_mode(side_info, x0, y0, log2_cb_width, log2_cb_height)
         };
         let mode_c = if carries_chroma {
             crate::eipd_syntax::resolve_eipd_chroma_mode(eng, ctx, &mut stats.eipd, mode_y)?
@@ -2908,8 +2915,11 @@ fn decode_coding_unit(
             })?
         } else {
             // A separate chroma tree inherits an already resolved mode.
-            IntraMode::from_baseline_idx(colocated_luma_mode(side_info, x0, y0).clamp(0, 4) as u32)
-                .unwrap_or(IntraMode::Dc)
+            IntraMode::from_baseline_idx(
+                colocated_luma_mode(side_info, x0, y0, log2_cb_width, log2_cb_height).clamp(0, 4)
+                    as u32,
+            )
+            .unwrap_or(IntraMode::Dc)
         };
         // §8.4.3 with the inferred-0 intra_chroma_pred_mode:
         // IntraPredModeC = IntraPredModeY.
@@ -7641,7 +7651,7 @@ fn decode_inter_intra_cu(
             let (a, b, c) = eipd_neighbours(side_info, &walk, x0, y0, log2_cb_width);
             crate::eipd_syntax::resolve_eipd_luma_mode(eng, ctx, &mut stats.eipd, a, b, c)?
         } else {
-            colocated_luma_mode(side_info, x0, y0)
+            colocated_luma_mode(side_info, x0, y0, log2_cb_width, log2_cb_height)
         };
         let mode_c = if chroma_present {
             crate::eipd_syntax::resolve_eipd_chroma_mode(eng, ctx, &mut stats.eipd, mode_y)?
@@ -7665,8 +7675,11 @@ fn decode_inter_intra_cu(
             // DUAL_TREE_CHROMA: §8.4.3 with the inferred-0
             // intra_chroma_pred_mode — the co-located luma mode
             // (INTRA_DC when the cell is not intra-stamped).
-            IntraMode::from_baseline_idx(colocated_luma_mode(side_info, x0, y0).clamp(0, 4) as u32)
-                .unwrap_or(IntraMode::Dc)
+            IntraMode::from_baseline_idx(
+                colocated_luma_mode(side_info, x0, y0, log2_cb_width, log2_cb_height).clamp(0, 4)
+                    as u32,
+            )
+            .unwrap_or(IntraMode::Dc)
         };
         (CuIntraMode::Baseline(m), crate::eipd::INTRA_DC)
     };
@@ -8566,6 +8579,34 @@ mod tests {
             cu_qp_delta_enabled: false,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn chroma_tree_inherits_mode_from_luma_centre_after_split() {
+        let mut grid = SideInfoGrid::new(32, 16);
+        for (x, y, mode) in [(8, 4, 1), (16, 4, 2), (8, 8, 3), (16, 8, 4)] {
+            grid.stamp_block(
+                x,
+                y,
+                8,
+                4,
+                CuSideInfo {
+                    pred_mode: CuPredMode::Intra,
+                    intra_luma_mode: mode,
+                    cu_log2_w: 3,
+                    cu_log2_h: 2,
+                    ..Default::default()
+                },
+            );
+        }
+        // The 16x8 luma footprint starts at (8,4). Its centre (16,8)
+        // belongs to the last child.
+        assert_eq!(colocated_luma_mode(&grid, 8, 4, 4, 3), 4);
+        grid.at_mut(4, 2).pred_mode = CuPredMode::Ibc;
+        assert_eq!(
+            colocated_luma_mode(&grid, 8, 4, 4, 3),
+            crate::eipd::INTRA_DC
+        );
     }
 
     #[test]
