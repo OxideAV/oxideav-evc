@@ -212,22 +212,22 @@ impl<'a> CabacEngine<'a> {
 
     /// Decode an equiprobable (bypass) bin (§9.3.4.3.4).
     pub fn decode_bypass(&mut self) -> Result<u8> {
-        // The spec has an oddity where ivlCurrRange is left-shifted, the
-        // comparison is made, then ivlCurrRange is right-shifted back.
-        // Equivalently, double ivlOffset, append a single fresh bit, and
-        // compare to ivlCurrRange — see §9.3.4.3.4. We use the equivalent
-        // formulation that keeps ivlCurrRange unchanged.
-        self.ivl_offset = self.ivl_offset.wrapping_shl(1);
-        let bit = self.br.u1()?;
-        self.ivl_offset |= bit;
-        let bin_val: u8;
-        if self.ivl_offset >= self.ivl_curr_range {
-            bin_val = 1;
-            self.ivl_offset = self.ivl_offset.wrapping_sub(self.ivl_curr_range);
-        } else {
-            bin_val = 0;
+        // §9.3.4.3.4 splits the interval into two equal integer halves
+        // before the one-bit refill. The shifts on range are reversed
+        // in the 2020 text: doubling the range before comparing would
+        // always select 0. For an odd range the low bit is discarded,
+        // as required by the ISO/IEC 23094-4 CM_INIT streams.
+        let half = self.ivl_curr_range >> 1;
+        let bin = u8::from(self.ivl_offset >= half);
+        if bin != 0 {
+            self.ivl_offset -= half;
         }
-        Ok(bin_val)
+        self.ivl_curr_range = half << 1;
+        self.ivl_offset = (self.ivl_offset << 1) | self.br.u1()?;
+        if self.ivl_offset >= self.ivl_curr_range {
+            return Err(Error::invalid("evc cabac: bypass offset outside range"));
+        }
+        Ok(bin)
     }
 
     /// Decode the "before termination" bin (§9.3.4.3.5). Returns `true`
@@ -630,9 +630,9 @@ impl CabacEncoder {
     }
 
     pub fn encode_bypass(&mut self, bin: u8) {
-        // Decoder bypass: offset <<= 1 | bit, compare against range,
-        // subtract on 1. Dual: double the window, add `range` for a 1,
-        // then commit exactly one bit (the decoder consumed exactly one).
+        // Match the decoder's two floor(range / 2) subintervals.
+        // After the one-bit refill their combined span is even.
+        self.range &= !1;
         self.low <<= 1;
         if bin != 0 {
             self.low += self.range;
@@ -915,6 +915,27 @@ mod tests {
         let eng = CabacEngine::new(&buf).unwrap();
         assert_eq!(eng.ivl_curr_range, 16384);
         assert_eq!(eng.ivl_offset, 0x3FFF);
+    }
+
+    #[test]
+    fn odd_bypass_range_splits_before_the_refill() {
+        // The low bit of the 14-bit input is at bit 2 of byte 1.
+        // For range 8193, offset 4096 selects the upper half even
+        // when the following input bit is zero.
+        let mut decoder = CabacEngine::new(&[0x40, 0]).unwrap();
+        decoder.ivl_curr_range = 8193;
+        assert_eq!(decoder.decode_bypass().unwrap(), 1);
+        assert_eq!((decoder.ivl_curr_range, decoder.ivl_offset), (8192, 0));
+
+        let mut encoder = CabacEncoder::new();
+        encoder.range = 8193;
+        encoder.encode_bypass(1);
+        assert_eq!((encoder.range, encoder.low), (8192, 8192));
+
+        // The discarded unit cannot represent either half.
+        let mut invalid = CabacEngine::new(&[0x80, 0]).unwrap();
+        invalid.ivl_curr_range = 8193;
+        assert!(invalid.decode_bypass().is_err());
     }
 
     #[test]
