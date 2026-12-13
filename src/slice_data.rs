@@ -12709,7 +12709,6 @@ mod tests {
     #[test]
     fn tmvp_retries_after_spatial_duplicates_before_zero_fill() {
         // For a 16×16 CU at (16,16), A1 supplies motion (8,0).
-        let mut spatial = SideInfoGrid::new(64, 64);
         let cell = |x, reference| CuSideInfo {
             pred_mode: CuPredMode::Inter,
             mv_l0_x: x,
@@ -12718,9 +12717,17 @@ mod tests {
             cu_log2_h: 2,
             ..Default::default()
         };
-        spatial.stamp_block(12, 28, 4, 4, cell(8, 0));
-        // Only the first distinct collocated motion gets a slot.
-        for (bottom, side, expected) in [(10, 12, 10), (8, 12, 12), (8, 8, 0)] {
+        // Only the first distinct collocated motion gets a slot. For
+        // right-first coding A1 is on the right, the bottom probe moves
+        // to the bottom-left, and the side probe moves to the left.
+        let check = |right_first: bool, bottom, side, expected| {
+            let mut spatial = SideInfoGrid::new(64, 64);
+            let (a1_x, bottom_x, side_x) = if right_first {
+                (32, 16, 8)
+            } else {
+                (12, 24, 32)
+            };
+            spatial.stamp_block(a1_x, 16, 4, 16, cell(8, 0));
             let mut col = SideInfoGrid::new(64, 64);
             // The centre duplicates A1 only after POC scaling doubles
             // its L0 vector and the P-slice projection drops L1.
@@ -12735,8 +12742,8 @@ mod tests {
                     ..cell(4, 1)
                 },
             );
-            col.stamp_block(24, 32, 8, 8, cell(bottom, 0));
-            col.stamp_block(32, 24, 8, 8, cell(side, 0));
+            col.stamp_block(bottom_x, 32, 8, 8, cell(bottom, 0));
+            col.stamp_block(side_x, 24, 8, 8, cell(side, 0));
             let inputs = InterDecodeInputs {
                 walk: SliceWalkInputs {
                     pic_width: 64,
@@ -12772,6 +12779,11 @@ mod tests {
                     .x
             };
             assert_eq!([pick(0), pick(1), pick(2)], [8, expected, 0]);
+        };
+        for right_first in [false, true] {
+            check(right_first, 10, 12, 10);
+            check(right_first, 8, 12, 12);
+            check(right_first, 8, 8, 0);
         }
     }
 
