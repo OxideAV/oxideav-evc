@@ -832,7 +832,12 @@ impl EvcDecoder {
             long_term_ref_pics_flag: sps.long_term_ref_pics_flag,
             additional_lt_poc_lsb_len: pps.additional_lt_poc_lsb_len,
         };
-        let header = crate::slice_header::parse(slice_nal_rbsp, NalUnitType::NonIdr, &ctx)?;
+        let (header, plumbing, consumed_bytes) = crate::slice_header::parse_non_idr(
+            slice_nal_rbsp,
+            &ctx,
+            pps.num_ref_idx_default_active_minus1,
+            |header, br| crate::resolve_slice_tiles(sps, pps, header, br),
+        )?;
         let slice_is_b = match header.slice_type {
             crate::slice_header::SliceType::B => true,
             crate::slice_header::SliceType::P => false,
@@ -940,19 +945,6 @@ impl EvcDecoder {
             (l0, l1)
         };
 
-        // Re-run the parse on a counting BitReader to discover where the
-        // slice header ends so slice_data can pick up at the next byte.
-        // Round 416: the §7.4.5 tile plumbing resolves in between —
-        // the entry-point loop sits before the byte alignment.
-        let mut br = crate::bitreader::BitReader::new(slice_nal_rbsp);
-        crate::slice_header::parse_consume(&mut br, NalUnitType::NonIdr, &ctx)?;
-        let plumbing = crate::resolve_slice_tiles(sps, pps, &header, &mut br)?;
-        br.align_to_byte();
-        let consumed_bits = br.bit_position();
-        if !consumed_bits.is_multiple_of(8) {
-            return Err(Error::invalid("evc decoder: slice header not byte-aligned"));
-        }
-        let consumed_bytes = (consumed_bits / 8) as usize;
         if consumed_bytes >= slice_nal_rbsp.len() {
             return Err(Error::invalid(
                 "evc decoder: no slice_data bytes after NonIDR header",
