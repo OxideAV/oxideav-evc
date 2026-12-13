@@ -4837,6 +4837,21 @@ fn admvp_rescale_mvp(
     }
 }
 
+/// §6.4.2 uses the same decoding order for spatial and temporal probes.
+fn admvp_avail_lr(
+    side_info: &SideInfoGrid,
+    x0: i32,
+    y0: i32,
+    n_cb_w: i32,
+) -> crate::neighbour::AvailLr {
+    let coded = |x: i32| {
+        x >= 0
+            && !side_info.neighbour_in_other_tile(x as i64, y0 as i64)
+            && side_info.at(x as usize / 4, y0 as usize / 4).cu_log2_w != 0
+    };
+    crate::neighbour::derive_avail_lr(coded(x0 - 1), coded(x0 + n_cb_w))
+}
+
 /// Derive the explicit predictor and reference index for one list. When
 /// `bi_pred_idx` is nonzero, neither list signals a reference index.
 /// §8.5.2.4.5.1 uses the AMVR-selected neighbour's reference, falling
@@ -4855,12 +4870,7 @@ fn admvp_explicit_mvp(
     n_cb_w: i32,
     n_cb_h: i32,
 ) -> Result<(MotionVector, u32)> {
-    let coded = |x: i32| {
-        x >= 0
-            && !side_info.neighbour_in_other_tile(x as i64, y0 as i64)
-            && side_info.at(x as usize / 4, y0 as usize / 4).cu_log2_w != 0
-    };
-    let lr = crate::neighbour::derive_avail_lr(coded(x0 - 1), coded(x0 + n_cb_w));
+    let lr = admvp_avail_lr(side_info, x0, y0, n_cb_w);
     let pos = crate::merge::spatial_neighbour_positions(x0, y0, n_cb_w, n_cb_h, lr);
     let sel = match amvr_idx {
         0 => pos.a1,
@@ -4918,24 +4928,16 @@ fn num_ref_idx_active(inputs: &InterDecodeInputs<'_, '_>) -> [u32; 2] {
     ]
 }
 
-/// §8.5.2.3.3 — derive the temporal (collocated) merge candidate for one
-/// CU from the threaded [`ColPicInputs`], with the per-cell POC context
-/// (`refPicOfColPic` resolved through `ColPic`'s own reference-POC
-/// tables). Returns `None` when no collocated picture is threaded, the
-/// current slice's reference POCs are missing, or every collocated
-/// position is unavailable/invalid — the temporal slot of
-/// `mergeCandList` then simply stays empty.
-///
-/// On a P slice the L1 half of the collocated motion is stripped from
-/// the emitted candidate (the §8.5.2.3.3 process only outputs list-1
-/// motion for B slices).
-fn admvp_temporal_merge_cand(
+/// §8.5.2.3.3 probes projected onto the current slice's active lists.
+/// For P slices strip L1 before comparing with spatial candidates.
+fn admvp_temporal_merge_cands(
     inputs: &InterDecodeInputs<'_, '_>,
+    lr: crate::neighbour::AvailLr,
     x0: u32,
     y0: u32,
     n_cb_w: u32,
     n_cb_h: u32,
-) -> Option<crate::inter::MergeCand> {
+) -> Option<impl Iterator<Item = crate::inter::MergeCand>> {
     let col = inputs.col_pic.as_ref()?;
     let pocs = inputs.pocs;
     // eq. 501 — currPocDiffLX is taken against RefPicListX[ 0 ]
@@ -4952,19 +4954,16 @@ fn admvp_temporal_merge_cand(
         pic_width_in_luma_samples: inputs.walk.pic_width as i32,
         pic_height_in_luma_samples: inputs.walk.pic_height as i32,
     };
-    let mut cand = crate::tmvp::tmvp_merge_candidate_with_poc(
+    let candidates = crate::tmvp::tmvp_candidates_with_poc(
         x0 as i32,
         y0 as i32,
         n_cb_w as i32,
         n_cb_h as i32,
-        // Baseline split order (`sps_suco_flag == 0`): left neighbours
-        // only — availLR = LR_10 (§6.4.2 eq. 23), matching the spatial
-        // assembly below.
-        crate::neighbour::AvailLr::Lr10,
+        lr,
         poc_inputs,
         bounds,
         inputs.walk.ctb_log2_size_y,
-        |x_col, y_col| {
+        move |x_col, y_col| {
             crate::tmvp::collocated_cell_from_side_info(col.grid, x_col, y_col, |list_x, idx| {
                 let table = if list_x == 0 {
                     col.ref_pocs_l0
@@ -4977,16 +4976,18 @@ fn admvp_temporal_merge_cand(
                 table.get(idx as usize).copied().unwrap_or(col.col_poc)
             })
         },
-    )?;
-    if !inputs.slice_is_b && cand.pred_flag_l1 {
-        cand.pred_flag_l1 = false;
-        cand.ref_idx_l1 = -1;
-        cand.mv_l1 = MotionVector::default();
-        if !cand.pred_flag_l0 {
-            return None;
+    );
+    Some(candidates.filter_map(|mut cand| {
+        if !inputs.slice_is_b {
+            if !cand.pred_flag_l0 {
+                return None;
+            }
+            cand.pred_flag_l1 = false;
+            cand.ref_idx_l1 = -1;
+            cand.mv_l1 = MotionVector::default();
         }
-    }
-    Some(cand)
+        Some(cand)
+    }))
 }
 
 /// §8.5.3.2 — resolve an ADMVP affine-merge CU's motion: assemble the
@@ -5263,7 +5264,7 @@ fn admvp_hmvp_merge_cands(
 fn admvp_merge_branch_to_pair(
     branch: MergeBranch,
     side_info: &SideInfoGrid,
-    temporal: Option<crate::inter::MergeCand>,
+    temporal: impl IntoIterator<Item = crate::inter::MergeCand>,
     hmvp_merge: &[crate::inter::MergeCand],
     slice_is_b: bool,
     num_ref_idx_active: [u32; 2],
@@ -5392,8 +5393,12 @@ fn decode_admvp_skip_cu(
     stats.admvp_skip_cus += 1;
     let hmvp_merge = admvp_hmvp_merge_cands(hmvp, n_cb_w, n_cb_h);
     let num_active = num_ref_idx_active(inputs);
-    let temporal = admvp_temporal_merge_cand(inputs, x0, y0, n_cb_w, n_cb_h);
-    if temporal.is_some() {
+    let lr = admvp_avail_lr(side_info, x0 as i32, y0 as i32, n_cb_w as i32);
+    let mut temporal = admvp_temporal_merge_cands(inputs, lr, x0, y0, n_cb_w, n_cb_h)
+        .into_iter()
+        .flatten()
+        .peekable();
+    if temporal.peek().is_some() {
         stats.tmvp_candidates += 1;
     }
     match decision {
@@ -5507,8 +5512,12 @@ fn decode_admvp_nonskip_inter_cu(
             ));
         }
         let hmvp_merge = admvp_hmvp_merge_cands(hmvp, n_cb_w, n_cb_h);
-        let temporal = admvp_temporal_merge_cand(inputs, x0, y0, n_cb_w, n_cb_h);
-        if temporal.is_some() {
+        let lr = admvp_avail_lr(side_info, x0 as i32, y0 as i32, n_cb_w as i32);
+        let mut temporal = admvp_temporal_merge_cands(inputs, lr, x0, y0, n_cb_w, n_cb_h)
+            .into_iter()
+            .flatten()
+            .peekable();
+        if temporal.peek().is_some() {
             stats.tmvp_candidates += 1;
         }
         // A regular merge CU keeps its §8.5.1 dmvrAppliedFlag alive
@@ -7441,7 +7450,7 @@ fn merge_neighbour_mv_from_grid(grid: &SideInfoGrid, x: i32, y: i32) -> crate::m
 /// per-CU [`MergedMotion`](crate::merge::MergedMotion).
 ///
 /// The collocated temporal candidate (§8.5.2.3.3) — derived by
-/// [`admvp_temporal_merge_cand`] when a `ColPic` motion field is
+/// [`admvp_temporal_merge_cands`] when a `ColPic` motion field is
 /// threaded — fills the step-2 slot; the zero-MV fill (§8.5.2.3.8)
 /// guarantees the list is non-empty so any in-range `merge_idx` resolves.
 /// Returns `None` only when `merge_idx` lands past the filled length,
@@ -7450,7 +7459,7 @@ fn merge_neighbour_mv_from_grid(grid: &SideInfoGrid, x: i32, y: i32) -> crate::m
 fn admvp_merge_motion_from_grid(
     merge_idx: u32,
     side_info: &SideInfoGrid,
-    temporal: Option<crate::inter::MergeCand>,
+    temporal: impl IntoIterator<Item = crate::inter::MergeCand>,
     hmvp_merge: &[crate::inter::MergeCand],
     slice_is_b: bool,
     x0: u32,
@@ -7464,9 +7473,7 @@ fn admvp_merge_motion_from_grid(
     } else {
         MergeSliceType::P
     };
-    // Baseline split order (`sps_suco_flag == 0`) gives every CU a left
-    // neighbour only — availLR = LR_10 (§6.4.2 eq. 23).
-    let avail_lr = crate::neighbour::AvailLr::Lr10;
+    let avail_lr = admvp_avail_lr(side_info, x0 as i32, y0 as i32, n_cb_w as i32);
     let mut out = [crate::inter::MergeCand::default(); 8];
     let n = build_merge_cand_list(
         x0 as i32,
@@ -12699,6 +12706,75 @@ mod tests {
         assert_eq!(cell.mv_l0_y, 8);
     }
 
+    #[test]
+    fn tmvp_retries_after_spatial_duplicates_before_zero_fill() {
+        // For a 16×16 CU at (16,16), A1 supplies motion (8,0).
+        let mut spatial = SideInfoGrid::new(64, 64);
+        let cell = |x, reference| CuSideInfo {
+            pred_mode: CuPredMode::Inter,
+            mv_l0_x: x,
+            ref_idx_l0: reference,
+            cu_log2_w: 2,
+            cu_log2_h: 2,
+            ..Default::default()
+        };
+        spatial.stamp_block(12, 28, 4, 4, cell(8, 0));
+        // Only the first distinct collocated motion gets a slot.
+        for (bottom, side, expected) in [(10, 12, 10), (8, 12, 12), (8, 8, 0)] {
+            let mut col = SideInfoGrid::new(64, 64);
+            // The centre duplicates A1 only after POC scaling doubles
+            // its L0 vector and the P-slice projection drops L1.
+            col.stamp_block(
+                24,
+                24,
+                8,
+                8,
+                CuSideInfo {
+                    ref_idx_l1: 0,
+                    mv_l1_y: 6,
+                    ..cell(4, 1)
+                },
+            );
+            col.stamp_block(24, 32, 8, 8, cell(bottom, 0));
+            col.stamp_block(32, 24, 8, 8, cell(side, 0));
+            let inputs = InterDecodeInputs {
+                walk: SliceWalkInputs {
+                    pic_width: 64,
+                    pic_height: 64,
+                    ctb_log2_size_y: 6,
+                    ..Default::default()
+                },
+                decode: SliceDecodeInputs::default(),
+                slice_is_b: false,
+                num_ref_idx_active_minus1_l0: 0,
+                num_ref_idx_active_minus1_l1: 0,
+                ref_list_l0: &[],
+                ref_list_l1: &[],
+                inter_tool_gates: InterToolGates::default(),
+                pocs: InterPocs {
+                    curr_poc: 4,
+                    ref_pocs_l0: &[2],
+                    ref_pocs_l1: &[],
+                },
+                col_pic: Some(ColPicInputs {
+                    grid: &col,
+                    col_poc: 2,
+                    ref_pocs_l0: &[0, 1],
+                    ref_pocs_l1: &[0],
+                }),
+            };
+            let lr = admvp_avail_lr(&spatial, 16, 16, 16);
+            let pick = |index| {
+                let temporal = admvp_temporal_merge_cands(&inputs, lr, 16, 16, 16, 16).unwrap();
+                admvp_merge_motion_from_grid(index, &spatial, temporal, &[], false, 16, 16, 16, 16)
+                    .unwrap()
+                    .mv_l0
+                    .x
+            };
+            assert_eq!([pick(0), pick(1), pick(2)], [8, expected, 0]);
+        }
+    }
+
     /// Round 384: the temporal candidate's POC scaling — curr distance 4
     /// vs collocated distance 2 doubles the stored MV (eq. 503
     /// distScaleFactor = (4 << 5) / 2 = 64).
@@ -12754,7 +12830,11 @@ mod tests {
                 ref_pocs_l1: &[],
             }),
         };
-        let cand = admvp_temporal_merge_cand(&inputs, 0, 0, 16, 16).expect("temporal available");
+        let cand =
+            admvp_temporal_merge_cands(&inputs, crate::neighbour::AvailLr::Lr00, 0, 0, 16, 16)
+                .unwrap()
+                .next()
+                .expect("temporal available");
         assert!(cand.pred_flag_l0);
         assert_eq!(cand.mv_l0, MotionVector { x: 12, y: -20 }, "doubled");
         assert_eq!(cand.ref_idx_l0, 0);
@@ -12817,7 +12897,11 @@ mod tests {
                 ref_pocs_l1: &col_ref_pocs,
             }),
         };
-        let cand = admvp_temporal_merge_cand(&inputs, 0, 0, 16, 16).expect("temporal available");
+        let cand =
+            admvp_temporal_merge_cands(&inputs, crate::neighbour::AvailLr::Lr00, 0, 0, 16, 16)
+                .unwrap()
+                .next()
+                .expect("temporal available");
         assert!(cand.pred_flag_l0);
         assert!(!cand.pred_flag_l1, "L1 stripped on a P slice");
         assert_eq!(cand.ref_idx_l1, -1);

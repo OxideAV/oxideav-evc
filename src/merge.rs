@@ -14,15 +14,9 @@
 //!    with the neighbour positions chosen by the §6.4.2 `availLR`
 //!    left/right-availability code. Implemented here in
 //!    [`spatial_merge_candidates`].
-//! 2. §8.5.2.3.3 — **temporal** (collocated) merge candidate. Deferred:
-//!    needs the §8.5.2.3.4 collocated-picture motion field, a
-//!    DPB-level state the inter path does not yet thread. The general
-//!    assembly accepts a caller-supplied optional temporal candidate so
-//!    the wiring slots in without restructuring.
-//! 3. §8.5.2.3.6 — **history-based** (HMVP) merge candidates. Deferred:
-//!    threads `HmvpCandList`/`NumHmvpCand` from the [`crate::hmvp`]
-//!    module; the assembly takes a slice of pre-derived HMVP merge
-//!    candidates.
+//! 2. §8.5.2.3.3 — the first **temporal** candidate from [`crate::tmvp`]
+//!    that survives redundancy checking against the spatial candidates.
+//! 3. §8.5.2.3.6 — **history-based** candidates derived by [`crate::hmvp`].
 //! 4. §8.5.2.3.7 — **combined bi-predictive** candidates. Implemented
 //!    here in [`combined_bipred_candidates`] (B-slice only, Table 21
 //!    `l0CandIdx`/`l1CandIdx` pairing).
@@ -439,11 +433,9 @@ pub fn select_merge_candidate(
 /// `mergeCandList` (truncated to `numCurrMergeCand` entries) ready for
 /// the step-6 `N = mergeCandList[ merge_idx ]` selection.
 ///
-/// * `temporal` — the optional §8.5.2.3.3 collocated candidate
-///   (`None` when the collocated motion field is unavailable or the
-///   tool path does not yet thread it). Appended (with the §8.5.2.3.10
-///   trim) immediately after the spatial candidates, exactly where the
-///   spec's step 2 places it.
+/// * `temporal` supplies the available centre, bottom and side candidates
+///   in §8.5.2.3.3 order. Only the first distinct candidate is kept.
+///   A single `Option<MergeCand>` also works for callers with one candidate.
 /// * `hmvp` — the §8.5.2.3.6 history-based candidates, already derived
 ///   by the [`crate::hmvp`] module and passed in order. Appended (each
 ///   with a trim) while `numCurrMergeCand < mLSize`, matching the
@@ -463,7 +455,7 @@ pub fn build_merge_cand_list<F>(
     avail_lr: AvailLr,
     slice_type: MergeSliceType,
     mv_at: F,
-    temporal: Option<MergeCand>,
+    temporal: impl IntoIterator<Item = MergeCand>,
     hmvp: &[MergeCand],
     out: &mut [MergeCand],
 ) -> Result<usize>
@@ -479,13 +471,17 @@ where
         x_cb, y_cb, n_cb_w, n_cb_h, avail_lr, m_l_size, out, 0, mv_at,
     )?;
 
-    // Step 2: temporal (collocated).
-    if let Some(cand) = temporal
-        && n < out.len()
-    {
-        out[n] = cand;
-        n += 1;
-        n = merge_cand_redundancy_check(out, n)?;
+    // §8.5.2.3.3 clears availability after a duplicate, so the
+    // next collocated position still has a chance to fill this slot.
+    if n < m_l_size && n < out.len() {
+        for cand in temporal {
+            out[n] = cand;
+            let kept = merge_cand_redundancy_check(out, n + 1)?;
+            if kept > n {
+                n = kept;
+                break;
+            }
+        }
     }
 
     // Step 3: history-based (HMVP), gated on numCurrMergeCand < mLSize.

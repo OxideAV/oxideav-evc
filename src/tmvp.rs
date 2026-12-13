@@ -5,8 +5,8 @@
 //! (`ColPic`). It is the §8.5.2.3.3 step-2 sub-derivation of the
 //! [`crate::merge`] ADMVP merge-candidate-list assembly: the
 //! [`build_merge_cand_list`](crate::merge::build_merge_cand_list)
-//! `temporal: Option<MergeCand>` slot is exactly the output of this
-//! module.
+//! temporal slot accepts the first collocated candidate distinct from
+//! the spatial candidates.
 //!
 //! The derivation is three nested clauses:
 //!
@@ -386,6 +386,34 @@ fn grid8(v: i32) -> i32 {
     (v >> 3) << 3
 }
 
+/// Centre, bottom, then side, subject to the §8.5.2.3.3 picture and
+/// CTB-row bounds. Snap each position only after checking availability.
+fn collocated_positions(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    lr: AvailLr,
+    bounds: PicBounds,
+    ctb_log2: u32,
+) -> impl Iterator<Item = (i32, i32)> {
+    let right_first = lr == AvailLr::Lr01;
+    let bottom_x = if right_first { x } else { x + w - 1 };
+    let bottom_y = y + h;
+    let side_x = if right_first { x - 1 } else { x + w };
+    let bottom =
+        bottom_y < bounds.pic_height_in_luma_samples && (y >> ctb_log2) == (bottom_y >> ctb_log2);
+    let side = side_x > 0 && side_x < bounds.pic_width_in_luma_samples;
+    [
+        Some((x + (w >> 1), y + (h >> 1))),
+        bottom.then_some((bottom_x, bottom_y)),
+        side.then_some((side_x, bottom_y - 1)),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(x, y)| (grid8(x), grid8(y)))
+}
+
 /// §8.5.2.3.3 — derive the temporal (collocated) merge candidate.
 ///
 /// Tries the three collocated positions in order — **central** (eqs.
@@ -404,11 +432,8 @@ fn grid8(v: i32) -> i32 {
 /// * **side** is consulted only when both earlier positions failed,
 ///   `xColSide > 0`, and `xColSide < pic_width_in_luma_samples`.
 ///
-/// The §8.5.2.3.3 redundancy trim (the per-step §8.5.2.3.10 invocation)
-/// is **not** applied here — it is the responsibility of
-/// [`build_merge_cand_list`](crate::merge::build_merge_cand_list)'s
-/// step-2, which already runs `merge_cand_redundancy_check` after
-/// appending this candidate.
+/// This single-candidate helper has no spatial context. The decoder
+/// tries the positions lazily so a duplicate can trigger another probe.
 ///
 /// `col_at` resolves an 8×8-grid-aligned collocated luma location
 /// `( xColCb, yColCb )` to the [`CollocatedMv`] stored there in `ColPic`.
@@ -427,48 +452,19 @@ pub fn tmvp_merge_candidate<F>(
 where
     F: FnMut(i32, i32) -> CollocatedMv,
 {
-    let try_position = |x_col_cb: i32, y_col_cb: i32, col_at: &mut F| -> Option<MergeCand> {
-        let col = col_at(x_col_cb, y_col_cb);
-        let res = tmvp_collocated_mv(col, poc, x_cb, y_cb, bounds);
+    collocated_positions(
+        x_cb,
+        y_cb,
+        n_cb_w,
+        n_cb_h,
+        avail_lr,
+        bounds,
+        ctb_log2_size_y,
+    )
+    .find_map(|(x, y)| {
+        let res = tmvp_collocated_mv(col_at(x, y), poc, x_cb, y_cb, bounds);
         result_to_merge_cand(res, n_cb_w, n_cb_h)
-    };
-
-    // Step 1: central collocated position (eqs. 485/486).
-    let x_col_ctr = x_cb + (n_cb_w >> 1);
-    let y_col_ctr = y_cb + (n_cb_h >> 1);
-    if let Some(cand) = try_position(grid8(x_col_ctr), grid8(y_col_ctr), &mut col_at) {
-        return Some(cand);
-    }
-
-    // Step 2: bottom collocated position (eqs. 489-492), gated on
-    // same-CTB-row + in-picture-height.
-    let (x_col_bot, y_col_bot) = if avail_lr == AvailLr::Lr01 {
-        (x_cb, y_cb + n_cb_h) // eqs. 489/490
-    } else {
-        (x_cb + n_cb_w - 1, y_cb + n_cb_h) // eqs. 491/492
-    };
-    if y_col_bot < bounds.pic_height_in_luma_samples
-        && (y_cb >> ctb_log2_size_y) == (y_col_bot >> ctb_log2_size_y)
-        && let Some(cand) = try_position(grid8(x_col_bot), grid8(y_col_bot), &mut col_at)
-    {
-        return Some(cand);
-    }
-
-    // Step 3: side collocated position (eqs. 495-498), gated on
-    // in-picture-width (strictly inside the left + right edges).
-    let (x_col_side, y_col_side) = if avail_lr == AvailLr::Lr01 {
-        (x_cb - 1, y_cb + n_cb_h - 1) // eqs. 495/496
-    } else {
-        (x_cb + n_cb_w, y_cb + n_cb_h - 1) // eqs. 497/498
-    };
-    if x_col_side > 0
-        && x_col_side < bounds.pic_width_in_luma_samples
-        && let Some(cand) = try_position(grid8(x_col_side), grid8(y_col_side), &mut col_at)
-    {
-        return Some(cand);
-    }
-
-    None
+    })
 }
 
 /// A collocated cell extended with the POCs of the pictures its stored L0
@@ -494,14 +490,11 @@ pub struct CollocatedCell {
 /// §8.5.2.3.3 — derive the temporal (collocated) merge candidate with the
 /// POC distances resolved **per collocated cell** from [`PocInputs`].
 ///
-/// This is the per-CU TMVP entry point the decoder drives: rather than a
-/// single pre-computed [`PocContext`] (which bakes in one fixed
-/// `colPocDiff`), it takes the per-CU [`PocInputs`] and a `col_at` closure
-/// returning a [`CollocatedCell`] that carries each cell's
-/// `refPicOfColPic` POCs. For every consulted position the eq.-502
-/// `colPocDiff` is recomputed from that cell's stored references via
-/// [`PocInputs::derive`], so a `ColPic` whose collocated blocks reference
-/// different pictures is scaled correctly.
+/// Returns the first available candidate. Each [`CollocatedCell`] supplies
+/// its own reference POCs for [`PocInputs::derive`] (eq. 502), so blocks
+/// referencing different pictures use the correct motion scaling. The
+/// decoder also checks each candidate against its spatial candidates
+/// before accepting it.
 ///
 /// The position fallback order, gating, grid-quantisation and small-block
 /// demotion are identical to [`tmvp_merge_candidate`]; only the POC
@@ -516,52 +509,58 @@ pub fn tmvp_merge_candidate_with_poc<F>(
     poc_inputs: PocInputs,
     bounds: PicBounds,
     ctb_log2_size_y: u32,
-    mut col_at: F,
+    col_at: F,
 ) -> Option<MergeCand>
 where
     F: FnMut(i32, i32) -> CollocatedCell,
 {
-    let mut try_position = |x_col_cb: i32, y_col_cb: i32| -> Option<MergeCand> {
-        let cell = col_at(x_col_cb, y_col_cb);
+    tmvp_candidates_with_poc(
+        x_cb,
+        y_cb,
+        n_cb_w,
+        n_cb_h,
+        avail_lr,
+        poc_inputs,
+        bounds,
+        ctb_log2_size_y,
+        col_at,
+    )
+    .next()
+}
+
+/// Expose the fallback positions in priority order. Assembly can then
+/// retry after §8.5.2.3.10 removes a duplicate, without touching the
+/// remaining cells if the first candidate survives.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tmvp_candidates_with_poc<F>(
+    x_cb: i32,
+    y_cb: i32,
+    n_cb_w: i32,
+    n_cb_h: i32,
+    avail_lr: AvailLr,
+    poc_inputs: PocInputs,
+    bounds: PicBounds,
+    ctb_log2_size_y: u32,
+    mut col_at: F,
+) -> impl Iterator<Item = MergeCand>
+where
+    F: FnMut(i32, i32) -> CollocatedCell,
+{
+    collocated_positions(
+        x_cb,
+        y_cb,
+        n_cb_w,
+        n_cb_h,
+        avail_lr,
+        bounds,
+        ctb_log2_size_y,
+    )
+    .filter_map(move |(x, y)| {
+        let cell = col_at(x, y);
         let poc = poc_inputs.derive(cell.col_ref_l0_poc, cell.col_ref_l1_poc);
         let res = tmvp_collocated_mv(cell.mv, poc, x_cb, y_cb, bounds);
         result_to_merge_cand(res, n_cb_w, n_cb_h)
-    };
-
-    // Step 1: central collocated position (eqs. 485/486).
-    let x_col_ctr = x_cb + (n_cb_w >> 1);
-    let y_col_ctr = y_cb + (n_cb_h >> 1);
-    if let Some(cand) = try_position(grid8(x_col_ctr), grid8(y_col_ctr)) {
-        return Some(cand);
-    }
-
-    // Step 2: bottom collocated position (eqs. 489-492).
-    let (x_col_bot, y_col_bot) = if avail_lr == AvailLr::Lr01 {
-        (x_cb, y_cb + n_cb_h)
-    } else {
-        (x_cb + n_cb_w - 1, y_cb + n_cb_h)
-    };
-    if y_col_bot < bounds.pic_height_in_luma_samples
-        && (y_cb >> ctb_log2_size_y) == (y_col_bot >> ctb_log2_size_y)
-        && let Some(cand) = try_position(grid8(x_col_bot), grid8(y_col_bot))
-    {
-        return Some(cand);
-    }
-
-    // Step 3: side collocated position (eqs. 495-498).
-    let (x_col_side, y_col_side) = if avail_lr == AvailLr::Lr01 {
-        (x_cb - 1, y_cb + n_cb_h - 1)
-    } else {
-        (x_cb + n_cb_w, y_cb + n_cb_h - 1)
-    };
-    if x_col_side > 0
-        && x_col_side < bounds.pic_width_in_luma_samples
-        && let Some(cand) = try_position(grid8(x_col_side), grid8(y_col_side))
-    {
-        return Some(cand);
-    }
-
-    None
+    })
 }
 
 /// Adapt a decoded picture's [`SideInfoGrid`](crate::deblock::SideInfoGrid)
