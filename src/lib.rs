@@ -1432,6 +1432,14 @@ mod tests {
         assert_eq!(video.planes[2].data.len(), 32 * 32);
     }
 
+    // These fixtures contain a single 32×32 picture. Signal the split of
+    // its 64×64 root, then the unsplit top-left child. The other children
+    // fall outside the picture and consume no bins.
+    fn encode_32x32_leaf(enc: &mut crate::cabac::CabacEncoder, ctx: usize) {
+        enc.encode_decision(41, ctx, 1);
+        enc.encode_decision(41, ctx, 0);
+    }
+
     /// **Round-4 end-to-end fixture through `make_decoder`.** Push an
     /// SPS + PPS + IDR + P-slice sequence into the registered EVC
     /// decoder. The IDR is a uniform grey 32×32 picture; the P-slice is
@@ -1460,12 +1468,7 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        // 32x32 single leaf at log2 = 5 (no split needed since
-        // log2 == ctb_log2_size_y → no split_cu_flag emitted in walker
-        // path? Actually log2 > min so split is emitted).
-        // With ctb_log2 = 5 and min_cb_log2 = 4, the CTU is 32×32, and
-        // we want a single 32x32 leaf → split_cu_flag = 0.
-        idr_enc.encode_decision(41, 0, 0); // split_cu_flag = 0 at CTB
+        encode_32x32_leaf(&mut idr_enc, 0);
         // one SINGLE_TREE CU (32x32):
         idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
         idr_enc.encode_decision(76, 0, 0); // cbf_cb
@@ -1491,7 +1494,7 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0 at CTB
+        encode_32x32_leaf(&mut p_enc, 1);
         // Single-tree inter CU:
         p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
@@ -1588,7 +1591,7 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(41, 0, 0); // split_cu_flag = 0
+        encode_32x32_leaf(&mut idr_enc, 0);
         idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
         idr_enc.encode_decision(76, 0, 0); // cbf_cb
         idr_enc.encode_decision(77, 0, 0); // cbf_cr
@@ -1628,7 +1631,7 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0
+        encode_32x32_leaf(&mut p_enc, 1);
         // Single-tree inter CU:
         p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
@@ -1712,7 +1715,7 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(41, 0, 0); // split_cu_flag = 0
+        encode_32x32_leaf(&mut idr_enc, 0);
         idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
         idr_enc.encode_decision(76, 0, 0); // cbf_cb
         idr_enc.encode_decision(77, 0, 0); // cbf_cr
@@ -1745,7 +1748,7 @@ mod tests {
             }
             let mut p_rbsp = p_hdr.into_bytes();
             let mut p_enc = CabacEncoder::new();
-            p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0
+            encode_32x32_leaf(&mut p_enc, 1);
             p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
             for b in 0..3usize {
                 p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3
@@ -1828,7 +1831,7 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(41, 0, 0);
+        encode_32x32_leaf(&mut idr_enc, 0);
         idr_enc.encode_decision(62, 0, 0);
         idr_enc.encode_decision(76, 0, 0);
         idr_enc.encode_decision(77, 0, 0);
@@ -1856,7 +1859,7 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0
+        encode_32x32_leaf(&mut p_enc, 1);
         p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
             p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3
@@ -1971,7 +1974,7 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(41, 0, 0); // split_cu_flag = 0
+        encode_32x32_leaf(&mut idr_enc, 0);
         idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
         idr_enc.encode_decision(76, 0, 0); // cbf_cb
         idr_enc.encode_decision(77, 0, 0); // cbf_cr
@@ -2002,7 +2005,7 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0
+        encode_32x32_leaf(&mut p_enc, 1);
         p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         // read_cu_skip_main: sps_mmvd off → no mmvd bin;
         // affine gate on (32×32) → affine_flag bin.
