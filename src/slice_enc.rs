@@ -326,10 +326,7 @@ pub fn encode_idr_slice_data(
 /// `deblock_chroma` post-pass, so the output stays byte-exact.
 /// (Prediction during the encode uses un-deblocked samples, exactly
 /// like the decoder — deblocking is a whole-picture post-pass.)
-/// Note the §8.8.2.3 semantics: intra edges derive `bS = 0` and
-/// Table 33 defines `sT` only for `bS ∈ {1, 2, 3}`, so on an all-intra
-/// picture the pass is normatively a no-op — this wiring becomes
-/// pixel-effective once the P encoder lands.
+/// Intra boundaries use the first strength column in Table 33.
 ///
 /// Requirements: 4:2:0 source, dimensions multiples of 4 (the §7.4.3.1
 /// minimum CB), any bit depth the recon chain supports (8..=16).

@@ -286,8 +286,7 @@ pub fn emit_split_syntax<S: BinSink>(
     match &geom.btt {
         None => {
             if lw > geom.min_cb_log2 && lh > geom.min_cb_log2 {
-                // Table 41, ctxInc 0 (Table 95); the Baseline shape
-                // lands on the shared ctxTable 0.
+                // The split flag uses ctxInc 0 in both entropy modes.
                 let (t, i) = sel.ctx(MainCtxTable::SplitCuFlag, 0);
                 enc.encode_decision(t, i, u8::from(kind.is_some()));
                 stats.split_cu_flag_bins += 1;

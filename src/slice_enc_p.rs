@@ -2906,9 +2906,8 @@ mod tests {
         assert!(dec_stats.cu_skip_flag_bins > 0);
     }
 
-    /// Deblock-on P frames: the §8.8.2 pass is pixel-effective on inter
-    /// edges (unlike the r429 all-intra no-op), and the filtered output
-    /// still round-trips byte-exactly.
+    /// The §8.8.2 pass changes inter edges on this P picture and the
+    /// filtered output still round-trips byte-exactly.
     #[test]
     fn p_deblock_is_live_and_exact() {
         let (w, h) = (64u32, 64u32);

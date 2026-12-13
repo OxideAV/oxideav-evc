@@ -1412,7 +1412,7 @@ mod tests {
     };
 
     /// Encode `bins` against the same `(ctxTable, ctxIdx)` slots the
-    /// baseline reader resolves (the shared ctxTable 0 per §9.3.4.2.1),
+    /// default-initialized reader resolves,
     /// terminate, and build a fresh decode engine over the produced RBSP.
     fn engine_for(bins: &[(MainCtxTable, u8)]) -> Vec<u8> {
         let sel = crate::cabac_init::CtxSel::baseline();

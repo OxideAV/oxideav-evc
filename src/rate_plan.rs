@@ -8,14 +8,11 @@
 //! Every frame `i` the first pass coded at `qp_i` with `bits_i` bits;
 //! the second pass predicts `bits_i( q ) = bits_i · 2^( −s · ( q − qp_i ) )`
 //! for any `q`, with one sequence-wide **slope** `s` (bits halve every
-//! `1 / s` QP steps). The classic law has `s = 1/6`; on this crate's
-//! 24-QP-finer quantizer scale (`crate::slice_enc::rd_lambda`) the
-//! corpus measures `s ≈ 0.07` at the 40-55 dB operating points
-//! ([`DEFAULT_SLOPE`]), and the second pass **refines `s` online**:
-//! every frame it codes at a QP different from the first pass's is a
-//! direct slope observation for that very frame (`log2( bits_1 /
-//! bits_2 ) / ( qp_2 − qp_1 )`), averaged into the estimate and used to
-//! re-plan the frames still to come.
+//! `1 / s` QP steps). The second pass starts with [`DEFAULT_SLOPE`]
+//! and refines the estimate online. Each frame coded at a different
+//! QP from the first pass provides a direct slope observation
+//! `log2(bits_1 / bits_2) / (qp_2 − qp_1)`. The updated estimate
+//! determines the QPs of the remaining frames.
 //!
 //! ## Plan
 //!
