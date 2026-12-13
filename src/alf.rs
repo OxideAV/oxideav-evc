@@ -2087,7 +2087,7 @@ mod tests {
             [0, 0, 4, 3, 2, 0, 0],
             [0, 0, 0, 1, 0, 0, 0],
         ];
-        for (row, want) in pic.y.chunks_exact(8).zip(expected) {
+        for (row, want) in pic.y.as_chunks::<8>().0.iter().zip(expected) {
             assert_eq!(&row[..7], &want);
         }
     }
@@ -2122,7 +2122,7 @@ mod tests {
         assert!(avail.edge_available(0, 0, 32, 0));
         assert!(!avail.edge_available(32, 0, 64, 0));
         let mut plane = vec![77; 32 * 16];
-        for row in plane.chunks_exact_mut(32) {
+        for row in plane.as_chunks_mut::<32>().0 {
             row[16..].fill(192);
         }
         let pad = derive_alf_input(&plane, 32, 32, 16, 16, 0, 16, 16, 2, 2, &avail);
