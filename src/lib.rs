@@ -477,6 +477,7 @@ pub fn decode_idr_slice(
     let decode = slice_data::SliceDecodeInputs {
         slice_qp,
         sps_iqt_flag: sps.sps_iqt_flag,
+        chroma_qp_table: sps.chroma_qp_table.as_ref(),
         bit_depth_luma: sps.bit_depth_y(),
         bit_depth_chroma: sps.bit_depth_c(),
         enable_deblock: false, // round-3 fixtures keep deblock off
@@ -678,6 +679,7 @@ pub fn decode_idr_slice_full(
     let decode = slice_data::SliceDecodeInputs {
         slice_qp: header.slice_qp as i32,
         sps_iqt_flag: sps.sps_iqt_flag,
+        chroma_qp_table: sps.chroma_qp_table.as_ref(),
         bit_depth_luma: sps.bit_depth_y(),
         bit_depth_chroma: sps.bit_depth_c(),
         enable_deblock: header.slice_deblocking_filter_flag,

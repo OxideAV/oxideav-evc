@@ -428,18 +428,25 @@ fn luma_edge_qp(q: CuSideInfo, fallback: i32) -> i32 {
 /// `ChromaQpTable` of Table 5, or Table 6 under `sps_iqt_flag`, the
 /// mapping the scaling process uses) — then eq. 1139 `Clip3(0, 51, qP)`.
 #[derive(Clone, Copy)]
-struct ChromaEdgeQp {
+struct ChromaEdgeQp<'a> {
+    table: Option<&'a crate::dra::ChromaQpTableEntry>,
     slice_qp: i32,
     offset: i32,
     bit_depth: u32,
     iqt: bool,
 }
 
-impl ChromaEdgeQp {
+impl ChromaEdgeQp<'_> {
     fn of(&self, q: CuSideInfo) -> i32 {
         let qp_y = luma_edge_qp(q, self.slice_qp);
         let qp_bd_offset_c = 6 * (self.bit_depth as i32 - 8);
-        (crate::dequant::qp_prime_c(qp_y, self.offset, self.bit_depth, self.iqt) - qp_bd_offset_c)
+        (crate::dequant::qp_prime_c_with_table(
+            qp_y,
+            self.offset,
+            self.bit_depth,
+            self.iqt,
+            self.table,
+        ) - qp_bd_offset_c)
             .clamp(0, 51)
     }
 }
@@ -593,6 +600,26 @@ pub fn deblock_chroma(
     c_idx: u32,
     sps_iqt_flag: bool,
 ) -> Result<u32> {
+    deblock_chroma_with_table(
+        pic,
+        side_info,
+        slice_qp,
+        chroma_qp_offset,
+        c_idx,
+        sps_iqt_flag,
+        None,
+    )
+}
+
+pub(crate) fn deblock_chroma_with_table(
+    pic: &mut YuvPicture,
+    side_info: &SideInfoGrid,
+    slice_qp: i32,
+    chroma_qp_offset: i32,
+    c_idx: u32,
+    sps_iqt_flag: bool,
+    table: Option<&crate::dra::ChromaQpTable>,
+) -> Result<u32> {
     if pic.chroma_format_idc == 0 {
         return Ok(0);
     }
@@ -605,6 +632,7 @@ pub fn deblock_chroma(
     let stride = pic.c_stride();
     let max_val = (1i32 << pic.bit_depth) - 1;
     let qp_c = ChromaEdgeQp {
+        table: table.map(|t| if c_idx == 1 { &t.cb } else { &t.cr }),
         slice_qp,
         offset: chroma_qp_offset,
         bit_depth: pic.bit_depth,
@@ -1801,6 +1829,7 @@ mod tests {
         };
         for (iqt, off) in [(false, 0), (false, 3), (true, -2)] {
             let m = ChromaEdgeQp {
+                table: None,
                 slice_qp: 0,
                 offset: off,
                 bit_depth: 8,

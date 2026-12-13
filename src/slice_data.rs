@@ -1791,7 +1791,10 @@ pub fn derive_x_first_ctb(
 /// Inputs that the round-3 decoder needs in addition to
 /// [`SliceWalkInputs`] — slice QP and the picture buffer's bit depth.
 #[derive(Clone, Copy, Debug)]
-pub struct SliceDecodeInputs {
+pub struct SliceDecodeInputs<'a> {
+    /// Optional SPS mapping for both chroma planes (§7.4.3.1). When
+    /// present, it takes precedence over the default Tables 5 and 6.
+    pub chroma_qp_table: Option<&'a crate::dra::ChromaQpTable>,
     pub slice_qp: i32,
     pub bit_depth_luma: u32,
     pub bit_depth_chroma: u32,
@@ -1831,7 +1834,27 @@ pub struct SliceDecodeInputs {
     pub sps_htdf_flag: bool,
 }
 
-impl Default for SliceDecodeInputs {
+impl SliceDecodeInputs<'_> {
+    fn qp_prime_c(&self, cu_qp: i32, c_idx: u32) -> i32 {
+        let offset = if c_idx == 1 {
+            self.slice_cb_qp_offset
+        } else {
+            self.slice_cr_qp_offset
+        };
+        let table = self
+            .chroma_qp_table
+            .map(|t| if c_idx == 1 { &t.cb } else { &t.cr });
+        crate::dequant::qp_prime_c_with_table(
+            cu_qp,
+            offset,
+            self.bit_depth_chroma,
+            self.sps_iqt_flag,
+            table,
+        )
+    }
+}
+
+impl Default for SliceDecodeInputs<'_> {
     fn default() -> Self {
         Self {
             slice_qp: 0,
@@ -1846,6 +1869,7 @@ impl Default for SliceDecodeInputs {
             sps_ibc_flag: false,
             log2_max_ibc_cand_size: 0,
             sps_iqt_flag: false,
+            chroma_qp_table: None,
             sps_htdf_flag: false,
         }
     }
@@ -2197,21 +2221,23 @@ pub fn decode_baseline_idr_slice_tiled(
         } else {
             let mut edges = crate::deblock::deblock_luma(&mut pic, &side_info, decode.slice_qp)?;
             if walk.chroma_format_idc != 0 {
-                edges += crate::deblock::deblock_chroma(
+                edges += crate::deblock::deblock_chroma_with_table(
                     &mut pic,
                     &side_info,
                     decode.slice_qp,
                     decode.slice_cb_qp_offset,
                     1,
                     decode.sps_iqt_flag,
+                    decode.chroma_qp_table,
                 )?;
-                edges += crate::deblock::deblock_chroma(
+                edges += crate::deblock::deblock_chroma_with_table(
                     &mut pic,
                     &side_info,
                     decode.slice_qp,
                     decode.slice_cr_qp_offset,
                     2,
                     decode.sps_iqt_flag,
+                    decode.chroma_qp_table,
                 )?;
             }
             stats.deblock_edges = edges;
@@ -3136,12 +3162,7 @@ fn decode_ibc_branch(
             &mut tu_res,
             1usize << log2_c_w,
             1usize << log2_c_h,
-            crate::dequant::qp_prime_c(
-                cu_qp,
-                decode.slice_cb_qp_offset,
-                decode.bit_depth_chroma,
-                decode.sps_iqt_flag,
-            ),
+            decode.qp_prime_c(cu_qp, 1),
             decode.bit_depth_chroma,
             decode.sps_iqt_flag,
         )?;
@@ -3154,12 +3175,7 @@ fn decode_ibc_branch(
             &mut tu_res,
             1usize << log2_c_w,
             1usize << log2_c_h,
-            crate::dequant::qp_prime_c(
-                cu_qp,
-                decode.slice_cr_qp_offset,
-                decode.bit_depth_chroma,
-                decode.sps_iqt_flag,
-            ),
+            decode.qp_prime_c(cu_qp, 2),
             decode.bit_depth_chroma,
             decode.sps_iqt_flag,
         )?;
@@ -3475,12 +3491,7 @@ fn decode_transform_unit(
                     &mut tu_res,
                     1usize << log2_c_w,
                     1usize << log2_c_h,
-                    crate::dequant::qp_prime_c(
-                        cu_qp,
-                        decode.slice_cb_qp_offset,
-                        decode.bit_depth_chroma,
-                        decode.sps_iqt_flag,
-                    ),
+                    decode.qp_prime_c(cu_qp, 1),
                     decode.bit_depth_chroma,
                     decode.sps_iqt_flag,
                 )?;
@@ -3513,12 +3524,7 @@ fn decode_transform_unit(
                     &mut tu_res,
                     1usize << log2_c_w,
                     1usize << log2_c_h,
-                    crate::dequant::qp_prime_c(
-                        cu_qp,
-                        decode.slice_cr_qp_offset,
-                        decode.bit_depth_chroma,
-                        decode.sps_iqt_flag,
-                    ),
+                    decode.qp_prime_c(cu_qp, 2),
                     decode.bit_depth_chroma,
                     decode.sps_iqt_flag,
                 )?;
@@ -3810,7 +3816,7 @@ use crate::inter_cu_syntax::{CuSkipDecision, InterCuSyntaxStats, InterToolGates,
 #[derive(Clone, Copy, Debug)]
 pub struct InterDecodeInputs<'a, 'b> {
     pub walk: SliceWalkInputs,
-    pub decode: SliceDecodeInputs,
+    pub decode: SliceDecodeInputs<'a>,
     /// Slice type — `false` for P (single ref list), `true` for B
     /// (RefPicList1 also active).
     pub slice_is_b: bool,
@@ -4309,21 +4315,23 @@ pub fn decode_baseline_inter_slice_tiled(
         } else {
             let mut edges = crate::deblock::deblock_luma(&mut pic, &side_info, decode.slice_qp)?;
             if walk.chroma_format_idc != 0 {
-                edges += crate::deblock::deblock_chroma(
+                edges += crate::deblock::deblock_chroma_with_table(
                     &mut pic,
                     &side_info,
                     decode.slice_qp,
                     decode.slice_cb_qp_offset,
                     1,
                     decode.sps_iqt_flag,
+                    decode.chroma_qp_table,
                 )?;
-                edges += crate::deblock::deblock_chroma(
+                edges += crate::deblock::deblock_chroma_with_table(
                     &mut pic,
                     &side_info,
                     decode.slice_qp,
                     decode.slice_cr_qp_offset,
                     2,
                     decode.sps_iqt_flag,
+                    decode.chroma_qp_table,
                 )?;
             }
             stats.deblock_edges = edges;
@@ -6544,22 +6552,12 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
                     sb_ch,
                 )?;
                 let mut sb_res = vec![0i32; sb_c_n];
-                let c_off = if c_idx == 1 {
-                    inputs.decode.slice_cb_qp_offset
-                } else {
-                    inputs.decode.slice_cr_qp_offset
-                };
                 scale_and_inverse_transform(
                     &levels,
                     &mut sb_res,
                     1usize << sb_cw,
                     1usize << sb_ch,
-                    crate::dequant::qp_prime_c(
-                        cu_qp,
-                        c_off,
-                        inputs.decode.bit_depth_chroma,
-                        inputs.decode.sps_iqt_flag,
-                    ),
+                    inputs.decode.qp_prime_c(cu_qp, c_idx),
                     inputs.decode.bit_depth_chroma,
                     inputs.decode.sps_iqt_flag,
                 )?;
@@ -7811,22 +7809,12 @@ fn decode_inter_intra_cu(
                     log2_c_h,
                 )?;
                 let mut tu_res = vec![0i32; n_c];
-                let c_off = if c_idx == 1 {
-                    decode.slice_cb_qp_offset
-                } else {
-                    decode.slice_cr_qp_offset
-                };
                 scale_and_inverse_transform(
                     &levels,
                     &mut tu_res,
                     1usize << log2_c_w,
                     1usize << log2_c_h,
-                    crate::dequant::qp_prime_c(
-                        cu_qp,
-                        c_off,
-                        decode.bit_depth_chroma,
-                        decode.sps_iqt_flag,
-                    ),
+                    decode.qp_prime_c(cu_qp, c_idx),
                     decode.bit_depth_chroma,
                     decode.sps_iqt_flag,
                 )?;
@@ -8277,12 +8265,7 @@ fn apply_inter_ibc_branch_predict_and_reconstruct(
                 &mut residual_cb,
                 n_c_w,
                 n_c_h,
-                crate::dequant::qp_prime_c(
-                    cu_qp,
-                    decode.slice_cb_qp_offset,
-                    decode.bit_depth_chroma,
-                    decode.sps_iqt_flag,
-                ),
+                decode.qp_prime_c(cu_qp, 1),
                 decode.bit_depth_chroma,
                 decode.sps_iqt_flag,
             )?;
@@ -8299,12 +8282,7 @@ fn apply_inter_ibc_branch_predict_and_reconstruct(
                 &mut residual_cr,
                 n_c_w,
                 n_c_h,
-                crate::dequant::qp_prime_c(
-                    cu_qp,
-                    decode.slice_cr_qp_offset,
-                    decode.bit_depth_chroma,
-                    decode.sps_iqt_flag,
-                ),
+                decode.qp_prime_c(cu_qp, 2),
                 decode.bit_depth_chroma,
                 decode.sps_iqt_flag,
             )?;
@@ -8594,7 +8572,36 @@ mod tests {
         }
     }
 
-    fn tile_decode_inputs() -> SliceDecodeInputs {
+    #[test]
+    fn signalled_qp_applies_component_offsets_before_mapping() {
+        use crate::dra::{
+            SignalledChromaQpTableParams, SignalledChromaQpTablePivots,
+            build_signalled_chroma_qp_table,
+        };
+        let params = SignalledChromaQpTableParams {
+            same_qp_table_for_chroma: false,
+            global_offset_flag: true,
+            tables: [2, -1]
+                .map(|delta| SignalledChromaQpTablePivots {
+                    delta_qp_in_val_minus1: vec![0, 7],
+                    delta_qp_out_val: vec![delta, -4],
+                })
+                .to_vec(),
+        };
+        let table = build_signalled_chroma_qp_table(&params, 2).unwrap();
+        let decode = SliceDecodeInputs {
+            bit_depth_chroma: 10,
+            slice_cb_qp_offset: -2,
+            slice_cr_qp_offset: 2,
+            chroma_qp_table: Some(&table),
+            ..Default::default()
+        };
+        // Cb maps 18 to 19 and Cr maps 22 to 18 before adding 12.
+        assert_eq!(decode.qp_prime_c(20, 1), 31);
+        assert_eq!(decode.qp_prime_c(20, 2), 30);
+    }
+
+    fn tile_decode_inputs() -> SliceDecodeInputs<'static> {
         SliceDecodeInputs {
             // QP 51 so the single DC level dequantizes into a clearly
             // visible whole-block shift.

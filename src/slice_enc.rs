@@ -1631,8 +1631,9 @@ mod tests {
         inputs
     }
 
-    fn decode_inputs(qp: i32) -> SliceDecodeInputs {
+    fn decode_inputs(qp: i32) -> SliceDecodeInputs<'static> {
         SliceDecodeInputs {
+            chroma_qp_table: None,
             slice_qp: qp,
             sps_iqt_flag: false,
             bit_depth_luma: 8,

@@ -43,9 +43,21 @@ pub fn qp_prime_c(
     bit_depth_chroma: u32,
     sps_iqt_flag: bool,
 ) -> i32 {
+    qp_prime_c_with_table(qp_y, chroma_qp_offset, bit_depth_chroma, sps_iqt_flag, None)
+}
+
+pub(crate) fn qp_prime_c_with_table(
+    qp_y: i32,
+    chroma_qp_offset: i32,
+    bit_depth_chroma: u32,
+    sps_iqt_flag: bool,
+    table: Option<&crate::dra::ChromaQpTableEntry>,
+) -> i32 {
     let qp_bd_offset_c = 6 * (bit_depth_chroma as i32 - 8);
     let qpi = (qp_y + chroma_qp_offset).clamp(-qp_bd_offset_c, 57);
-    let qp_c = if sps_iqt_flag {
+    let qp_c = if let Some(t) = table {
+        t.lookup(qpi)
+    } else if sps_iqt_flag {
         crate::dra::table6_qp_c(qpi)
     } else {
         crate::dra::table5_qp_c(qpi)

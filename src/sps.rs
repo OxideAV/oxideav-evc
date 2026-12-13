@@ -366,7 +366,7 @@ pub fn parse(rbsp: &[u8]) -> Result<Sps> {
             let mut tables: Vec<SignalledChromaQpTablePivots> = Vec::with_capacity(n_tables);
             for i in 0..n_tables {
                 let num_points_minus1 = br.ue()?;
-                if num_points_minus1 as i32 > bound {
+                if num_points_minus1 > bound as u32 {
                     return Err(Error::invalid(format!(
                         "evc sps: num_points_in_qp_table_minus1[{i}] = \
                          {num_points_minus1} > {bound} (page-67 bound for \
@@ -888,9 +888,9 @@ pub(crate) mod tests {
         // Pivot 0: delta_qp_in_val_minus1 = 10, delta_qp_out_val = 5
         emitter.u(6, 10);
         emitter.se(5);
-        // Pivot 1: delta_qp_in_val_minus1 = 9, delta_qp_out_val = 10
+        // Pivot 1: delta_qp_in_val_minus1 = 9, delta_qp_out_val = 0
         emitter.u(6, 9);
-        emitter.se(10);
+        emitter.se(0);
         emitter.u(1, 0); // vui_parameters_present_flag
         emitter.finish_with_trailing_bits();
         let rbsp = emitter.into_bytes();
