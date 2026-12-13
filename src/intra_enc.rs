@@ -200,6 +200,20 @@ pub fn predict(
     c_idx: u32,
     mode: i32,
 ) -> Vec<i32> {
+    predict_with_grid(recon, None, x_luma, y_luma, log2_w, log2_h, c_idx, mode)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_with_grid(
+    recon: &YuvPicture,
+    grid: Option<&crate::deblock::SideInfoGrid>,
+    x_luma: u32,
+    y_luma: u32,
+    log2_w: u32,
+    log2_h: u32,
+    c_idx: u32,
+    mode: i32,
+) -> Vec<i32> {
     let (x, y, w, h) = if c_idx == 0 {
         (x_luma, y_luma, 1usize << log2_w, 1usize << log2_h)
     } else {
@@ -210,7 +224,18 @@ pub fn predict(
             1usize << (log2_h - 1),
         )
     };
-    let refs = recon.fetch_eipd_refs(x, y, w, h, c_idx, false, false);
+    let sub = if c_idx == 0 { 1 } else { 2 };
+    let refs = recon.fetch_eipd_refs_with_constraints(
+        x,
+        y,
+        w,
+        h,
+        c_idx,
+        false,
+        false,
+        None,
+        crate::picture::intra_reference_gate(grid.map(|g| (g, false)), sub, sub),
+    );
     let avail_lr = if x > 0 { AvailLr::Lr10 } else { AvailLr::Lr00 };
     let mut pred = vec![0i32; w * h];
     predict_eipd(mode, &refs, w, h, recon.bit_depth, avail_lr, &mut pred);
@@ -230,12 +255,30 @@ pub fn luma_candidates(
     log2_h: u32,
     lists: &EipdModeLists,
     lambda: f64,
+    mode_bits: impl FnMut(ModeSelector) -> f64,
+) -> Vec<i32> {
+    luma_candidates_with_grid(
+        recon, None, src_y, x0, y0, log2_w, log2_h, lists, lambda, mode_bits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn luma_candidates_with_grid(
+    recon: &YuvPicture,
+    grid: Option<&crate::deblock::SideInfoGrid>,
+    src_y: &[i32],
+    x0: u32,
+    y0: u32,
+    log2_w: u32,
+    log2_h: u32,
+    lists: &EipdModeLists,
+    lambda: f64,
     mut mode_bits: impl FnMut(ModeSelector) -> f64,
 ) -> Vec<i32> {
     let lambda_sad = lambda.sqrt();
     let mut ranked: Vec<(f64, i32)> = (0..EIPD_MODES)
         .map(|mode| {
-            let pred = predict(recon, x0, y0, log2_w, log2_h, 0, mode);
+            let pred = predict_with_grid(recon, grid, x0, y0, log2_w, log2_h, 0, mode);
             let sad: f64 = src_y
                 .iter()
                 .zip(pred.iter())

@@ -63,7 +63,9 @@ use crate::eipd_mode::{ModeSelector, derive_chroma_mode};
 use crate::eipd_syntax::EipdCtx;
 use crate::intra::{IntraMode, RefSamples, predict};
 use crate::intra_enc::{self, IntraSel};
-use crate::picture::{YuvPicture, intra_reconstruct_cb_eipd_in_tile, intra_reconstruct_cb_in_tile};
+use crate::picture::{
+    YuvPicture, intra_reconstruct_cb_eipd_with_constraints, intra_reconstruct_cb_in_tile,
+};
 use crate::quant_enc::{
     TransformSpec, forward_quantize_typed, forward_transform_fractional_typed,
     level_unit_sse_weights_typed,
@@ -728,8 +730,9 @@ fn decide_leaf_at(
         let mode_bits = |model: &mut BitCostModel, selector: ModeSelector| -> f64 {
             model.measure(|m| intra_enc::emit_luma_selector(m, sel, selector))
         };
-        let cands = intra_enc::luma_candidates(
+        let cands = intra_enc::luma_candidates_with_grid(
             &ctx.recon,
+            Some(&ctx.side_info),
             &src_y,
             x0,
             y0,
@@ -742,7 +745,16 @@ fn decide_leaf_at(
         let mut best: Option<EipdLumaCand> = None;
         let mut best_cost = f64::INFINITY;
         for &mode in &cands {
-            let pred = intra_enc::predict(&ctx.recon, x0, y0, log2_w, log2_h, 0, mode);
+            let pred = intra_enc::predict_with_grid(
+                &ctx.recon,
+                Some(&ctx.side_info),
+                x0,
+                y0,
+                log2_w,
+                log2_h,
+                0,
+                mode,
+            );
             let rdoq = RdoqInputs::new(model, ctx.lambda, sel, 0, MainCtxTable::CbfLuma);
             let (levels, cbf, res, dist) =
                 quantize_pred(&pred, &src_y, w, h, qp_y, bd, max_val, Some(&rdoq), spec)?;
@@ -792,7 +804,7 @@ fn decide_leaf_at(
             cost: best_cost,
             ats: ats_y,
         } = luma;
-        intra_reconstruct_cb_eipd_in_tile(
+        intra_reconstruct_cb_eipd_with_constraints(
             &mut ctx.recon,
             x0,
             y0,
@@ -804,14 +816,33 @@ fn decide_leaf_at(
             false,
             &res_y,
             None,
+            Some((&ctx.side_info, false)),
         )?;
         // ---- EIPD chroma: the five intra_chroma_pred_mode values ----
         let mut best_c: Option<intra_enc::ChromaChoice> = None;
         let mut best_c_cost = f64::INFINITY;
         for raw in 0..=4i32 {
             let mode_c = derive_chroma_mode(raw, mode_y);
-            let pred_cb = intra_enc::predict(&ctx.recon, x0, y0, log2_w, log2_h, 1, mode_c);
-            let pred_cr = intra_enc::predict(&ctx.recon, x0, y0, log2_w, log2_h, 2, mode_c);
+            let pred_cb = intra_enc::predict_with_grid(
+                &ctx.recon,
+                Some(&ctx.side_info),
+                x0,
+                y0,
+                log2_w,
+                log2_h,
+                1,
+                mode_c,
+            );
+            let pred_cr = intra_enc::predict_with_grid(
+                &ctx.recon,
+                Some(&ctx.side_info),
+                x0,
+                y0,
+                log2_w,
+                log2_h,
+                2,
+                mode_c,
+            );
             let rdoq_cb = RdoqInputs::new(model, lambda_c, sel, 1, MainCtxTable::CbfCb);
             let (lv_cb, cbf_cb, res_cb, d_cb) = quantize_pred(
                 &pred_cb,
@@ -858,7 +889,7 @@ fn decide_leaf_at(
         let (raw, mode_c, levels_cb, cbf_cb, res_cb, levels_cr, cbf_cr, res_cr) =
             best_c.expect("five chroma candidates");
         for (c_idx, res) in [(1u32, &res_cb), (2, &res_cr)] {
-            intra_reconstruct_cb_eipd_in_tile(
+            intra_reconstruct_cb_eipd_with_constraints(
                 &mut ctx.recon,
                 x0,
                 y0,
@@ -870,6 +901,7 @@ fn decide_leaf_at(
                 false,
                 res,
                 None,
+                Some((&ctx.side_info, false)),
             )?;
         }
         (

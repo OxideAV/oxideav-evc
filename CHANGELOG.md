@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Correct the EIPD remaining-mode order, extend only reconstructed samples and use the first top sample when the corner is missing. Both editions of EIPD_B now match all 50 pictures. Updated the generated P and B stream and output hashes because these predictors affect encoder mode choices. The Baseline fixture is unchanged.
 - Select ADCC significance and magnitude contexts by block size and component, correct the luma last-position context initialization and decode the escape suffix at the active Rice order. Reject coefficient levels and shifts outside the supported range.
 - Start delta-QP groups at implicit picture-edge splits, so a partial group reads the same first delta as a complete one.
 - Keep temporal anchors in the decoded picture buffer and support implicit reference lists that use the SPS budget. Correct Baseline spatial and temporal motion predictors, the phase-20 chroma filter and inter deblocking thresholds. Updated all three generated P/B stream and reconstruction hashes because these predictors and filters affect both encoder choices and decoded samples.

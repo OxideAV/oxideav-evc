@@ -3548,7 +3548,7 @@ fn decode_transform_unit(
                 )?,
                 CuIntraMode::Eipd(m) => {
                     let right = eipd_right_available(side_info, walk, x0, y0, log2_cb_width);
-                    crate::picture::intra_reconstruct_cb_eipd_in_tile(
+                    crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                         pic,
                         x0,
                         y0,
@@ -3560,6 +3560,7 @@ fn decode_transform_unit(
                         right,
                         &res_y,
                         side_info.cur_tile,
+                        Some((&*side_info, false)),
                     )?
                 }
             }
@@ -3650,7 +3651,7 @@ fn decode_transform_unit(
                         CuIntraMode::Eipd(m) => {
                             let right =
                                 eipd_right_available(side_info, walk, x0, y0, log2_cb_width);
-                            crate::picture::intra_reconstruct_cb_eipd_in_tile(
+                            crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                                 pic,
                                 x0,
                                 y0,
@@ -3662,8 +3663,9 @@ fn decode_transform_unit(
                                 right,
                                 &res_cb,
                                 side_info.cur_tile,
+                                Some((&*side_info, false)),
                             )?;
-                            crate::picture::intra_reconstruct_cb_eipd_in_tile(
+                            crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                                 pic,
                                 x0,
                                 y0,
@@ -3675,6 +3677,7 @@ fn decode_transform_unit(
                                 right,
                                 &res_cr,
                                 side_info.cur_tile,
+                                Some((&*side_info, false)),
                             )?;
                         }
                     }
@@ -7723,7 +7726,7 @@ fn decode_inter_intra_cu(
                     right,
                     &res_y,
                     side_info.cur_tile,
-                    constrained_intra.then_some(&*side_info),
+                    Some((&*side_info, constrained_intra)),
                 )?
             }
         }
@@ -7788,7 +7791,7 @@ fn decode_inter_intra_cu(
                     right,
                     &res_cb,
                     side_info.cur_tile,
-                    constrained_intra.then_some(&*side_info),
+                    Some((&*side_info, constrained_intra)),
                 )?;
                 crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                     pic,
@@ -7802,7 +7805,7 @@ fn decode_inter_intra_cu(
                     right,
                     &res_cr,
                     side_info.cur_tile,
-                    constrained_intra.then_some(&*side_info),
+                    Some((&*side_info, constrained_intra)),
                 )?;
             }
         }

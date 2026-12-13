@@ -17,10 +17,10 @@
 //! * `sps_eipd_flag == 0` — every hole takes the mid-level constant
 //!   `1 << (bitDepth − 1)` (Baseline). The corner is filled first, then
 //!   the top row left-to-right, then the left column top-to-bottom.
-//! * `sps_eipd_flag == 1` — the corner takes `1 << (bitDepth − 1)` only
-//!   when itself unavailable; every other hole copies its predecessor
-//!   along the scan (`p[ x − 1 ][ y ]` for the top row, `p[ −1 ][ y − 1 ]`
-//!   for the left column, `p[ nCbW ][ y − 1 ]` for the SUCO right column).
+//! * `sps_eipd_flag == 1` — an unavailable corner takes the top sample
+//!   at x = 0 if available, otherwise the mid-level constant. Other
+//!   holes copy their predecessor in scan order, moving to the right
+//!   along the top and down the left and SUCO right columns.
 //!   This is the directional "copy-from-neighbour" fill of the EIPD set.
 //!
 //! The process is expressed over two caller-supplied closures so the
@@ -198,9 +198,8 @@ fn substitute_baseline(
     }
 }
 
-/// §8.4.4.2 `sps_eipd_flag == 1` substitution: the corner takes the
-/// mid-level constant when unavailable; every other hole copies its
-/// scan predecessor.
+/// §8.4.4.2 `sps_eipd_flag == 1` substitution: each hole copies its scan predecessor.
+/// ISO EIPD_B uses the top sample at x = 0 to seed a missing corner.
 #[allow(clippy::too_many_arguments)]
 fn substitute_eipd(
     refs: &mut EipdRefSamples,
@@ -214,9 +213,10 @@ fn substitute_eipd(
 ) {
     let mid = 1i32 << (bit_depth - 1);
 
-    // Corner p[ −1 ][ −1 ] → mid-level when unavailable.
+    // At the left edge seed the chain from the adjacent top sample.
+    // If the top is also absent, retain the mid-level substitution.
     if !top_avail[0] {
-        refs.set_top_left(mid);
+        refs.set_top_left(if top_avail[1] { refs.top(0) } else { mid });
     }
 
     // Step 1: top row, x = 0 .. nCbW + nCbH − 1, copy p[ x − 1 ][ −1 ].

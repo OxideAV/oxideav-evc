@@ -559,10 +559,8 @@ fn default_mode_list() -> [i32; 33] {
         INTRA_HOR + 2,
         INTRA_HOR - 3,
         INTRA_HOR + 3,
-        INTRA_VER + 5,
-        INTRA_VER + 4,
-        INTRA_VER - 5,
-        INTRA_VER - 4,
+        // ISO EIPD_B orders the diagonal group before the wider
+        // vertical and horizontal offsets, unlike the published list.
         INTRA_DIA_R,
         INTRA_DIA_L,
         INTRA_DIA_L - 3,
@@ -571,8 +569,12 @@ fn default_mode_list() -> [i32; 33] {
         INTRA_DIA_U,
         INTRA_DIA_U + 1,
         INTRA_DIA_U + 2,
+        INTRA_VER + 5,
+        INTRA_VER + 4,
         INTRA_HOR - 4,
         INTRA_HOR - 5,
+        INTRA_VER - 5,
+        INTRA_VER - 4,
         INTRA_HOR + 5,
         INTRA_HOR + 4,
     ]
@@ -604,6 +606,16 @@ fn derive_rem_list(cand_mode_list: [i32; 2], ext: [i32; 8]) -> [i32; 33] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remaining_modes_keep_diagonals_before_wide_axis_offsets() {
+        let n = NeighbourMode::invalid();
+        let lists = derive_mode_lists(n, n, n);
+        assert_eq!(
+            &lists.rem_mode_list[22..],
+            &[3, 4, 5, 31, 32, 17, 19, 7, 8, 29, 28]
+        );
+    }
 
     /// When all three neighbours are unavailable, both MPMs collapse to
     /// {INTRA_DC, INTRA_BI} (eqs. 174-175) and the anchor secondary list

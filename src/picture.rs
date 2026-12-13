@@ -174,9 +174,9 @@ impl YuvPicture {
     /// to the block's left, both in-picture), extended to the right column:
     /// `p[nCbW][y]` is available iff `right_available` is set (the caller's
     /// SUCO split-unit-coding-order resolution) **and** the position is
-    /// in-picture and causal. `constrained_intra_pred_flag` is taken as 0
-    /// here (the round-3 single-slice fixtures are all-intra); a future
-    /// wiring threads the real predicate through the `available` closure.
+    /// in-picture. This single-tile helper assumes all in-picture top
+    /// and left samples are ready. The slice walkers additionally check
+    /// coding order and constrained intra prediction in the side grid.
     ///
     /// Returns the constructed [`crate::eipd::EipdRefSamples`] ready for
     /// [`crate::eipd::predict_eipd`].
@@ -206,8 +206,8 @@ impl YuvPicture {
     /// [`Self::fetch_eipd_refs`] with the §6.4.1 first bullet: when a
     /// component-domain tile rectangle is supplied, any neighbour
     /// location outside it is unavailable and the §8.4.4.2
-    /// `sps_eipd_flag == 1` substitution (scan-predecessor copy /
-    /// mid-level corner) fills the hole. `tile_c` must already be
+    /// `sps_eipd_flag == 1` substitution (scan-predecessor copy with
+    /// top or mid-level corner) fills the hole. `tile_c` must already be
     /// scaled to the component domain of `c_idx`
     /// ([`crate::tiles::TileRect::component`]).
     #[allow(clippy::too_many_arguments)]
@@ -236,7 +236,7 @@ impl YuvPicture {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fetch_eipd_refs_with_constraints(
+    pub(crate) fn fetch_eipd_refs_with_constraints(
         &self,
         x: u32,
         y: u32,
@@ -495,18 +495,19 @@ fn chroma_dims(width: u32, height: u32, chroma_format_idc: u32) -> Result<(usize
     }
 }
 
-/// §8.4.4.1 checks every component reference against the prediction
-/// mode of the luma block containing that sample. Unavailable samples
-/// then follow the usual Baseline or EIPD substitution process.
-fn intra_reference_gate(
-    grid: Option<&crate::deblock::SideInfoGrid>,
+/// §8.4.4.1 checks each component reference against the luma block
+/// containing that sample. A zero width identifies a future block.
+/// Constrained intra prediction additionally rejects inter blocks.
+pub(crate) fn intra_reference_gate(
+    grid: Option<(&crate::deblock::SideInfoGrid, bool)>,
     sub_w: u32,
     sub_h: u32,
 ) -> impl Fn(u32, u32) -> bool {
     move |x, y| {
-        grid.is_none_or(|grid| {
+        grid.is_none_or(|(grid, intra_only)| {
             let cell = grid.at((x * sub_w / 4) as usize, (y * sub_h / 4) as usize);
-            cell.cu_log2_w != 0 && cell.pred_mode == crate::deblock::CuPredMode::Intra
+            cell.cu_log2_w != 0
+                && (!intra_only || cell.pred_mode == crate::deblock::CuPredMode::Intra)
         })
     }
 }
@@ -605,7 +606,7 @@ pub(crate) fn intra_reconstruct_cb_with_constraints(
         n_cb_h,
         c_idx,
         tile_c,
-        intra_reference_gate(intra_only, sub_w, sub_h),
+        intra_reference_gate(intra_only.map(|grid| (grid, true)), sub_w, sub_h),
     );
     let mut pred = vec![0i32; n_cb_w * n_cb_h];
     predict(pred_mode, &refs, n_cb_w, n_cb_h, pic.bit_depth, &mut pred);
@@ -705,7 +706,7 @@ pub(crate) fn intra_reconstruct_cb_eipd_with_constraints(
     right_available: bool,
     residual: &[i32],
     tile_luma: Option<crate::tiles::TileRect>,
-    intra_only: Option<&crate::deblock::SideInfoGrid>,
+    availability: Option<(&crate::deblock::SideInfoGrid, bool)>,
 ) -> Result<()> {
     use crate::eipd::{AvailLr, predict_eipd};
 
@@ -725,9 +726,11 @@ pub(crate) fn intra_reconstruct_cb_eipd_with_constraints(
     }
     let tile_c = tile_luma.map(|r| r.component(sub_w, sub_h));
 
-    // §6.4.2 availLR from the simplified causal rule, folded with the
-    // §6.4.1 tile bullet at the (x − 1, y) left location.
+    // §6.4.2 tests coding order and tile membership for availLR.
+    // Constrained intra prediction applies separately to the samples.
+    let coded = intra_reference_gate(availability.map(|(grid, _)| (grid, false)), sub_w, sub_h);
     let left_avail = x > 0
+        && coded(x - 1, y)
         && tile_c
             .map(|r| r.contains(x as i64 - 1, y as i64))
             .unwrap_or(true);
@@ -747,7 +750,7 @@ pub(crate) fn intra_reconstruct_cb_eipd_with_constraints(
         sps_suco_flag,
         right_available,
         tile_c,
-        intra_reference_gate(intra_only, sub_w, sub_h),
+        intra_reference_gate(availability, sub_w, sub_h),
     );
     let mut pred = vec![0i32; n_cb_w * n_cb_h];
     predict_eipd(
@@ -836,6 +839,43 @@ mod tests {
     }
 
     #[test]
+    fn eipd_left_edge_and_future_top_samples_use_causal_references() {
+        use crate::deblock::{CuPredMode, CuSideInfo, SideInfoGrid};
+        let mut pic = YuvPicture::new(8, 8, 1, 16).unwrap();
+        pic.store_block(0, 0, 4, 4, 0, &[65535; 16]);
+        let mut grid = SideInfoGrid::new(8, 8);
+        grid.stamp_block(
+            0,
+            0,
+            4,
+            4,
+            CuSideInfo {
+                pred_mode: CuPredMode::Inter,
+                cu_log2_w: 2,
+                cu_log2_h: 2,
+                ..Default::default()
+            },
+        );
+        // A real maximum sample remains valid. The unvisited top-right
+        // block extends it horizontally. The absent left edge inherits
+        // the first top sample via the corner.
+        let refs = pic.fetch_eipd_refs_with_constraints(
+            0,
+            4,
+            4,
+            4,
+            0,
+            false,
+            false,
+            None,
+            intra_reference_gate(Some((&grid, false)), 1, 1),
+        );
+        assert_eq!(refs.top_left(), 65535);
+        assert_eq!(refs.left(3), 65535);
+        assert_eq!(refs.top(7), 65535);
+    }
+
+    #[test]
     fn constrained_eipd_substitutes_across_an_inter_boundary() {
         use crate::deblock::{CuPredMode, CuSideInfo, SideInfoGrid};
         let mut pic = YuvPicture::new(16, 16, 1, 8).unwrap();
@@ -875,10 +915,11 @@ mod tests {
             false,
             false,
             None,
-            intra_reference_gate(Some(&grid), 1, 1),
+            intra_reference_gate(Some((&grid, true)), 1, 1),
         );
         assert_eq!(refs.top(0), 90);
-        assert_eq!(refs.left(0), 128);
+        // The forbidden left side is seeded from the valid top row.
+        assert_eq!(refs.left(0), 90);
         assert_eq!(
             pic.fetch_eipd_refs(8, 4, 4, 4, 0, false, false).left(0),
             200
