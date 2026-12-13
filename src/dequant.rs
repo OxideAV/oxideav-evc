@@ -224,6 +224,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn baseline_chroma_steps_match_conformance_quantizers() {
+        for (luma, chroma) in [
+            (29, 29),
+            (31, 29),
+            (32, 30),
+            (34, 32),
+            (36, 33),
+            (39, 34),
+            (41, 35),
+        ] {
+            assert_eq!(qp_prime_c(luma, 0, 10, false), chroma + 12);
+        }
+        assert_eq!(qp_prime_c(34, 0, 10, true), 45);
+    }
+
+    #[test]
     fn dc_coefficient_reconstructs_flat_residual() {
         // QP 24 gives a step of 10. One 4×4 DC basis sample is 1/4,
         // so four levels must add 10 at every sample position.

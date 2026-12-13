@@ -596,7 +596,7 @@ mod tests {
         let mut coeffs = [0; 16];
         coeffs[1] = 1;
         inverse_transform(&mut coeffs, 4, 4, false).unwrap();
-        for row in coeffs.chunks_exact(4) {
+        for &row in coeffs.as_chunks::<4>().0 {
             assert_eq!(row, [84 * 64, 35 * 64, -35 * 64, -84 * 64]);
         }
     }

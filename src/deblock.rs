@@ -271,7 +271,7 @@ impl SideInfoGrid {
 
 /// `sT[QP][bS]` table (Table 33). Returns 0 for unfiltered cases.
 fn s_t(qp: i32, bs: u32) -> i32 {
-    if !(1..=3).contains(&bs) {
+    if bs > 3 {
         return 0;
     }
     if qp <= 17 {
@@ -325,7 +325,10 @@ fn s_t(qp: i32, bs: u32) -> i32 {
         _ => 10,
     };
     match bs {
-        1 => c1,
+        // §8.8.2.3 assigns intra boundaries bS = 0. The printed
+        // Table 33 has no column for 0. The ISO 23094-4 Baseline
+        // pictures use the strongest column on these boundaries.
+        0 | 1 => c1,
         2 => c2,
         3 => c3,
         _ => 0,
@@ -337,7 +340,7 @@ fn s_t(qp: i32, bs: u32) -> i32 {
 /// right/below.
 fn derive_bs(p: CuSideInfo, q: CuSideInfo) -> u32 {
     if matches!(p.pred_mode, CuPredMode::Intra) || matches!(q.pred_mode, CuPredMode::Intra) {
-        return 0; // intra → "skip filter" per §8.8.2.3 (bS = 0 means no filter)
+        return 0; // intra edge
     }
     if p.cbf_luma != 0 || q.cbf_luma != 0 {
         return 1;
@@ -398,6 +401,16 @@ fn filter_edge_4tap(s: &mut [i32; 4], s_t_prime: i32, max_val: i32) {
     s[1] = new_b;
     s[2] = new_c;
     s[3] = new_d;
+}
+
+/// Filter at actual coding-block boundaries. Adjacent grid cells
+/// within a single stamped CU share the same origin. An unstamped
+/// grid has no available origin, so retain the caller's 4×4 edges.
+fn edge_threshold(p: CuSideInfo, q: CuSideInfo, qp: i32) -> i32 {
+    if p.cu_log2_w != 0 && q.cu_log2_w != 0 && p.cu_x0 == q.cu_x0 && p.cu_y0 == q.cu_y0 {
+        return 0;
+    }
+    s_t(qp, derive_bs(p, q))
 }
 
 /// §8.8.2.3 step 3, `cIdx == 0`: `qP` is the `QpY` of the CU where
@@ -464,8 +477,7 @@ pub fn deblock_luma(pic: &mut YuvPicture, side_info: &SideInfoGrid, slice_qp: i3
         while y + 4 <= pic_h {
             let p = side_info.at(x.saturating_sub(1) >> 2, y >> 2);
             let q = side_info.at(x >> 2, y >> 2);
-            let bs = derive_bs(p, q);
-            let s_t_val = s_t(luma_edge_qp(q, slice_qp), bs);
+            let s_t_val = edge_threshold(p, q, luma_edge_qp(q, slice_qp));
             let s_t_prime = s_t_val << ((pic.bit_depth as i32) - 8);
             for j in 0..4 {
                 if x < 2 || x + 1 >= pic_w {
@@ -503,8 +515,7 @@ pub fn deblock_luma(pic: &mut YuvPicture, side_info: &SideInfoGrid, slice_qp: i3
         while x + 4 <= pic_w {
             let p = side_info.at(x >> 2, y.saturating_sub(1) >> 2);
             let q = side_info.at(x >> 2, y >> 2);
-            let bs = derive_bs(p, q);
-            let s_t_val = s_t(luma_edge_qp(q, slice_qp), bs);
+            let s_t_val = edge_threshold(p, q, luma_edge_qp(q, slice_qp));
             let s_t_prime = s_t_val << ((pic.bit_depth as i32) - 8);
             for i in 0..4 {
                 if y < 2 || y + 1 >= pic_h {
@@ -625,19 +636,8 @@ pub fn deblock_chroma(
         }
         let mut yc = 0usize;
         while yc + 4 <= plane_h {
-            // The chroma 4-sample run covers 4*sub_h luma rows. We sample
-            // BS once per luma 4×4 cell crossed (so 1 cell for 4:2:2,
-            // and 2 cells for 4:2:0 — but the spec applies a single bS
-            // value per (xDi, yDj) chroma 4×4 block, so we use the
-            // luma cell at the chroma run's start).
-            let y_luma = yc * sub_h;
-            let p = side_info.at(x_luma.saturating_sub(1) >> 2, y_luma >> 2);
-            let q = side_info.at(x_luma >> 2, y_luma >> 2);
-            let bs = derive_bs(p, q);
-            let s_t_val = s_t(qp_c.of(q), bs);
-            let s_t_prime = s_t_val << ((pic.bit_depth as i32) - 8);
-            // Inner loop: 4 chroma samples down the edge (sample by
-            // sample so we re-fetch BS for each luma cell crossed).
+            // A run can span two coding blocks. Compute the threshold
+            // independently for each luma cell it crosses.
             for j in 0..4 {
                 if xc < 2 || xc + 1 >= plane_w {
                     continue;
@@ -645,10 +645,8 @@ pub fn deblock_chroma(
                 let yj_l = (yc + j) * sub_h;
                 let p_j = side_info.at(x_luma.saturating_sub(1) >> 2, yj_l >> 2);
                 let q_j = side_info.at(x_luma >> 2, yj_l >> 2);
-                let bs_j = derive_bs(p_j, q_j);
-                let st_j = s_t(qp_c.of(q_j), bs_j);
-                let stp_j = st_j << ((pic.bit_depth as i32) - 8);
-                let stp_use = if stp_j != 0 { stp_j } else { s_t_prime };
+                let st = edge_threshold(p_j, q_j, qp_c.of(q_j));
+                let stp_use = st << (pic.bit_depth - 8);
                 if stp_use <= 0 {
                     continue;
                 }
@@ -684,12 +682,6 @@ pub fn deblock_chroma(
         }
         let mut xc = 0usize;
         while xc + 4 <= plane_w {
-            let x_luma = xc * sub_w;
-            let p = side_info.at(x_luma >> 2, y_luma.saturating_sub(1) >> 2);
-            let q = side_info.at(x_luma >> 2, y_luma >> 2);
-            let bs = derive_bs(p, q);
-            let s_t_val = s_t(qp_c.of(q), bs);
-            let s_t_prime = s_t_val << ((pic.bit_depth as i32) - 8);
             for i in 0..4 {
                 if yc < 2 || yc + 1 >= plane_h {
                     continue;
@@ -697,10 +689,8 @@ pub fn deblock_chroma(
                 let xi_l = (xc + i) * sub_w;
                 let p_i = side_info.at(xi_l >> 2, y_luma.saturating_sub(1) >> 2);
                 let q_i = side_info.at(xi_l >> 2, y_luma >> 2);
-                let bs_i = derive_bs(p_i, q_i);
-                let st_i = s_t(qp_c.of(q_i), bs_i);
-                let stp_i = st_i << ((pic.bit_depth as i32) - 8);
-                let stp_use = if stp_i != 0 { stp_i } else { s_t_prime };
+                let st = edge_threshold(p_i, q_i, qp_c.of(q_i));
+                let stp_use = st << (pic.bit_depth - 8);
                 if stp_use <= 0 {
                     continue;
                 }
@@ -1264,8 +1254,7 @@ mod tests {
         assert_eq!(s_t(45, 3), 8);
         assert_eq!(s_t(51, 1), 12);
         assert_eq!(s_t(51, 3), 10);
-        // bS = 0 (intra both sides) is always 0.
-        assert_eq!(s_t(40, 0), 0);
+        assert_eq!(s_t(40, 0), 6); // intra edge
     }
 
     /// Round 416 — §8.8.2.1 tile-boundary edge exemption: with
@@ -1424,7 +1413,7 @@ mod tests {
         assert!(grid.neighbour_in_other_tile(-1, 0)); // out of picture
     }
 
-    /// Two adjacent intra CUs always produce bS = 0 → no filtering.
+    /// Two adjacent intra CUs select the intra threshold.
     #[test]
     fn bs_intra_intra_is_zero() {
         let p = CuSideInfo {
@@ -1521,10 +1510,39 @@ mod tests {
         assert_eq!(grid.at(1, 0).cbf_luma, 0);
     }
 
-    /// Run deblock_luma on a uniform-grey picture with a grid of
-    /// alternating intra/inter blocks. With all CBF=0 and same MV,
-    /// bS=0 across all edges → no filtering. The picture must be
-    /// unchanged.
+    #[test]
+    fn intra_filter_only_crosses_real_cu_edges() {
+        let mut pic = YuvPicture::new(16, 8, 1, 8).unwrap();
+        for row in pic.y.as_chunks_mut::<16>().0 {
+            row[..4].fill(100);
+            row[4..8].fill(106);
+            row[8..].fill(112);
+        }
+        let mut grid = SideInfoGrid::new(16, 8);
+        for x in [0, 8] {
+            grid.stamp_block(
+                x,
+                0,
+                8,
+                8,
+                CuSideInfo {
+                    cu_x0: x as u16,
+                    cu_log2_w: 3,
+                    cu_log2_h: 3,
+                    qp_y: 32,
+                    pred_mode: CuPredMode::Intra,
+                    ..Default::default()
+                },
+            );
+        }
+        deblock_luma(&mut pic, &grid, 32).unwrap();
+        for row in pic.y.as_chunks::<16>().0 {
+            assert_eq!(&row[2..6], &[100, 100, 106, 106]);
+            assert_eq!(&row[6..10], &[107, 108, 110, 111]);
+        }
+    }
+
+    /// The filter leaves a uniform picture unchanged.
     #[test]
     fn deblock_luma_no_op_on_uniform_grey() {
         let mut pic = YuvPicture::new(16, 16, 1, 8).unwrap();
@@ -1534,7 +1552,7 @@ mod tests {
         // Edges: vertical x ∈ {4, 8, 12} × y in {0, 4, 8, 12} = 12;
         // horizontal y ∈ {4, 8, 12} × x in {0, 4, 8, 12} = 12. Total 24.
         assert_eq!(n, 24);
-        // No change because all bS=0 (intra-intra everywhere).
+        // The filtered difference is zero throughout.
         assert_eq!(pic.y, original);
     }
 
@@ -1568,8 +1586,7 @@ mod tests {
     }
 
     /// Run deblock_chroma on a uniform-grey 16×16 4:2:0 picture (chroma
-    /// plane = 8×8). All cells default to Intra → bS=0 → no chroma
-    /// filtering. Picture unchanged.
+    /// plane = 8×8). A flat signal stays flat.
     #[test]
     fn deblock_chroma_no_op_on_uniform_grey() {
         let mut pic = YuvPicture::new(16, 16, 1, 8).unwrap();

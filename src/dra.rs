@@ -2023,9 +2023,13 @@ pub(crate) fn table5_qp_c(qpi: i32) -> i32 {
     if qpi < 30 {
         return qpi;
     }
+    // Table 5 prints three 29s at qPi 30..32 and an extra column
+    // at qPi 58, beyond the clipped input range. Dropping one repeated
+    // 29 matches the ISO 23094-4 chroma reconstructions at qPi 31,
+    // 32, 34, 36, 39 and 41 and places the final column at qPi 57.
     const TBL: [i32; 28] = [
-        29, 29, 29, 30, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36, // 30..=43
-        36, 36, 37, 37, 37, 38, 38, 39, 39, 40, 40, 40, 41, 41, // 44..=57
+        29, 29, 30, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36, 36, // 30..=43
+        36, 37, 37, 37, 38, 38, 39, 39, 40, 40, 40, 41, 41, 41, // 44..=57
     ];
     let idx = (qpi.min(57) - 30) as usize;
     TBL[idx]
@@ -3886,7 +3890,7 @@ mod tests {
     fn round193_default_chroma_qp_table_iqt_off_table5_spot_checks() {
         // sps_iqt_flag == 0 ⇒ Table 5.
         // qPi < 30 ⇒ QpC = qPi.
-        // qPi 30 → 29, qPi 33 → 30, qPi 35 → 32, qPi 43 → 36, qPi 50 → 38,
+        // qPi 30 → 29, qPi 33 → 31, qPi 35 → 32, qPi 43 → 36, qPi 50 → 39,
         // qPi 57 → 41.
         let t = default_chroma_qp_table(false, 0).unwrap();
         assert_eq!(t.cb.qp_bd_offset_c, 0);
@@ -3894,10 +3898,10 @@ mod tests {
         assert_eq!(t.lookup(ChromaIdx::Cb, 10), 10);
         assert_eq!(t.lookup(ChromaIdx::Cb, 29), 29);
         assert_eq!(t.lookup(ChromaIdx::Cb, 30), 29);
-        assert_eq!(t.lookup(ChromaIdx::Cb, 33), 30);
+        assert_eq!(t.lookup(ChromaIdx::Cb, 33), 31);
         assert_eq!(t.lookup(ChromaIdx::Cb, 35), 32);
         assert_eq!(t.lookup(ChromaIdx::Cb, 43), 36);
-        assert_eq!(t.lookup(ChromaIdx::Cb, 50), 38);
+        assert_eq!(t.lookup(ChromaIdx::Cb, 50), 39);
         assert_eq!(t.lookup(ChromaIdx::Cb, 57), 41);
         // Cb and Cr identical under chroma_qp_table_present_flag == 0.
         for qpi in 0..=57 {
