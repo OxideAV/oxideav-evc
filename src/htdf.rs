@@ -13,7 +13,7 @@
 //!
 //! * §8.7.6.3 [`derive_htdf_lut`] — selects `(bLUT, aTHR, tblShift)` from
 //!   the `setOfLUT[5][16]` / `tblThrLog2[5]` tables (eqs. 1106-1111)
-//!   keyed on `QpY` and the inter-square-≥32 predicate.
+//!   keyed on `QpY` and the large-square predicate.
 //! * §8.7.6.2 [`pad_rec_samples`] — builds the `(nCbW+2)×(nCbH+2)`
 //!   replicate-padded sample array, with the §6.4.1 availability /
 //!   `constrained_intra_pred_flag` `dx`/`dy` clamp on the unavailable
@@ -64,11 +64,14 @@ pub struct HtdfLut {
 /// §8.7.6.3 — derive `(bLUT, aTHR, tblShift)` for the block (eqs.
 /// 1106-1111).
 ///
-/// `is_inter_square_ge32` is the eq.-1106 predicate
-/// `LumaPredMode == MODE_INTER && nCbW == nCbH && Min(nCbW, nCbH) >= 32`.
-pub fn derive_htdf_lut(qp_y: i32, is_inter_square_ge32: bool) -> HtdfLut {
+/// Use the coding unit's luma QP before the bit-depth offset. The ISO
+/// HTDF_B and HTDF_D streams select the lower-index table for square
+/// intra blocks of at least 32×32. The inter condition printed in
+/// eq. 1106 would never reach this branch because §8.7.6.1 excludes
+/// inter blocks of that size.
+pub fn derive_htdf_lut(qp_y: i32, large_square: bool) -> HtdfLut {
     // eq. 1106: qpIdx selection.
-    let qp_idx = if is_inter_square_ge32 {
+    let qp_idx = if large_square {
         ((qp_y - 28 + (1 << 2)) >> 3).clamp(0, 4)
     } else {
         ((qp_y - 20 + (1 << 2)) >> 3).clamp(0, 4)
@@ -339,7 +342,7 @@ mod tests {
 
     #[test]
     fn lut_selection_qp_idx() {
-        // Non-inter branch: qpIdx = Clip3(0,4,(QpY−20+4)>>3).
+        // Ordinary branch: qpIdx = Clip3(0,4,(QpY−20+4)>>3).
         // QpY = 20 → (4)>>3 = 0.
         let l = derive_htdf_lut(20, false);
         assert_eq!(l.b_lut, SET_OF_LUT[0]);
@@ -351,7 +354,7 @@ mod tests {
         // QpY = 51 → (51−20+4)>>3 = 35>>3 = 4.
         let l = derive_htdf_lut(51, false);
         assert_eq!(l.b_lut, SET_OF_LUT[4]);
-        // Inter-square-≥32 branch: qpIdx = Clip3(0,4,(QpY−28+4)>>3).
+        // Large-square branch: qpIdx = Clip3(0,4,(QpY−28+4)>>3).
         // QpY = 28 → (4)>>3 = 0.
         let l = derive_htdf_lut(28, true);
         assert_eq!(l.b_lut, SET_OF_LUT[0]);

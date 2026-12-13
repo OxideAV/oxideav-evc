@@ -3660,24 +3660,21 @@ fn decode_transform_unit(
             // §8.4.1 (line 6812): when sps_htdf_flag == 1 the §8.7.6
             // post-reconstruction filter runs on the intra luma CB —
             // NOT gated on cbf_luma (unlike the inter step 7); the
-            // §8.7.6.1 applicability gates do the rest. Qp′Y per
-            // eq. 1043. §8.6 defines no HTDF step, so an IBC luma
+            // §8.7.6.1 applicability gates do the rest.
+            // §8.6 defines no HTDF step, so an IBC luma
             // partner is excluded.
             if decode.sps_htdf_flag && !luma_cu_is_ibc {
-                let qp_prime = cu_qp + 6 * (decode.bit_depth_luma as i32 - 8);
-                if pic.apply_htdf_luma_with_constraints(
+                stats.htdf_blocks += u32::from(pic.apply_htdf_luma_with_constraints(
                     x0,
                     y0,
                     1usize << log2_cb_width,
                     1usize << log2_cb_height,
-                    qp_prime,
+                    cu_qp,
                     true,
-                    false,
+                    log2_cb_width == log2_cb_height && log2_cb_width >= 5,
                     side_info.cur_tile,
                     Some((&*side_info, constrained_intra)),
-                ) {
-                    stats.htdf_blocks += 1;
-                }
+                ));
             }
         }
         {
@@ -6795,24 +6792,19 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
     }
     // §8.5 CU-reconstruction step 7: when cbf_luma == 1 and
     // sps_htdf_flag == 1 the §8.7.6 post-reconstruction filter runs on
-    // the inter luma CB (Qp′Y per eq. 1043). The eq. 1106 qpIdx branch
-    // predicate is MODE_INTER && square && min(nCbW, nCbH) >= 32.
+    // the inter luma CB. Large square inter blocks are ineligible.
     if cbf_luma != 0 && inputs.decode.sps_htdf_flag {
-        let qp_prime = cu_qp + 6 * (inputs.decode.bit_depth_luma as i32 - 8);
-        let square_ge32 = n_cb_w == n_cb_h && n_cb_w.min(n_cb_h) >= 32;
-        if pic.apply_htdf_luma_with_constraints(
+        stats.htdf_blocks += u32::from(pic.apply_htdf_luma_with_constraints(
             x0,
             y0,
             n_cb_w as usize,
             n_cb_h as usize,
-            qp_prime,
+            cu_qp,
             false,
-            square_ge32,
+            false,
             side_info.cur_tile,
             Some((&*side_info, constrained_intra)),
-        ) {
-            stats.htdf_blocks += 1;
-        }
+        ));
     }
     Ok(())
 }
@@ -7849,22 +7841,19 @@ fn decode_inter_intra_cu(
         }
         // §8.4.1 (line 6812): the §8.7.6 HTDF post-reconstruction
         // filter on an intra luma CB — not gated on cbf_luma; the
-        // §8.7.6.1 applicability gates apply. Qp′Y per eq. 1043.
+        // §8.7.6.1 applicability gates apply.
         if decode.sps_htdf_flag {
-            let qp_prime = cu_qp + 6 * (decode.bit_depth_luma as i32 - 8);
-            if pic.apply_htdf_luma_with_constraints(
+            stats.htdf_blocks += u32::from(pic.apply_htdf_luma_with_constraints(
                 x0,
                 y0,
                 1usize << log2_cb_width,
                 1usize << log2_cb_height,
-                qp_prime,
+                cu_qp,
                 true,
-                false,
+                log2_cb_width == log2_cb_height && log2_cb_width >= 5,
                 side_info.cur_tile,
                 Some((&*side_info, constrained_intra)),
-            ) {
-                stats.htdf_blocks += 1;
-            }
+            ));
         }
     }
     if chroma_present {
@@ -11064,34 +11053,39 @@ mod tests {
             cu_qp_delta_enabled: false,
             ..Default::default()
         };
-        let mk_decode = |htdf: bool| SliceDecodeInputs {
-            slice_qp: 30, // > 17 → §8.7.6.1 QP gate passes
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-            enable_deblock: false,
-            sps_htdf_flag: htdf,
-            ..Default::default()
-        };
-        let rbsp = encode(1);
-        let (pic_off, stats_off) =
-            decode_baseline_idr_slice(&rbsp, walk, mk_decode(false)).unwrap();
-        assert_eq!(stats_off.htdf_blocks, 0, "flag off → no HTDF");
-        let (pic_on, stats_on) = decode_baseline_idr_slice(&rbsp, walk, mk_decode(true)).unwrap();
-        assert_eq!(stats_on.htdf_blocks, 1, "one qualifying luma CB");
-        assert_ne!(
-            pic_on.y, pic_off.y,
-            "HTDF must move samples on a non-flat reconstruction"
-        );
-        // Reference: the unfiltered picture put through the same bridge.
-        let mut pic_ref = pic_off.clone();
-        assert!(pic_ref.apply_htdf_luma(0, 0, 32, 32, 30, true, false));
-        assert_eq!(
-            pic_on.y, pic_ref.y,
-            "decode-integrated HTDF == direct bridge"
-        );
-        // Chroma is untouched by the luma-only filter.
-        assert_eq!(pic_on.cb, pic_off.cb);
-        assert_eq!(pic_on.cr, pic_off.cr);
+        // At 10 bits the bit-depth offset would change the table by
+        // two rows. Both depths must select the same large-square table.
+        for depth in [8, 10] {
+            let mk_decode = |htdf: bool| SliceDecodeInputs {
+                slice_qp: 30, // > 17 → §8.7.6.1 QP gate passes
+                bit_depth_luma: depth,
+                bit_depth_chroma: depth,
+                enable_deblock: false,
+                sps_htdf_flag: htdf,
+                ..Default::default()
+            };
+            let rbsp = encode(1);
+            let (pic_off, stats_off) =
+                decode_baseline_idr_slice(&rbsp, walk, mk_decode(false)).unwrap();
+            assert_eq!(stats_off.htdf_blocks, 0, "flag off → no HTDF");
+            let (pic_on, stats_on) =
+                decode_baseline_idr_slice(&rbsp, walk, mk_decode(true)).unwrap();
+            assert_eq!(stats_on.htdf_blocks, 1, "one qualifying luma CB");
+            assert_ne!(
+                pic_on.y, pic_off.y,
+                "HTDF must move samples on a non-flat reconstruction"
+            );
+            // Reference: the unfiltered picture put through the same bridge.
+            let mut pic_ref = pic_off.clone();
+            assert!(pic_ref.apply_htdf_luma(0, 0, 32, 32, 30, true, true));
+            assert_eq!(
+                pic_on.y, pic_ref.y,
+                "decode-integrated HTDF == direct bridge"
+            );
+            // Chroma is untouched by the luma-only filter.
+            assert_eq!(pic_on.cb, pic_off.cb);
+            assert_eq!(pic_on.cr, pic_off.cr);
+        }
     }
 
     /// §8.4.1 HTDF on an intra CB is **not** gated on `cbf_luma`

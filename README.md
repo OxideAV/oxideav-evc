@@ -6,8 +6,8 @@ Pure-Rust encoder and decoder for MPEG-5 Essential Video Coding (EVC,
 ISO/IEC 23094-1). The crate can run standalone or register with
 [OxideAV](https://github.com/OxideAV/oxideav-workspace).
 
-**Interoperability is partial.** The decoder passes 42 of the 223
-external conformance cases tested, including 30 with multiple pictures.
+**Interoperability is partial.** The decoder passes 46 of the 223
+external conformance cases tested, including 32 with multiple pictures.
 Expect some inputs to fail during entropy decoding or produce incorrect
 samples. The encoder passes internal round-trip tests. We have not
 verified its output with an independent EVC decoder.
@@ -56,14 +56,14 @@ syntax element, including when default initialization is selected.
 
 | Corpus | All pictures matched | First picture matched |
 | --- | ---: | ---: |
-| First edition | 19 / 99 | 30 / 99 |
-| Amendment 1 | 23 / 124 | 40 / 124 |
+| First edition | 21 / 99 | 32 / 99 |
+| Amendment 1 | 25 / 124 | 42 / 124 |
 
 Each edition counts separately, including cases present in both. A case
 passes when decoding finishes with the expected picture count and all
 Y, Cb and Cr hashes match in output order. The first-picture column
-includes complete passes. Of those passes, 13 in the first edition and
-17 in Amendment 1 contain multiple pictures.
+includes complete passes. Of those passes, 14 in the first edition and
+18 in Amendment 1 contain multiple pictures.
 
 The external corpus is distributed separately. Set `EVC_CONFORMANCE_DIR`
 to the directory containing `streams` and `streams-amd1`, or use the

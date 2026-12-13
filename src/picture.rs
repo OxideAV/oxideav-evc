@@ -312,8 +312,8 @@ impl YuvPicture {
     /// `true`.
     ///
     /// `is_intra` is `LumaPredMode[xCb][yCb] == MODE_INTRA`;
-    /// `is_inter_square_ge32` is the eq.-1106 `MODE_INTER && square &&
-    /// Min >= 32` predicate selecting the qpIdx branch. Border availability
+    /// `large_square` selects the lower-index table for square intra
+    /// blocks of at least 32×32. Supply the unshifted luma QP. Border availability
     /// uses the in-picture-extent rule (single-slice / single-tile,
     /// `constrained_intra_pred_flag == 0`).
     #[allow(clippy::too_many_arguments)]
@@ -325,18 +325,9 @@ impl YuvPicture {
         n_cb_h: usize,
         qp_y: i32,
         is_intra: bool,
-        is_inter_square_ge32: bool,
+        large_square: bool,
     ) -> bool {
-        self.apply_htdf_luma_in_tile(
-            x,
-            y,
-            n_cb_w,
-            n_cb_h,
-            qp_y,
-            is_intra,
-            is_inter_square_ge32,
-            None,
-        )
+        self.apply_htdf_luma_in_tile(x, y, n_cb_w, n_cb_h, qp_y, is_intra, large_square, None)
     }
 
     /// [`Self::apply_htdf_luma`] with the §6.4.1 tile constraint: the
@@ -353,7 +344,7 @@ impl YuvPicture {
         n_cb_h: usize,
         qp_y: i32,
         is_intra: bool,
-        is_inter_square_ge32: bool,
+        large_square: bool,
         tile_luma: Option<crate::tiles::TileRect>,
     ) -> bool {
         self.apply_htdf_luma_with_constraints(
@@ -363,7 +354,7 @@ impl YuvPicture {
             n_cb_h,
             qp_y,
             is_intra,
-            is_inter_square_ge32,
+            large_square,
             tile_luma,
             None,
         )
@@ -380,7 +371,7 @@ impl YuvPicture {
         n_cb_h: usize,
         qp_y: i32,
         is_intra: bool,
-        is_inter_square_ge32: bool,
+        large_square: bool,
         tile_luma: Option<crate::tiles::TileRect>,
         availability: Option<(&crate::deblock::SideInfoGrid, bool)>,
     ) -> bool {
@@ -395,7 +386,7 @@ impl YuvPicture {
         let w = self.width as i32;
         let h = self.height as i32;
         let stride = self.y_stride();
-        let lut = derive_htdf_lut(qp_y, is_inter_square_ge32);
+        let lut = derive_htdf_lut(qp_y, large_square);
         // The available window is the tile rectangle (already clamped
         // to the picture extent); the whole picture when untiled.
         let (bx0, by0, bx1, by1) = match tile_luma {
