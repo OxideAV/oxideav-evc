@@ -389,7 +389,12 @@ pub fn decode_idr_slice(
         log2_max_ibc_cand_size,
         sps_htdf_flag: sps.sps_htdf_flag,
     };
-    slice_data::decode_baseline_idr_slice(slice_data_bytes, walk, decode)
+    slice_data::decode_idr_slice_with_constraints(
+        slice_data_bytes,
+        walk,
+        decode,
+        pps.constrained_intra_pred_flag,
+    )
 }
 
 /// The resolved tile plumbing of one slice: the §7.3.8.1 CTU walk
@@ -591,13 +596,14 @@ pub fn decode_idr_slice_full(
         log2_max_ibc_cand_size,
         sps_htdf_flag: sps.sps_htdf_flag,
     };
-    let (pic, stats) = slice_data::decode_baseline_idr_slice_tiled(
+    let (pic, stats) = slice_data::decode_idr_tiled_with_constraints(
         slice_data_bytes,
         walk,
         decode,
         &plumbing.order,
         &subset_ranges,
         &plumbing.layout,
+        pps.constrained_intra_pred_flag,
     )?;
     Ok(IdrDecodeResult {
         pic,

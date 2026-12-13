@@ -1915,6 +1915,15 @@ pub fn decode_baseline_idr_slice(
     walk: SliceWalkInputs,
     decode: SliceDecodeInputs,
 ) -> Result<(YuvPicture, SliceDecodeStats)> {
+    decode_idr_slice_with_constraints(rbsp, walk, decode, false)
+}
+
+pub(crate) fn decode_idr_slice_with_constraints(
+    rbsp: &[u8],
+    walk: SliceWalkInputs,
+    decode: SliceDecodeInputs,
+    constrained_intra: bool,
+) -> Result<(YuvPicture, SliceDecodeStats)> {
     if walk.ctb_log2_size_y < 5 || walk.ctb_log2_size_y > 7 {
         return Err(Error::invalid(format!(
             "evc decode: CtbLog2SizeY {} out of Baseline range [5, 7]",
@@ -1963,13 +1972,14 @@ pub fn decode_baseline_idr_slice(
     };
     let layout = crate::tiles::PicTileLayout::single_tile(walk.pic_width, walk.pic_height);
     let whole = 0..rbsp.len();
-    decode_baseline_idr_slice_tiled(
+    decode_idr_tiled_with_constraints(
         rbsp,
         walk,
         decode,
         &order,
         core::slice::from_ref(&whole),
         &layout,
+        constrained_intra,
     )
 }
 
@@ -2001,6 +2011,18 @@ pub fn decode_baseline_idr_slice_tiled(
     order: &SliceTileWalkOrder,
     subset_ranges: &[core::ops::Range<usize>],
     layout: &crate::tiles::PicTileLayout,
+) -> Result<(YuvPicture, SliceDecodeStats)> {
+    decode_idr_tiled_with_constraints(rbsp, walk, decode, order, subset_ranges, layout, false)
+}
+
+pub(crate) fn decode_idr_tiled_with_constraints(
+    rbsp: &[u8],
+    walk: SliceWalkInputs,
+    decode: SliceDecodeInputs,
+    order: &SliceTileWalkOrder,
+    subset_ranges: &[core::ops::Range<usize>],
+    layout: &crate::tiles::PicTileLayout,
+    constrained_intra: bool,
 ) -> Result<(YuvPicture, SliceDecodeStats)> {
     if walk.ctb_log2_size_y < 5 || walk.ctb_log2_size_y > 7 {
         return Err(Error::invalid(format!(
@@ -2138,6 +2160,7 @@ pub fn decode_baseline_idr_slice_tiled(
                 &mut side_info,
                 &walk,
                 &decode,
+                constrained_intra,
                 x_ctb,
                 y_ctb,
                 walk.ctb_log2_size_y,
@@ -2565,6 +2588,7 @@ fn decode_split_unit(
     side_info: &mut SideInfoGrid,
     walk: &SliceWalkInputs,
     decode: &SliceDecodeInputs,
+    constrained_intra: bool,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -2622,6 +2646,7 @@ fn decode_split_unit(
                 side_info,
                 walk,
                 decode,
+                constrained_intra,
                 ch.x0,
                 ch.y0,
                 ch.log2_cb_width,
@@ -2655,6 +2680,7 @@ fn decode_split_unit(
                 side_info,
                 walk,
                 decode,
+                constrained_intra,
                 ch.x0,
                 ch.y0,
                 ch.log2_cb_width,
@@ -2690,6 +2716,7 @@ fn decode_split_unit(
             side_info,
             walk,
             decode,
+            constrained_intra,
             x0,
             y0,
             log2_cb_width,
@@ -2712,6 +2739,7 @@ fn decode_split_unit(
             side_info,
             walk,
             decode,
+            constrained_intra,
             x0,
             y0,
             log2_cb_width,
@@ -2732,6 +2760,7 @@ fn decode_coding_unit(
     side_info: &mut SideInfoGrid,
     walk: &SliceWalkInputs,
     decode: &SliceDecodeInputs,
+    constrained_intra: bool,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -2891,6 +2920,7 @@ fn decode_coding_unit(
         side_info,
         walk,
         decode,
+        constrained_intra,
         x0,
         y0,
         log2_cb_width,
@@ -3276,6 +3306,7 @@ fn decode_transform_unit(
     side_info: &mut SideInfoGrid,
     walk: &SliceWalkInputs,
     decode: &SliceDecodeInputs,
+    constrained_intra: bool,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -3535,7 +3566,7 @@ fn decode_transform_unit(
     {
         if is_luma_intra_tree {
             match intra_mode {
-                CuIntraMode::Baseline(m) => crate::picture::intra_reconstruct_cb_in_tile(
+                CuIntraMode::Baseline(m) => crate::picture::intra_reconstruct_cb_with_constraints(
                     pic,
                     x0,
                     y0,
@@ -3545,6 +3576,7 @@ fn decode_transform_unit(
                     0,
                     &res_y,
                     side_info.cur_tile,
+                    constrained_intra.then_some(&*side_info),
                 )?,
                 CuIntraMode::Eipd(m) => {
                     let right = eipd_right_available(side_info, walk, x0, y0, log2_cb_width);
@@ -3560,7 +3592,7 @@ fn decode_transform_unit(
                         right,
                         &res_y,
                         side_info.cur_tile,
-                        Some((&*side_info, false)),
+                        Some((&*side_info, constrained_intra)),
                     )?
                 }
             }
@@ -3581,7 +3613,7 @@ fn decode_transform_unit(
                     true,
                     false,
                     side_info.cur_tile,
-                    Some((&*side_info, false)),
+                    Some((&*side_info, constrained_intra)),
                 ) {
                     stats.htdf_blocks += 1;
                 }
@@ -3626,7 +3658,7 @@ fn decode_transform_unit(
                 } else {
                     match intra_mode_c {
                         CuIntraMode::Baseline(m) => {
-                            crate::picture::intra_reconstruct_cb_in_tile(
+                            crate::picture::intra_reconstruct_cb_with_constraints(
                                 pic,
                                 x0,
                                 y0,
@@ -3636,8 +3668,9 @@ fn decode_transform_unit(
                                 1,
                                 &res_cb,
                                 side_info.cur_tile,
+                                constrained_intra.then_some(&*side_info),
                             )?;
-                            crate::picture::intra_reconstruct_cb_in_tile(
+                            crate::picture::intra_reconstruct_cb_with_constraints(
                                 pic,
                                 x0,
                                 y0,
@@ -3647,6 +3680,7 @@ fn decode_transform_unit(
                                 2,
                                 &res_cr,
                                 side_info.cur_tile,
+                                constrained_intra.then_some(&*side_info),
                             )?;
                         }
                         CuIntraMode::Eipd(m) => {
@@ -3664,7 +3698,7 @@ fn decode_transform_unit(
                                 right,
                                 &res_cb,
                                 side_info.cur_tile,
-                                Some((&*side_info, false)),
+                                Some((&*side_info, constrained_intra)),
                             )?;
                             crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                                 pic,
@@ -3678,7 +3712,7 @@ fn decode_transform_unit(
                                 right,
                                 &res_cr,
                                 side_info.cur_tile,
-                                Some((&*side_info, false)),
+                                Some((&*side_info, constrained_intra)),
                             )?;
                         }
                     }
@@ -18057,6 +18091,39 @@ mod tests {
             log2_max_ibc_cand_size: 5,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn constrained_idr_substitutes_when_the_only_neighbour_is_ibc() {
+        // Extend the two-block fixture with a DC block to the right
+        // of the copy. Its only reference comes from MODE_IBC.
+        let rbsp = build_ibc_cbf_all_stream(|enc| {
+            enc.encode_decision(74, 0, 0); // pure copy
+            enc.encode_decision(41, 0, 1); // split 8x8 at x=8
+            enc.encode_decision(66, 0, 0); // intra
+            enc.encode_decision(62, 0, 0); // DC
+            enc.encode_decision(76, 0, 0);
+            enc.encode_decision(77, 0, 0);
+            enc.encode_decision(75, 0, 0);
+        });
+        let walk = SliceWalkInputs {
+            pic_width: 12,
+            ..ibc_cbf_all_walk()
+        };
+        let decode = SliceDecodeInputs {
+            slice_qp: 10,
+            sps_ibc_flag: true,
+            log2_max_ibc_cand_size: 5,
+            ..Default::default()
+        };
+        let (free, _) = decode_baseline_idr_slice(&rbsp, walk, decode).unwrap();
+        let (limited, _) = decode_idr_slice_with_constraints(&rbsp, walk, decode, true).unwrap();
+        assert!(free.y[8] > 128);
+        assert!(free.cb[4] > 128);
+        assert_eq!(limited.y[8], 128);
+        assert_eq!(limited.cb[4], 128);
+        assert_eq!(limited.y[7], free.y[7]);
+        assert_eq!(limited.cb[3], free.cb[3]);
     }
 
     /// Round 444 — the line-3028 `cbf_all` on a SINGLE_TREE MODE_IBC CU
