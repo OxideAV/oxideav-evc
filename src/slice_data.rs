@@ -4802,45 +4802,37 @@ fn admvp_rescale_mvp(
     }
 }
 
-/// §8.5.2.4 (`sps_admvp_flag == 1`) — derive `mvpLX` for one explicit
-/// list. `amvr_idx` selects **which single neighbour** is consulted
-/// (0→A1, 1→B1, 2→B0, 3→A0, 4→B2 at the §8.5.2.4.1 `availLR`-dependent
-/// positions; Baseline split order ⇒ LR_10/LR_00 shape):
-///
-/// * neighbour available with a valid list-X reference → `mvpLX` is its
-///   `MvLX`, POC-rescaled (eqs. 619-638) when its reference differs from
-///   the CU's `refIdxLX`;
-/// * otherwise the §8.5.2.4.5.2 `DefaultRefIdxLX` + §8.5.2.4.2
-///   `DefaultMvLX` cascade fires — A1 refIdx-matched, B1 refIdx-matched,
-///   A1 any-valid, B1 any-valid, then the §8.5.2.4.4 HMVP walk — with
-///   the eqs.-639-642 rescale when the default reference differs;
-/// * eqs. 645/646 round the predictor onto the AMVR grid when
-///   `amvr_idx != 0`.
+/// Derive the explicit predictor and reference index for one list. When
+/// `bi_pred_idx` is nonzero, neither list signals a reference index.
+/// §8.5.2.4.5.1 uses the AMVR-selected neighbour's reference, falling
+/// back to the default candidate derived with reference zero. A coded
+/// reference instead requires scaling the predictor to its target POC.
 #[allow(clippy::too_many_arguments)]
 fn admvp_explicit_mvp(
     side_info: &SideInfoGrid,
     hmvp: &crate::hmvp::HmvpCandList,
     pocs: InterPocs<'_>,
     amvr_idx: u32,
-    cur_ref_idx: u32,
+    signalled_ref: Option<u32>,
     list_x: u8,
     x0: i32,
     y0: i32,
     n_cb_w: i32,
     n_cb_h: i32,
-) -> Result<MotionVector> {
-    // §8.5.2.4.1 LR_10/LR_00 neighbour positions.
-    let a1 = (x0 - 1, y0 + n_cb_h - 1);
-    let b1 = (x0 + n_cb_w - 1, y0 - 1);
-    let b0 = (x0 + n_cb_w, y0 - 1);
-    let a0 = (x0 - 1, y0 + n_cb_h);
-    let b2 = (x0 - 1, y0 - 1);
+) -> Result<(MotionVector, u32)> {
+    let coded = |x: i32| {
+        x >= 0
+            && !side_info.neighbour_in_other_tile(x as i64, y0 as i64)
+            && side_info.at(x as usize / 4, y0 as usize / 4).cu_log2_w != 0
+    };
+    let lr = crate::neighbour::derive_avail_lr(coded(x0 - 1), coded(x0 + n_cb_w));
+    let pos = crate::merge::spatial_neighbour_positions(x0, y0, n_cb_w, n_cb_h, lr);
     let sel = match amvr_idx {
-        0 => a1,
-        1 => b1,
-        2 => b0,
-        3 => a0,
-        _ => b2,
+        0 => pos.a1,
+        1 => pos.b1,
+        2 => pos.b0,
+        3 => pos.a0,
+        _ => pos.b2,
     };
     // §6.4.3 probe: an inter cell with a valid list-X reference.
     let probe = |xy: (i32, i32)| -> Option<(MotionVector, i32)> {
@@ -4856,34 +4848,26 @@ fn admvp_explicit_mvp(
         (used && ref_idx != -1).then_some((mv, ref_idx))
     };
 
-    let mvp = if let Some((mv, nb_ref)) = probe(sel) {
-        // eqs. 619-638 — rescale when the neighbour references a
-        // different picture.
-        admvp_rescale_mvp(mv, pocs, list_x, nb_ref, cur_ref_idx)
-    } else {
-        // mvpAvailFlag == 0 → the §8.5.2.4.2/.4.4/.4.5.2 default cascade.
-        let a1_probe = probe(a1);
-        let b1_probe = probe(b1);
-        let (default_mv, default_ref) =
-            if let Some((mv, r)) = a1_probe.filter(|&(_, r)| r == cur_ref_idx as i32) {
-                (mv, r)
-            } else if let Some((mv, r)) = b1_probe.filter(|&(_, r)| r == cur_ref_idx as i32) {
-                (mv, r)
-            } else if let Some((mv, r)) = a1_probe {
-                (mv, r)
-            } else if let Some((mv, r)) = b1_probe {
-                (mv, r)
-            } else if let Some((mv, r)) = hmvp.derive_default_mv(cur_ref_idx as i8, list_x) {
-                (mv, r as i32)
-            } else {
-                (MotionVector::default(), cur_ref_idx as i32)
-            };
-        // eqs. 639-642 — rescale onto the target reference.
-        admvp_rescale_mvp(default_mv, pocs, list_x, default_ref, cur_ref_idx)
-    };
-
-    // eqs. 645/646 — AMVR-grid rounding of the predictor.
-    crate::inter::amvr_round_mvp_vector(mvp, amvr_idx)
+    let (mv, source_ref) = probe(sel).unwrap_or_else(|| {
+        // §8.5.2.4.2 and §8.5.2.4.5.2 use the same priority. Prefer a
+        // matching spatial reference, then any spatial reference, then
+        // history. Both lists perform the search independently.
+        let target = signalled_ref.unwrap_or(0) as i32;
+        let a = probe(pos.a1);
+        let b = probe(pos.b1);
+        a.filter(|&(_, r)| r == target)
+            .or_else(|| b.filter(|&(_, r)| r == target))
+            .or(a)
+            .or(b)
+            .or_else(|| {
+                hmvp.derive_default_mv(target as i8, list_x)
+                    .map(|(m, r)| (m, i32::from(r)))
+            })
+            .unwrap_or((MotionVector::default(), 0))
+    });
+    let ref_idx = signalled_ref.unwrap_or(source_ref as u32);
+    let mvp = admvp_rescale_mvp(mv, pocs, list_x, source_ref, ref_idx);
+    Ok((crate::inter::amvr_round_mvp_vector(mvp, amvr_idx)?, ref_idx))
 }
 
 /// `NumRefIdxActive[ 0 / 1 ]` for the §8.5.2.3.9 derivation — the L1
@@ -5560,12 +5544,12 @@ fn decode_admvp_nonskip_inter_cu(
         // §8.5.2.4 (sps_admvp_flag == 1): the amvr_idx-selected single
         // neighbour (with POC rescale + default cascade + eq.-645/646
         // AMVR rounding), then the eq.-145 amvr-shifted MVD adds on top.
-        let mvp = admvp_explicit_mvp(
+        let (mvp, ref_idx) = admvp_explicit_mvp(
             side_info,
             hmvp,
             inputs.pocs,
             amvr_idx,
-            entry.ref_idx,
+            (amvp.bi_pred_idx == 0).then_some(entry.ref_idx),
             list_x,
             x0 as i32,
             y0 as i32,
@@ -5573,7 +5557,7 @@ fn decode_admvp_nonskip_inter_cu(
             n_cb_h as i32,
         )?;
         let mvd = crate::inter::amvr_apply_to_mvd_vector(entry.mvd, amvr_idx)?;
-        Ok((mvp.wrapping_add(&mvd), entry.ref_idx))
+        Ok((mvp.wrapping_add(&mvd), ref_idx))
     };
 
     let pred_l0 = match amvp.l0 {
@@ -13212,7 +13196,7 @@ mod tests {
             &hmvp,
             InterPocs::default(),
             0, // amvr 0 → A1
-            0,
+            Some(0),
             0,
             16,
             16,
@@ -13220,13 +13204,13 @@ mod tests {
             16,
         )
         .unwrap();
-        assert_eq!(mvp_a1, MotionVector { x: 40, y: 4 });
+        assert_eq!(mvp_a1, (MotionVector { x: 40, y: 4 }, 0));
         let mvp_b1 = admvp_explicit_mvp(
             &grid,
             &hmvp,
             InterPocs::default(),
             1, // amvr 1 → B1
-            0,
+            Some(0),
             0,
             16,
             16,
@@ -13236,7 +13220,7 @@ mod tests {
         .unwrap();
         // eqs. 645/646 — amvr 1 rounds onto the 1/2-pel grid:
         // −8 → −8 (already even), 12 → 12.
-        assert_eq!(mvp_b1, MotionVector { x: -8, y: 12 });
+        assert_eq!(mvp_b1, (MotionVector { x: -8, y: 12 }, 0));
     }
 
     /// Round 384: the eqs.-619-622 POC rescale fires when the selected
@@ -13269,10 +13253,10 @@ mod tests {
             ref_pocs_l0: &[2, 0],
             ref_pocs_l1: &[],
         };
-        let mvp = admvp_explicit_mvp(&grid, &hmvp, pocs, 0, 0, 0, 16, 16, 16, 16).unwrap();
+        let mvp = admvp_explicit_mvp(&grid, &hmvp, pocs, 0, Some(0), 0, 16, 16, 16, 16).unwrap();
         assert_eq!(
             mvp,
-            MotionVector { x: 20, y: -6 },
+            (MotionVector { x: 20, y: -6 }, 0),
             "halved by the POC ratio"
         );
     }
@@ -13307,7 +13291,7 @@ mod tests {
             &hmvp,
             InterPocs::default(),
             2, // → B0, unavailable → default cascade
-            0,
+            Some(0),
             0,
             16,
             16,
@@ -13316,7 +13300,103 @@ mod tests {
         )
         .unwrap();
         // A1's (24, 8) then eqs. 645/646 amvr-2 rounding: 24 → 24, 8 → 8.
-        assert_eq!(mvp, MotionVector { x: 24, y: 8 });
+        assert_eq!(mvp, (MotionVector { x: 24, y: 8 }, 0));
+    }
+
+    #[test]
+    fn bipred_omitted_references_follow_each_lists_predictor() {
+        let mut grid = SideInfoGrid::new(64, 64);
+        let mut history = crate::hmvp::HmvpCandList::new();
+        let pocs = InterPocs {
+            curr_poc: 6,
+            ref_pocs_l0: &[4, 2],
+            ref_pocs_l1: &[7, 9],
+        };
+        let probe = |grid: &SideInfoGrid, history: &crate::hmvp::HmvpCandList, amvr, list| {
+            admvp_explicit_mvp(grid, history, pocs, amvr, None, list, 16, 16, 16, 16).unwrap()
+        };
+        assert_eq!(probe(&grid, &history, 0, 0), (MotionVector::default(), 0));
+        history.update(crate::hmvp::HmvpCandidate {
+            mv_l0: MotionVector::quarter_pel(20, 4),
+            ref_idx_l0: 1,
+            mv_l1: MotionVector::default(),
+            ref_idx_l1: -1,
+        });
+        assert_eq!(
+            probe(&grid, &history, 0, 0),
+            (MotionVector::quarter_pel(20, 4), 1)
+        );
+
+        // A1 supplies a nonzero L0 index. B1 supplies L1 and is also
+        // preferred for L0 when AMVR selects an unavailable B0.
+        grid.stamp_block(
+            12,
+            28,
+            4,
+            4,
+            CuSideInfo {
+                pred_mode: CuPredMode::Inter,
+                mv_l0_x: 12,
+                ref_idx_l0: 1,
+                ..Default::default()
+            },
+        );
+        grid.stamp_block(
+            28,
+            12,
+            4,
+            4,
+            CuSideInfo {
+                pred_mode: CuPredMode::Inter,
+                mv_l0_x: 8,
+                ref_idx_l0: 0,
+                mv_l1_y: -16,
+                ref_idx_l1: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            probe(&grid, &history, 0, 0),
+            (MotionVector::quarter_pel(12, 0), 1)
+        );
+        assert_eq!(
+            probe(&grid, &history, 0, 1),
+            (MotionVector::quarter_pel(0, -16), 1)
+        );
+        assert_eq!(
+            probe(&grid, &history, 2, 0),
+            (MotionVector::quarter_pel(8, 0), 0)
+        );
+    }
+
+    #[test]
+    fn admvp_right_first_coding_uses_right_edge_for_a1() {
+        let mut grid = SideInfoGrid::new(64, 64);
+        grid.stamp_block(
+            32,
+            16,
+            16,
+            16,
+            CuSideInfo {
+                pred_mode: CuPredMode::Inter,
+                cu_log2_w: 4,
+                cu_log2_h: 4,
+                mv_l0_x: -4,
+                ref_idx_l0: 1,
+                ..Default::default()
+            },
+        );
+        let history = crate::hmvp::HmvpCandList::new();
+        let pocs = InterPocs {
+            curr_poc: 4,
+            ref_pocs_l0: &[2, 0],
+            ref_pocs_l1: &[],
+        };
+        let predict = |target| {
+            admvp_explicit_mvp(&grid, &history, pocs, 0, target, 0, 16, 16, 16, 16).unwrap()
+        };
+        assert_eq!(predict(None), (MotionVector::quarter_pel(-4, 0), 1));
+        assert_eq!(predict(Some(0)), (MotionVector::quarter_pel(-2, 0), 0));
     }
 
     /// Round 381: a B-slice admvp cu_skip merge CU bi-predicts. The

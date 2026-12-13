@@ -371,7 +371,8 @@ fn read_mvp_idx(
 /// the whole entry is `None`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExplicitListMv {
-    /// `ref_idx_lX[ x0 ][ y0 ]` — 0 when absent (inferred, spec §7.4.x).
+    /// Coded `ref_idx_lX` or zero when absent. For nonzero `bi_pred_idx`,
+    /// §8.5.2.4.5 derives the actual index from the predictor instead.
     pub ref_idx: u32,
     /// `MvdLX[ x0 ][ y0 ]` (eq. from `abs_mvd` / sign), 0 when the
     /// `bi_pred_idx` gate suppresses this list's MVD.
