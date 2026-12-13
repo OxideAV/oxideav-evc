@@ -496,17 +496,13 @@ impl Decoder for EvcDecoder {
                             alf_chroma_aps_id,
                             alf_chroma2_aps_id,
                             dra_aps_id,
-                            // §8.8.4.5: an IDR picture is all-intra, so
-                            // under §6.4.4 (across-tiles filtering on)
-                            // every CTB-edge neighbour is unavailable
-                            // (mirror pad); with across-tiles filtering
-                            // off the §6.4.1 tile bullet applies over
-                            // the resolved layout.
+                            // The inferred PPS across-tiles flag applies only
+                            // when the picture actually contains multiple tiles.
                             alf_avail: alf::AlfInputAvailability {
                                 pic_width: sps.pic_width_in_luma_samples,
                                 pic_height: sps.pic_height_in_luma_samples,
-                                loop_filter_across_tiles_enabled: pps
-                                    .loop_filter_across_tiles_enabled_flag,
+                                loop_filter_across_tiles_enabled: layout.is_multi_tile()
+                                    && pps.loop_filter_across_tiles_enabled_flag,
                                 layout: Some(&layout),
                                 grid: None,
                             },
@@ -577,16 +573,13 @@ impl Decoder for EvcDecoder {
                             alf_chroma_aps_id,
                             alf_chroma2_aps_id,
                             dra_aps_id,
-                            // §8.8.4.5/.6 edge availability: §6.4.4 over
-                            // the decoded motion grid when across-tiles
-                            // filtering is on (an inter neighbour keeps
-                            // the CTB edge available; intra/IBC mirrors),
-                            // §6.4.1 over the tile layout when off.
+                            // The inferred PPS across-tiles flag applies only
+                            // when the picture actually contains multiple tiles.
                             alf_avail: alf::AlfInputAvailability {
                                 pic_width: sps.pic_width_in_luma_samples,
                                 pic_height: sps.pic_height_in_luma_samples,
-                                loop_filter_across_tiles_enabled: pps
-                                    .loop_filter_across_tiles_enabled_flag,
+                                loop_filter_across_tiles_enabled: tile_layout.is_multi_tile()
+                                    && pps.loop_filter_across_tiles_enabled_flag,
                                 layout: Some(&tile_layout),
                                 grid: Some(&side_info),
                             },

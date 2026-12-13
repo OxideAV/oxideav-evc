@@ -526,11 +526,9 @@ pub fn encode_idr_slice_data_out(
         crate::deblock::deblock_chroma(&mut ctx.recon, &side_info, slice_qp, off, 1, ctx.iqt)?;
         crate::deblock::deblock_chroma(&mut ctx.recon, &side_info, slice_qp, off, 2, ctx.iqt)?;
     }
-    // §8.8.4 ALF (round 458): designed on the deblocked reconstruction
-    // under the decoder's IDR edge availability (§6.4.4 with no motion
-    // grid: every CTB edge mirrors), applied in place.
+    // Use the same single-tile ALF neighbourhood as the decoder.
     let alf_params = if alf {
-        let avail = crate::alf::AlfInputAvailability::all_intra(ctx.pic_w, ctx.pic_h);
+        let avail = crate::alf::AlfInputAvailability::single_tile(ctx.pic_w, ctx.pic_h);
         crate::alf_enc::design_and_apply(src, &mut ctx.recon, &avail, ctx.lambda, CTB_LOG2)?
     } else {
         None

@@ -1,95 +1,15 @@
-//! EVC Adaptive Loop Filter (ISO/IEC 23094-1 §8.8.4 apply / §7.3.5
-//! `alf_data()` / §8.9.4-numbered coefficient derivation).
+//! Adaptive loop filtering after deblocking (ISO/IEC 23094-1 §8.8.4).
 //!
-//! The ALF is a post-deblocking in-loop filter carrying up to 25 luma
-//! filter classes and up to 4 chroma alternate filters in the ALF APS
-//! (`aps_params_type == 0`). Per CTU the §7.3.8.2 `alf_ctb_flag` /
-//! `alf_ctb_chroma_flag` / `alf_ctb_chroma2_flag` gate the apply, and
-//! **within** a filtered luma CTB the §8.8.4.3 per-sample
-//! transpose/filter-index classification selects which of the 25
-//! per-class `AlfCoeffL` rows filters each sample (EVC signals no
-//! per-CTU filter-set index — the classification is the whole
-//! selection mechanism).
+//! [`parse_alf_data`] decodes an ALF parameter set (§7.3.5), combining
+//! signed coefficient deltas with optional fixed luma filters. Each
+//! filter has symmetric sample pairs and a centre coefficient chosen
+//! for unity gain at a scale of 512.
 //!
-//! ## Filter shapes (§8.9.4)
-//!
-//! The spec defines two diamond-shaped filter footprints:
-//!
-//! * **Luma** — 7×7 diamond with 13 unique tap positions (the filter matrix
-//!   has 25 positions but the diamond pattern reduces to 13 symmetric pairs
-//!   and a centre coefficient; the spec lists 13 coefficients per luma filter
-//!   set: `c[0]..c[12]`, with `c[12]` as the DC offset — eq. 1263-1264).
-//! * **Chroma** — 5×5 diamond with 7 unique tap positions (7 coefficients per
-//!   chroma filter; eq. 1290-1292).
-//!
-//! ## APS payload (§7.3.5)
-//!
-//! The `alf_data()` syntax encodes:
-//! * `alf_luma_filter_signal_flag` / `alf_chroma_filter_signal_flag`
-//! * `new_filter_flag[0]` (luma) / `new_filter_flag[1]` (chroma)
-//! * `alf_luma_num_filters_signalled_minus1`: 0..=24 → 1..=25 filter sets
-//! * Per filter: `alf_luma_coeff_flag[i]` (1 bit) then, when set, 12 × 6-bit
-//!   `alf_luma_coeff_abs` fields and 12 × 1-bit `alf_luma_coeff_sign` fields
-//!   (the 13th coefficient is the DC offset derived as
-//!   `128 − Σ|c[0..11]| × 2`).
-//! * `alf_chroma_num_alt_filters_minus1`: 0..=3 → 1..=4 chroma alternates
-//! * Per chroma filter: 6 × 6-bit abs + 6 × 1-bit sign (the 7th is derived).
-//!
-//! ## Round-11 scope
-//!
-//! * Full APS payload parsing (replaces the round-1 raw-byte capture).
-//! * Luma + chroma filter tap-pass applied uniformly across the full picture
-//!   after deblocking when `sps_alf_flag == 1 && slice_alf_enabled_flag`.
-//! * Per-CTU `alf_ctb_flag` masking (round 113): `coding_tree_unit()`
-//!   (§7.3.8.2) decodes the per-CTU applicability map into an [`AlfCtbMap`];
-//!   [`apply_alf_with_map`] / [`apply_alf_luma_masked`] then filter only the
-//!   luma coding tree blocks whose `alf_ctb_flag` is 1 per the §8.9 loop
-//!   (lines 18059-18074), with the `blkWidth` / `blkHeight` picture-edge
-//!   clamp. The whole-plane [`apply_alf`] entry is retained for the
-//!   minimal-header / no-map path.
-//! * (Historical note: an early round listed a per-CTU
-//!   "`alf_luma_filter_idx`" selection as deferred — 23094-1 signals no
-//!   such element; the §8.8.4.3 per-sample classification below is the
-//!   spec's entire filter-selection mechanism.)
-//! * The §8.8.4.3 **ALF transpose + classification filter-index derivation**
-//!   (round 117): [`derive_alf_classification`] computes, per luma sample of
-//!   a coding tree block, the gradient-classification `filtIdx` (0..24, one of
-//!   the 25 spec filter classes — eq. 1319/1320) and `transposeIdx` (0..3 —
-//!   eq. 1317/1318) from the local horizontal / vertical / diagonal activity
-//!   (eq. 1289-1316). [`transpose_luma_coeffs`] applies the eq. 1282-1285
-//!   coefficient permutation a sample's `transposeIdx` selects.
-//! * The §7.3.5 **spec-faithful `alf_data()` parser + §8.9.4 `AlfCoeffL`
-//!   derivation** (round 120): [`parse_alf_data`] consumes the full §7.3.5
-//!   syntax — `alf_luma_type_flag` + `coefPosMap` (eq. 90/91),
-//!   `alf_luma_coeff_delta_idx[ ]` (u(v) per eq. just below the table),
-//!   `alf_luma_fixed_filter_usage_pattern` (uek(v)) +
-//!   `alf_luma_fixed_filter_usage_flag[ ]` + `alf_luma_fixed_filter_set_idx[ ]`,
-//!   `alf_luma_coeff_delta_flag` + `alf_luma_coeff_delta_prediction_flag`,
-//!   `alf_luma_{min,eg_order_increase}_*` (eq. 92/93/94/95 for
-//!   `expGoOrderY[ ]`), per-class `alf_luma_coeff_flag[ ]`, then per-tap
-//!   `alf_luma_coeff_delta_abs[ ][ ]` (uek(v) with order picked by eq.
-//!   golombOrderIdxY) + `alf_luma_coeff_delta_sign_flag[ ][ ]`. Chroma path
-//!   mirrors the luma uek(v) signalling per §7.3.5 second half.
-//!   `derive_alf_coeff_l` then assembles the 25 per-class
-//!   `AlfCoeffL[ filtIdx ][ 0..12 ]` arrays per eq. 96-104: starts from the
-//!   fixed-filter row [`crate::alf_tables::ALF_FIX_FILT_COEFF`] (selected via
-//!   [`crate::alf_tables::ALF_CLASS_TO_FILT_MAP`] when
-//!   `alf_luma_fixed_filter_usage_flag[ filtIdx ] == 1`) or zero (eq. 98/99),
-//!   adds the per-position delta from
-//!   `filterCoefficients[ alf_luma_coeff_delta_idx[ filtIdx ] ][ coefPosMap[ j ] − 1 ]`
-//!   for every j with `coefPosMap[ j ] > 0` (eq. 100), and computes
-//!   position 12 (DC offset) per eq. 104. The decoder now caches the
-//!   derived per-class coefficients and the per-sample
-//!   [`derive_alf_classification`] selects which class's `AlfCoeffL` row
-//!   applies — closing the §8.8.4.2 / §8.9.4 wiring loop.
-//! * The §8.8.4.5/.6 **per-CTB padded input derivation** (round 416):
-//!   [`derive_alf_input`] + [`apply_alf_luma_availability`] /
-//!   [`apply_alf_chroma_availability`] mirror-pad each filtered CTB's
-//!   3-sample edge strips per the §6.4.1-vs-§6.4.4 availability
-//!   selector and run the classification over the padded input — the
-//!   decoder's map-driven paths route through these.
-//!
-//! All clause and equation numbers refer to **ISO/IEC 23094-1:2020(E)**.
+//! [`AlfCtbMap`] gates each component by coding tree block.
+//! [`apply_alf_luma_availability`] classifies each 4×4 region, selects
+//! one of 25 filter classes and transposes the 7×7 diamond accordingly.
+//! [`apply_alf_chroma_availability`] uses a 5×5 diamond. Both read from
+//! a snapshot so that filter order cannot affect adjacent blocks.
 
 use oxideav_core::{Error, Result};
 
@@ -101,13 +21,10 @@ use crate::picture::YuvPicture;
 // APS alf_data() parser.
 // =====================================================================
 
-/// Number of luma tap positions excluding the derived DC offset (§8.9.4.1).
-/// The luma filter has 13 taps; the spec stores 12 explicit abs/sign pairs
-/// and derives the 13th (DC offset) as `128 − 2 * Σ abs[0..11]`.
+/// Twelve spatial pairs plus the derived centre coefficient (eq. 104).
 const ALF_LUMA_NUM_COEF: usize = 13;
 
-/// Explicit tap coefficients stored in the APS for luma (one per filter set,
-/// all 13 values including the derived DC offset stored after decode).
+/// Number of luma classification indices (§8.8.4.3).
 pub const ALF_MAX_LUMA_FILTERS: usize = 25;
 
 /// Chroma: 7 taps total; 6 explicit + 1 derived.
@@ -117,18 +34,18 @@ const ALF_CHROMA_NUM_COEF: usize = 7;
 pub const ALF_MAX_CHROMA_ALTS: usize = 4;
 
 /// One parsed luma filter (13 coefficients, luma-plane signed).
-/// Index mapping to the 7×7 diamond follows §8.9.4.1 eq. 1265.
+/// Index mapping to the 7×7 diamond follows §8.8.4.2 eq. 1286.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlfLumaFilter {
-    /// `c[0]`..`c[12]`; `c[12]` is the DC offset term (eq. 1264).
+    /// `c[0]`..`c[12]`; `c[12]` is the centre coefficient (eq. 104).
     pub coef: [i16; ALF_LUMA_NUM_COEF],
 }
 
 impl Default for AlfLumaFilter {
     fn default() -> Self {
-        // Identity filter: all taps zero, DC offset 64 (no modification).
+        // An identity filter passes the centre sample through the 9-bit shift.
         let mut coef = [0i16; ALF_LUMA_NUM_COEF];
-        coef[12] = 64;
+        coef[12] = 512;
         Self { coef }
     }
 }
@@ -136,14 +53,14 @@ impl Default for AlfLumaFilter {
 /// One parsed chroma filter (7 coefficients).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlfChromaFilter {
-    /// `c[0]`..`c[6]`; `c[6]` is the derived DC offset (eq. 1292).
+    /// `c[0]`..`c[6]`; `c[6]` is the derived centre coefficient (eq. 110).
     pub coef: [i16; ALF_CHROMA_NUM_COEF],
 }
 
 impl Default for AlfChromaFilter {
     fn default() -> Self {
         let mut coef = [0i16; ALF_CHROMA_NUM_COEF];
-        coef[6] = 64;
+        coef[6] = 512;
         Self { coef }
     }
 }
@@ -560,59 +477,33 @@ fn derive_alf_coeff_l(
 // Filter tap-pass (§8.9.4).
 // =====================================================================
 
-/// 7×7 diamond luma tap offsets per §8.9.4.1.
-///
-/// The filter footprint relative to the sample at (x, y) uses the
-/// 13 coefficient positions listed in eq. 1265. We store the offsets as
-/// (dy, dx) pairs in the same order as c[0]..c[12].
-///
-/// The diamond is symmetric; eq. 1265 writes the north-half only and the
-/// south-half mirrors it. The 13 positions (with c[12] as the centre DC
-/// bias term) are (row-offset, col-offset) from the filtered sample:
-///
-/// ```text
-/// c[0]  → (−3,   0)
-/// c[1]  → (−2,  −1)   c[2]  → (−2,  0)   (by symmetry c[1] also = (+2, +1))
-/// c[3]  → (−1,  −2)   c[4]  → (−1, -1)   c[5]  → (−1,  0)
-/// c[6]  → ( 0,  −3)   c[7]  → ( 0, -2)   c[8]  → ( 0, -1)
-/// c[9]  → (+1,  −2)   c[10] → (+1, -1)   c[11] → (+1,  0)  (= mirrored c[3..5])
-/// c[12] → DC offset (not a spatial tap)
-/// ```
-///
-/// In the spec's symmetric filter notation each c[k] (k < 12) appears twice
-/// (for both the north and south diamond arm). `c[12]` is added once.
+/// The first member of each symmetric sample pair in §8.8.4.2,
+/// eq. 1286. Ordered by row, then column, as (dy, dx).
 pub(crate) static LUMA_TAPS: [(i32, i32); 12] = [
     (-3, 0),
     (-2, -1),
     (-2, 0),
+    (-2, 1),
     (-1, -2),
     (-1, -1),
     (-1, 0),
+    (-1, 1),
+    (-1, 2),
     (0, -3),
     (0, -2),
     (0, -1),
-    (1, -2),
-    (1, -1),
-    (1, 0),
 ];
 
-/// Symmetric counterpart of each tap: the position mirrored through the
-/// centre sample. Follows from the diamond-symmetry property of the filter
-/// (§8.9.4.1 eq. 1263): sample at `−(dy, dx)` is also weighted by c[k].
-pub(crate) static LUMA_TAPS_SYM: [(i32, i32); 12] = [
-    (3, 0),
-    (2, 1),
-    (2, 0),
-    (1, 2),
-    (1, 1),
-    (1, 0),
-    (0, 3),
-    (0, 2),
-    (0, 1),
-    (-1, 2),
-    (-1, 1),
-    (-1, 0),
-];
+/// Opposite members of the same pairs around the centre sample.
+pub(crate) static LUMA_TAPS_SYM: [(i32, i32); 12] = {
+    let mut taps = LUMA_TAPS;
+    let mut i = 0;
+    while i < taps.len() {
+        taps[i] = (-taps[i].0, -taps[i].1);
+        i += 1;
+    }
+    taps
+};
 
 /// 5×5 diamond chroma tap offsets per §8.8.4.4 eq. 1321. The chroma filter
 /// has 7 coefficients arranged on a 5×5 cross / X-cross diamond: 6 spatial
@@ -1184,8 +1075,8 @@ pub fn derive_alf_classification_with(
     // --- Step 2: per-4×4-subblock window sums (eq. 1293-1297). ---
     //
     // Subblock grid: sx = 0..(blkWidth − 1) >> 2, sy = 0..(blkHeight − 1) >> 2.
-    let sub_w = ((blk_width - 1) >> 2) + 1;
-    let sub_h = ((blk_height - 1) >> 2) + 1;
+    let sub_w = blk_width.div_ceil(4);
+    let sub_h = blk_height.div_ceil(4);
     let s_index = |sx: usize, sy: usize| -> usize { sy * sub_w + sx };
 
     let mut sum_h = vec![0i32; sub_w * sub_h];
@@ -1199,8 +1090,9 @@ pub fn derive_alf_classification_with(
             let (mut sh, mut sv, mut sd0, mut sd1) = (0i32, 0i32, 0i32, 0i32);
             for j in -2i32..=5 {
                 for i in -2i32..=5 {
-                    let gx = (sx as i32) * 4 + i;
-                    let gy = (sy as i32) * 4 + j;
+                    // A partial 4×4 group must stay within the gradient halo.
+                    let gx = ((sx as i32) * 4 + i).min(blk_width as i32 + 1);
+                    let gy = ((sy as i32) * 4 + j).min(blk_height as i32 + 1);
                     let idx = g_index(gx, gy);
                     sh += filt_h[idx];
                     sv += filt_v[idx];
@@ -1435,6 +1327,19 @@ pub struct AlfInputAvailability<'a> {
 }
 
 impl AlfInputAvailability<'_> {
+    /// The single-tile coding path has no tile boundary to cross. The
+    /// ALF_C conformance stream uses real samples across internal CTBs
+    /// even though the absent PPS across-tiles flag is inferred as one.
+    pub(crate) fn single_tile(pic_width: u32, pic_height: u32) -> Self {
+        Self {
+            pic_width,
+            pic_height,
+            loop_filter_across_tiles_enabled: false,
+            layout: None,
+            grid: None,
+        }
+    }
+
     /// A whole-picture single-tile context with no motion grid — the
     /// §6.4.4 path with every in-picture neighbour treated as intra
     /// (the all-intra / minimal-header shape).
@@ -1905,11 +1810,11 @@ mod tests {
             }
             pic
         };
-        // One shared filter for every class: a horizontal tap pair plus
-        // the DC term, unity gain (2*100 + 312 = 512).
+        // Equal horizontal and vertical pairs keep the edge test
+        // independent of the classification transpose (4*100 + 112 = 512).
         let mut alf = AlfData::default();
         let f = AlfLumaFilter {
-            coef: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 312],
+            coef: [0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 100, 112],
         };
         alf.luma_filters = [f; ALF_MAX_LUMA_FILTERS];
         let mut map = AlfCtbMap::new(64, 32, 5);
@@ -1960,6 +1865,10 @@ mod tests {
         };
         let mut pic_open = mk_pic();
         apply_alf_luma_availability(&mut pic_open, &alf, &map, &avail_open, 8);
+        assert_eq!(
+            pic_open.y[32], 180,
+            "one 100-valued neighbour across the CTB"
+        );
         assert_ne!(
             pic_open.y[32], pic_open.y[40],
             "available edge must leak the neighbouring CTB's samples"
@@ -2157,6 +2066,68 @@ mod tests {
         e.ue(25); // num_signalled_minus1 = 25 → 26 filters (out of range)
         e.finish_with_trailing_bits();
         assert!(parse_alf_data(&e.into_bytes()).is_err());
+    }
+
+    #[test]
+    fn luma_diamond_weights_each_offset_once_in_equation_order() {
+        let mut pic = YuvPicture::new(8, 8, 1, 10).unwrap();
+        pic.y.fill(0);
+        pic.y[3 * 8 + 3] = 512;
+        let filter = AlfLumaFilter {
+            coef: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 356],
+        };
+        apply_alf_luma(&mut pic, &filter, 10);
+        // Eq. 1286 applied to an impulse exposes every spatial pair.
+        let expected = [
+            [0, 0, 0, 1, 0, 0, 0],
+            [0, 0, 2, 3, 4, 0, 0],
+            [0, 5, 6, 7, 8, 9, 0],
+            [10, 11, 12, 356, 12, 11, 10],
+            [0, 9, 8, 7, 6, 5, 0],
+            [0, 0, 4, 3, 2, 0, 0],
+            [0, 0, 0, 1, 0, 0, 0],
+        ];
+        for (row, want) in pic.y.chunks_exact(8).zip(expected) {
+            assert_eq!(&row[..7], &want);
+        }
+    }
+
+    #[test]
+    fn default_filters_preserve_all_planes() {
+        let mut pic = YuvPicture::new(8, 8, 1, 10).unwrap();
+        pic.y[11] = 71;
+        pic.cb[5] = 13;
+        pic.cr[7] = 967;
+        let before = pic.clone();
+        apply_alf_luma(&mut pic, &AlfLumaFilter::default(), 10);
+        for c in [1, 2] {
+            apply_alf_chroma(&mut pic, &AlfChromaFilter::default(), c, 10);
+        }
+        assert_eq!(pic.y, before.y);
+        assert_eq!(pic.cb, before.cb);
+        assert_eq!(pic.cr, before.cr);
+    }
+
+    #[test]
+    fn partial_groups_classify_inside_the_gradient_halo() {
+        for (w, h) in [(1, 1), (3, 5), (6, 7)] {
+            let classes = derive_alf_classification_with(|_, _| 42, w, h, 10);
+            assert_eq!(classes.filt_idx, vec![0; w * h]);
+        }
+    }
+
+    #[test]
+    fn single_tile_alf_uses_adjacent_intra_samples() {
+        let avail = AlfInputAvailability::single_tile(64, 32);
+        assert!(avail.edge_available(0, 0, 32, 0));
+        assert!(!avail.edge_available(32, 0, 64, 0));
+        let mut plane = vec![77; 32 * 16];
+        for row in plane.chunks_exact_mut(32) {
+            row[16..].fill(192);
+        }
+        let pad = derive_alf_input(&plane, 32, 32, 16, 16, 0, 16, 16, 2, 2, &avail);
+        assert_eq!(pad.at(-1, 4), 77);
+        assert_eq!(pad.at(0, 4), 192);
     }
 
     #[test]

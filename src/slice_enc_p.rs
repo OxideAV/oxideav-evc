@@ -621,17 +621,9 @@ pub(crate) fn encode_inter_slice_with_grids(
             ctx.iqt,
         )?;
     }
-    // §8.8.4 ALF (round 458) on the deblocked reconstruction under the
-    // decoder's P/B edge availability (§6.4.4 over the motion grid: an
-    // inter neighbour keeps a CTB edge, intra mirrors).
+    // Use the same single-tile ALF neighbourhood as the decoder.
     let alf_params = if inputs.alf {
-        let avail = crate::alf::AlfInputAvailability {
-            pic_width: ctx.pic_w,
-            pic_height: ctx.pic_h,
-            loop_filter_across_tiles_enabled: true,
-            layout: None,
-            grid: Some(&ctx.side_info),
-        };
+        let avail = crate::alf::AlfInputAvailability::single_tile(ctx.pic_w, ctx.pic_h);
         crate::alf_enc::design_and_apply(src, &mut ctx.recon, &avail, ctx.lambda, CTB_LOG2)?
     } else {
         None
