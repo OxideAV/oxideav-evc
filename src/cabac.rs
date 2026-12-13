@@ -378,11 +378,12 @@ impl<'a> CabacEngine<'a> {
     pub fn decode_egk_bypass(&mut self, k_in: u32) -> Result<u32> {
         let mut k = k_in;
         let mut abs_v: u32 = 0;
-        const MAX_PREFIX_BINS: u32 = 32;
-        let mut prefix_count = 0u32;
         loop {
-            if prefix_count >= MAX_PREFIX_BINS {
-                return Err(Error::invalid("evc cabac EGk: too many prefix bins"));
+            // Each unary one increases the suffix order. Check the
+            // accumulated order, including a nonzero initial Rice order,
+            // before either the prefix or suffix shifts are evaluated.
+            if k >= u32::BITS {
+                return Err(Error::invalid("evc cabac EGk: suffix order exceeds u32"));
             }
             let bin = self.decode_bypass()?;
             if bin == 0 {
@@ -399,7 +400,6 @@ impl<'a> CabacEngine<'a> {
             }
             abs_v = abs_v.wrapping_add(1u32 << k);
             k += 1;
-            prefix_count += 1;
         }
     }
 
@@ -1332,6 +1332,20 @@ mod tests {
     fn motion_difference_rejects_an_unbounded_prefix() {
         let mut eng = CabacEngine::new(&[0; 16]).unwrap();
         assert!(eng.decode_abs_mvd(73, 1).is_err());
+    }
+
+    #[test]
+    fn egk_rejects_overlong_prefix_at_nonzero_rice_order() {
+        let mut enc = CabacEncoder::new();
+        for _ in 0..30 {
+            enc.encode_bypass(1);
+        }
+        enc.encode_bypass(0);
+        enc.encode_terminate(true);
+        let bytes = enc.finish();
+        let mut eng = CabacEngine::new(&bytes).unwrap();
+        assert!(eng.decode_egk_bypass(3).is_err());
+        assert!(eng.decode_egk_bypass(32).is_err());
     }
 
     /// Round 431 — the two EG0 writers are exact duals of their

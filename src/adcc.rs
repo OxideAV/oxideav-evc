@@ -204,7 +204,9 @@ fn decode_abs_level_remaining(eng: &mut CabacEngine, c_rice_param: u32) -> Resul
         // The extra increment printed after eq. 1433 would consume
         // an additional suffix bit, displacing the following signs.
         let suffix = eng.decode_egk_bypass(c_rice_param)?;
-        Ok(c_max + suffix)
+        c_max
+            .checked_add(suffix)
+            .ok_or_else(|| Error::invalid("evc ADCC: coefficient remainder exceeds u32"))
     }
 }
 
@@ -389,7 +391,7 @@ pub(crate) fn decode_residual_coding_adv(
                     let c_rice = rice_param_coeff_abs_level_remaining(loc_sum_abs);
                     let remaining = decode_abs_level_remaining(eng, c_rice)?;
                     stats.remaining_syms += 1;
-                    levels[blk_pos] = (base_level + remaining as i32).min(32767);
+                    levels[blk_pos] = (base_level + remaining.min(32767) as i32).min(32767);
                 }
                 if levels[blk_pos] >= 2 {
                     count_first_b_coef = 0;
