@@ -155,6 +155,15 @@ pub fn make_decoder(_params: &CodecParameters) -> Result<Box<dyn Decoder>> {
     Ok(Box::new(EvcDecoder::new()))
 }
 
+/// §8.3.1 and §8.3.3 apply once per picture. Later slices keep the
+/// first slice's POC, reference lists and partially reconstructed planes.
+struct PendingInter {
+    slices: crate::PictureSlices,
+    surface: crate::slice_data::InterSurface,
+    order: (i32, i32, i32),
+    references: [Vec<i32>; 2],
+}
+
 /// Public-but-internal type that callers normally see via the `Decoder`
 /// trait. Wraps the per-stream parameter-set cache, the round-9 DPB and
 /// the POC-ordered output queue.
@@ -165,6 +174,7 @@ pub struct EvcDecoder {
     sps: Option<Sps>,
     pps: Option<Pps>,
     pending_idr: Option<Box<crate::PendingIdr>>,
+    pending_inter: Option<Box<PendingInter>>,
     /// Frames waiting to be emitted, sorted by ascending POC.
     out: VecDeque<VideoFrame>,
     /// The output shape of each queued frame (parallel to `out`).
@@ -266,6 +276,7 @@ impl EvcDecoder {
             sps: None,
             pps: None,
             pending_idr: None,
+            pending_inter: None,
             out: VecDeque::new(),
             out_shapes: VecDeque::new(),
             shown_shape: None,
@@ -438,17 +449,22 @@ impl Decoder for EvcDecoder {
         let nals = iter_length_prefixed(&packet.data)
             .map_err(|e| Error::invalid(format!("evc decoder: NAL framing: {e}")))?;
         for nal in nals {
-            if self.pending_idr.is_some() {
-                if nal.header.nal_unit_type.is_parameter_set() {
-                    self.pending_idr = None;
-                    return Err(Error::unsupported(
-                        "evc decoder: parameter sets between IDR slices",
-                    ));
-                }
-                if nal.header.nal_unit_type == NalUnitType::NonIdr {
-                    self.pending_idr = None;
-                    return Err(Error::invalid("evc decoder: interrupted IDR picture"));
-                }
+            let kind = nal.header.nal_unit_type;
+            if (self.pending_idr.is_some() || self.pending_inter.is_some())
+                && kind.is_parameter_set()
+            {
+                self.pending_idr = None;
+                self.pending_inter = None;
+                return Err(Error::unsupported(
+                    "evc decoder: parameter sets between slices",
+                ));
+            }
+            if (kind == NalUnitType::NonIdr && self.pending_idr.is_some())
+                || (kind == NalUnitType::Idr && self.pending_inter.is_some())
+            {
+                self.pending_idr = None;
+                self.pending_inter = None;
+                return Err(Error::invalid("evc decoder: interrupted picture"));
             }
             match nal.header.nal_unit_type {
                 NalUnitType::Sps => {
@@ -560,6 +576,16 @@ impl Decoder for EvcDecoder {
                         .as_ref()
                         .ok_or_else(|| Error::invalid("evc decoder: NonIDR slice before PPS"))?
                         .clone();
+                    let Some((picture, pts)) = self.decode_non_idr(
+                        &sps,
+                        &pps,
+                        nal.rbsp(),
+                        nal.header.nuh_temporal_id,
+                        packet.pts,
+                    )?
+                    else {
+                        continue;
+                    };
                     let NonIdrDecodeResult {
                         mut pic,
                         poc,
@@ -574,7 +600,7 @@ impl Decoder for EvcDecoder {
                         ref_pocs_l0,
                         ref_pocs_l1,
                         tile_layout,
-                    } = self.decode_non_idr(&sps, &pps, nal.rbsp(), nal.header.nuh_temporal_id)?;
+                    } = picture;
                     // Round-11: ALF + DRA post-filter pass. Round 113: the
                     // §7.3.8.2 per-CTU ALF map masks the §8.9 luma apply.
                     // Round 126: route ALF + DRA APS lookups through the
@@ -612,7 +638,7 @@ impl Decoder for EvcDecoder {
                     let entry = DpbEntry {
                         pic,
                         poc,
-                        pts: packet.pts,
+                        pts,
                         used_for_reference: true,
                         temporal_id: nal.header.nuh_temporal_id,
                         output_emitted: false,
@@ -711,10 +737,8 @@ impl Decoder for EvcDecoder {
     }
 
     fn flush(&mut self) -> Result<()> {
-        if self.pending_idr.take().is_some() {
-            return Err(Error::invalid(
-                "evc decoder: incomplete IDR picture on flush",
-            ));
+        if self.pending_idr.take().is_some() || self.pending_inter.take().is_some() {
+            return Err(Error::invalid("evc decoder: incomplete picture on flush"));
         }
         // Round-10 drain: every DPB entry that hasn't yet been pushed
         // to the output queue is emitted now, in ascending POC order.
@@ -788,17 +812,17 @@ impl EvcDecoder {
         }
     }
 
-    /// Decode a NonIDR slice end-to-end. Returns the reconstructed
-    /// picture and its POC. The DPB-resolved L0 / L1 reference lists
-    /// are built from the slice's `ref_pic_list_struct()` deltas,
-    /// applied to the slice's POC.
+    /// Decode a non-IDR slice. Return a picture only when its last tile
+    /// has been decoded and the whole-picture filters can run.
     fn decode_non_idr(
         &mut self,
         sps: &Sps,
         pps: &Pps,
         slice_nal_rbsp: &[u8],
         temporal_id: u8,
-    ) -> Result<NonIdrDecodeResult> {
+        pts: Option<i64>,
+    ) -> Result<Option<(NonIdrDecodeResult, Option<i64>)>> {
+        let previous = self.pending_inter.take();
         // Round 384: sps_admvp_flag is lifted from the unsupported gate —
         // P/B slices route each coding unit through the §7.3.8.4
         // Main-profile syntax drivers (merge/MMVD/affine/explicit-AMVP)
@@ -860,6 +884,25 @@ impl EvcDecoder {
             pps.num_ref_idx_default_active_minus1,
             |header, br| crate::resolve_slice_tiles(sps, pps, header, br),
         )?;
+        let (prior_slices, surface, prior_order, prior_lists) = if let Some(prev) = previous {
+            (
+                Some(prev.slices),
+                Some(prev.surface),
+                Some(prev.order),
+                Some(prev.references),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        let slices = crate::PictureSlices::collect(
+            prior_slices,
+            header,
+            temporal_id,
+            pts,
+            pps.num_tiles_in_pic(),
+            &plumbing.order,
+        )?;
+        let header = &slices.header;
         let slice_is_b = match header.slice_type {
             crate::slice_header::SliceType::B => true,
             crate::slice_header::SliceType::P => false,
@@ -898,7 +941,9 @@ impl EvcDecoder {
         };
         let slice_poc_lsb = header.slice_pic_order_cnt_lsb as i32;
         let sub_gop_length = 1i32 << sps.log2_sub_gop_length.min(5);
-        let (poc, doc_offset, next_anchor) = if sps.sps_pocs_flag {
+        let (poc, doc_offset, next_anchor) = if let Some(order) = prior_order {
+            order
+        } else if sps.sps_pocs_flag {
             let poc = self.derive_poc(slice_poc_lsb, max_poc_lsb);
             (
                 poc,
@@ -923,7 +968,7 @@ impl EvcDecoder {
         // picture re-marks the DPB before its lists are built — the
         // pictures the eq. 169/170 walk marks "unused for reference"
         // leave the buffer (their output already went out at insert).
-        if !sps.sps_rpl_flag && temporal_id == 0 {
+        if prior_order.is_none() && !sps.sps_rpl_flag && temporal_id == 0 {
             let infos: Vec<crate::ref_lists::RefPicInfo> = self
                 .dpb
                 .iter()
@@ -962,10 +1007,12 @@ impl EvcDecoder {
         } else {
             0
         };
-        let (mut pocs_l0, mut pocs_l1) = if sps.sps_rpl_flag {
+        let (mut pocs_l0, mut pocs_l1) = if let Some([l0, l1]) = prior_lists {
+            (l0, l1)
+        } else if sps.sps_rpl_flag {
             // Both lists participate in marking, including L1 on a P slice.
-            let rpl_l0 = self.resolve_slice_rpl(&header, sps, 0)?;
-            let rpl_l1 = self.resolve_slice_rpl(&header, sps, 1)?;
+            let rpl_l0 = self.resolve_slice_rpl(header, sps, 0)?;
+            let rpl_l1 = self.resolve_slice_rpl(header, sps, 1)?;
             let [l0, l1] = self.explicit_ref_pocs(
                 [&rpl_l0, &rpl_l1],
                 poc,
@@ -1088,7 +1135,7 @@ impl EvcDecoder {
             let entry = self.dpb_find(*list.first()?)?;
             entry.side_info.as_ref()
         });
-        let decode_with = |n0: usize, n1: usize| {
+        let decode_with = |n0: usize, n1: usize, previous| {
             let inputs = InterDecodeInputs {
                 walk,
                 decode,
@@ -1118,7 +1165,7 @@ impl EvcDecoder {
                 },
                 col_pic,
             };
-            crate::slice_data::decode_inter_slice_with_grids(
+            crate::slice_data::decode_inter_tiles(
                 slice_data_bytes,
                 inputs,
                 &plumbing.order,
@@ -1128,28 +1175,45 @@ impl EvcDecoder {
                     temporal,
                     constrained_intra: pps.constrained_intra_pred_flag,
                     hmvp_enabled: sps.sps_hmvp_flag,
-                    tmvp_source: crate::tmvp::TmvpSource::from_header(&header),
+                    tmvp_source: crate::tmvp::TmvpSource::from_header(header),
                 },
+                previous,
             )
         };
         let n0 = n_active_l0.min(pocs_l0.len());
         let n1 = n_active_l1.min(pocs_l1.len());
-        let (pic, stats) = match decode_with(n0, n1) {
-            Ok(decoded) => {
-                pocs_l0.truncate(n0);
-                pocs_l1.truncate(n1);
-                decoded
+        let surface = if surface.is_some() {
+            // Use exactly the counts that worked on the first slice,
+            // including an implicit list extended to the SPS budget.
+            decode_with(pocs_l0.len(), pocs_l1.len(), surface)?
+        } else {
+            match decode_with(n0, n1, None) {
+                Ok(decoded) => {
+                    pocs_l0.truncate(n0);
+                    pocs_l1.truncate(n1);
+                    decoded
+                }
+                // Each attempt owns its CABAC state, reconstructed picture
+                // and side information. Never retry an explicit list or an
+                // override, and preserve the first error if both fail.
+                Err(first) if implicit_budget > 1 && (pocs_l0.len() > n0 || pocs_l1.len() > n1) => {
+                    decode_with(pocs_l0.len(), pocs_l1.len(), None).map_err(|_| first)?
+                }
+                Err(err) => return Err(err),
             }
-            // Each attempt owns its CABAC state, reconstructed picture
-            // and side information. Never retry an explicit list or an
-            // override, and preserve the first error if both fail.
-            Err(first) if implicit_budget > 1 && (pocs_l0.len() > n0 || pocs_l1.len() > n1) => {
-                decode_with(pocs_l0.len(), pocs_l1.len()).map_err(|_| first)?
-            }
-            Err(err) => return Err(err),
         };
+        if !slices.complete() {
+            self.pending_inter = Some(Box::new(PendingInter {
+                slices,
+                surface,
+                order: (poc, doc_offset, next_anchor),
+                references: [pocs_l0, pocs_l1],
+            }));
+            return Ok(None);
+        }
+        let (pic, stats) = crate::slice_data::finish_inter(surface, walk, decode)?;
 
-        // Update §8.3.1 prev-LSB tracker for the next non-IDR slice.
+        // Update §8.3.1 prev-LSB tracker for the next non-IDR picture.
         if sps.sps_pocs_flag {
             // Walk poc back into msb / lsb decomposition.
             let lsb = ((poc % max_poc_lsb) + max_poc_lsb) % max_poc_lsb;
@@ -1159,26 +1223,29 @@ impl EvcDecoder {
         self.poc_anchor = next_anchor;
         self.prev_doc_offset = doc_offset;
 
-        Ok(NonIdrDecodeResult {
-            pic,
-            poc,
-            side_info: stats.side_info,
-            ref_pocs_l0: pocs_l0,
-            ref_pocs_l1: pocs_l1,
-            alf_ctb_map: stats.alf_ctb_map,
-            // §8.9 chroma path (ChromaArrayType 1..2): the plane is filtered
-            // when the slice-level chroma ALF enable is set (the per-CTB
-            // chroma map flags are inferred 0 in the Baseline 4:2:0 case).
-            luma_alf_enabled: header.slice_alf_enabled_flag,
-            chroma_cb_enabled: header.slice_chroma_alf_enabled_flag,
-            chroma_cr_enabled: header.slice_chroma2_alf_enabled_flag,
-            // Round 126: surface the slice-referenced APS ids so
-            // `apply_post_filters` can pull from the right cache slot.
-            alf_luma_aps_id: header.slice_alf_luma_aps_id,
-            alf_chroma_aps_id: header.slice_alf_chroma_aps_id,
-            alf_chroma2_aps_id: header.slice_alf_chroma2_aps_id,
-            tile_layout: plumbing.layout,
-        })
+        Ok(Some((
+            NonIdrDecodeResult {
+                pic,
+                poc,
+                side_info: stats.side_info,
+                ref_pocs_l0: pocs_l0,
+                ref_pocs_l1: pocs_l1,
+                alf_ctb_map: stats.alf_ctb_map,
+                // §8.9 chroma path (ChromaArrayType 1..2): the plane is filtered
+                // when the slice-level chroma ALF enable is set (the per-CTB
+                // chroma map flags are inferred 0 in the Baseline 4:2:0 case).
+                luma_alf_enabled: header.slice_alf_enabled_flag,
+                chroma_cb_enabled: header.slice_chroma_alf_enabled_flag,
+                chroma_cr_enabled: header.slice_chroma2_alf_enabled_flag,
+                // Round 126: surface the slice-referenced APS ids so
+                // `apply_post_filters` can pull from the right cache slot.
+                alf_luma_aps_id: header.slice_alf_luma_aps_id,
+                alf_chroma_aps_id: header.slice_alf_chroma_aps_id,
+                alf_chroma2_aps_id: header.slice_alf_chroma2_aps_id,
+                tile_layout: plumbing.layout,
+            },
+            slices.pts,
+        )))
     }
 
     /// Resolve the slice's RPL for list `list_x` (0 or 1) into a concrete
@@ -1801,7 +1868,10 @@ mod tests {
             enc.encode_decision(74, 1, 0); // no residual
             enc.encode_terminate(true);
             rbsp.extend(enc.finish());
-            let result = dec.decode_non_idr(&sps, &pps, &rbsp, 0).unwrap();
+            let (result, _) = dec
+                .decode_non_idr(&sps, &pps, &rbsp, 0, None)
+                .unwrap()
+                .expect("complete picture");
             let (refs, expected) = if second_reference {
                 (vec![1, 0], 20)
             } else {

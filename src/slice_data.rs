@@ -2039,11 +2039,14 @@ pub(crate) fn decode_idr_tiled_with_constraints(
 
 /// Picture-wide working state for slices that own disjoint sets of tiles.
 /// The CABAC engine and QP predictor restart at every tile.
-pub(crate) struct IdrSurface {
+pub(crate) struct PictureSurface<S> {
     pic: YuvPicture,
-    stats: SliceDecodeStats,
+    stats: S,
     side_info: SideInfoGrid,
 }
+
+pub(crate) type IdrSurface = PictureSurface<SliceDecodeStats>;
+pub(crate) type InterSurface = PictureSurface<InterDecodeStats>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_idr_tiles(
@@ -2246,47 +2249,58 @@ pub(crate) fn finish_idr(
         mut stats,
         side_info,
     } = surface;
-    if decode.enable_deblock {
-        if decode.sps_addb_flag {
-            // §8.8.3 advanced deblocking.
-            stats.deblock_edges = crate::deblock::addb_deblock_picture(
-                &mut pic,
-                &side_info,
-                crate::deblock::AddbOffsets {
-                    filter_offset_a: decode.filter_offset_a,
-                    filter_offset_b: decode.filter_offset_b,
-                },
-                walk.ctb_log2_size_y,
-                walk.max_tb_log2_size_y,
-                decode.slice_cb_qp_offset,
-                decode.slice_cr_qp_offset,
-            );
-        } else {
-            let mut edges = crate::deblock::deblock_luma(&mut pic, &side_info, decode.slice_qp)?;
-            if walk.chroma_format_idc != 0 {
-                edges += crate::deblock::deblock_chroma_with_table(
-                    &mut pic,
-                    &side_info,
-                    decode.slice_qp,
-                    decode.slice_cb_qp_offset,
-                    1,
-                    decode.sps_iqt_flag,
-                    decode.chroma_qp_table,
-                )?;
-                edges += crate::deblock::deblock_chroma_with_table(
-                    &mut pic,
-                    &side_info,
-                    decode.slice_qp,
-                    decode.slice_cr_qp_offset,
-                    2,
-                    decode.sps_iqt_flag,
-                    decode.chroma_qp_table,
-                )?;
-            }
-            stats.deblock_edges = edges;
-        }
-    }
+    stats.deblock_edges = deblock_picture(&mut pic, &side_info, walk, decode)?;
     Ok((pic, stats))
+}
+
+/// Both intra and inter deblocking need all reconstructed edge samples.
+fn deblock_picture(
+    pic: &mut YuvPicture,
+    side_info: &SideInfoGrid,
+    walk: SliceWalkInputs,
+    decode: SliceDecodeInputs,
+) -> Result<u32> {
+    if !decode.enable_deblock {
+        return Ok(0);
+    }
+    if decode.sps_addb_flag {
+        // §8.8.3 advanced deblocking.
+        Ok(crate::deblock::addb_deblock_picture(
+            pic,
+            side_info,
+            crate::deblock::AddbOffsets {
+                filter_offset_a: decode.filter_offset_a,
+                filter_offset_b: decode.filter_offset_b,
+            },
+            walk.ctb_log2_size_y,
+            walk.max_tb_log2_size_y,
+            decode.slice_cb_qp_offset,
+            decode.slice_cr_qp_offset,
+        ))
+    } else {
+        let mut edges = crate::deblock::deblock_luma(pic, side_info, decode.slice_qp)?;
+        if walk.chroma_format_idc != 0 {
+            edges += crate::deblock::deblock_chroma_with_table(
+                pic,
+                side_info,
+                decode.slice_qp,
+                decode.slice_cb_qp_offset,
+                1,
+                decode.sps_iqt_flag,
+                decode.chroma_qp_table,
+            )?;
+            edges += crate::deblock::deblock_chroma_with_table(
+                pic,
+                side_info,
+                decode.slice_qp,
+                decode.slice_cr_qp_offset,
+                2,
+                decode.sps_iqt_flag,
+                decode.chroma_qp_table,
+            )?;
+        }
+        Ok(edges)
+    }
 }
 
 /// The per-CU intra prediction mode threaded from `coding_unit()` into
@@ -4228,7 +4242,7 @@ pub fn decode_baseline_inter_slice_tiled(
     subset_ranges: &[core::ops::Range<usize>],
     layout: &crate::tiles::PicTileLayout,
 ) -> Result<(YuvPicture, InterDecodeStats)> {
-    decode_inter_slice_with_grids(
+    let surface = decode_inter_tiles(
         rbsp,
         inputs,
         order,
@@ -4238,7 +4252,9 @@ pub fn decode_baseline_inter_slice_tiled(
             hmvp_enabled: true,
             ..InterReferences::default()
         },
-    )
+        None,
+    )?;
+    finish_inter(surface, inputs.walk, inputs.decode)
 }
 
 /// Reference information supplied by the registry decoder, beyond
@@ -4251,14 +4267,15 @@ pub(crate) struct InterReferences<'a> {
     pub tmvp_source: TmvpSource,
 }
 
-pub(crate) fn decode_inter_slice_with_grids(
+pub(crate) fn decode_inter_tiles(
     rbsp: &[u8],
     inputs: InterDecodeInputs<'_, '_>,
     order: &SliceTileWalkOrder,
     subset_ranges: &[core::ops::Range<usize>],
     layout: &crate::tiles::PicTileLayout,
     references: InterReferences<'_>,
-) -> Result<(YuvPicture, InterDecodeStats)> {
+    previous: Option<InterSurface>,
+) -> Result<InterSurface> {
     let walk = inputs.walk;
     let decode = inputs.decode;
     if order.segments.is_empty() {
@@ -4274,24 +4291,37 @@ pub(crate) fn decode_inter_slice_with_grids(
             order.segments.len()
         )));
     }
-    let mut pic = YuvPicture::new(
-        walk.pic_width,
-        walk.pic_height,
-        walk.chroma_format_idc,
-        decode.bit_depth_luma,
-    )?;
-    let mut stats = InterDecodeStats {
-        alf_ctb_map: crate::alf::AlfCtbMap::new(
+    let InterSurface {
+        mut pic,
+        mut stats,
+        mut side_info,
+    } = if let Some(previous) = previous {
+        previous
+    } else {
+        let pic = YuvPicture::new(
             walk.pic_width,
             walk.pic_height,
-            walk.ctb_log2_size_y,
-        ),
-        ..Default::default()
+            walk.chroma_format_idc,
+            decode.bit_depth_luma,
+        )?;
+        let stats = InterDecodeStats {
+            alf_ctb_map: crate::alf::AlfCtbMap::new(
+                walk.pic_width,
+                walk.pic_height,
+                walk.ctb_log2_size_y,
+            ),
+            ..Default::default()
+        };
+        let mut side_info = SideInfoGrid::new(walk.pic_width, walk.pic_height);
+        // §8.8.2/§8.8.3: tile-boundary edges are exempt from deblocking
+        // when loop_filter_across_tiles_enabled_flag == 0.
+        side_info.tile_bounds = crate::tiles::TileBounds::for_loop_filters(layout);
+        InterSurface {
+            pic,
+            stats,
+            side_info,
+        }
     };
-    let mut side_info = SideInfoGrid::new(walk.pic_width, walk.pic_height);
-    // §8.8.2/§8.8.3: tile-boundary edges are exempt from deblocking
-    // when loop_filter_across_tiles_enabled_flag == 0.
-    side_info.tile_bounds = crate::tiles::TileBounds::for_loop_filters(layout);
     let n_pic_ctus = walk
         .pic_width_in_ctus()
         .checked_mul(walk.pic_height_in_ctus())
@@ -4411,49 +4441,24 @@ pub(crate) fn decode_inter_slice_with_grids(
     // consumers (deblock below, ALF/ColPic later).
     side_info.cur_tile = None;
     stats.hmvp_cand_count_final = hmvp_final;
-    if decode.enable_deblock {
-        if decode.sps_addb_flag {
-            // §8.8.3 advanced deblocking.
-            stats.deblock_edges = crate::deblock::addb_deblock_picture(
-                &mut pic,
-                &side_info,
-                crate::deblock::AddbOffsets {
-                    filter_offset_a: decode.filter_offset_a,
-                    filter_offset_b: decode.filter_offset_b,
-                },
-                walk.ctb_log2_size_y,
-                walk.max_tb_log2_size_y,
-                decode.slice_cb_qp_offset,
-                decode.slice_cr_qp_offset,
-            );
-        } else {
-            let mut edges = crate::deblock::deblock_luma(&mut pic, &side_info, decode.slice_qp)?;
-            if walk.chroma_format_idc != 0 {
-                edges += crate::deblock::deblock_chroma_with_table(
-                    &mut pic,
-                    &side_info,
-                    decode.slice_qp,
-                    decode.slice_cb_qp_offset,
-                    1,
-                    decode.sps_iqt_flag,
-                    decode.chroma_qp_table,
-                )?;
-                edges += crate::deblock::deblock_chroma_with_table(
-                    &mut pic,
-                    &side_info,
-                    decode.slice_qp,
-                    decode.slice_cr_qp_offset,
-                    2,
-                    decode.sps_iqt_flag,
-                    decode.chroma_qp_table,
-                )?;
-            }
-            stats.deblock_edges = edges;
-        }
-    }
-    // Surface the per-4×4 motion field: a decoded P/B picture retained in
-    // the DPB serves as the §8.5.2.3.3 collocated picture (`ColPic`) for
-    // later slices, whose TMVP derivation reads exactly this grid.
+    Ok(InterSurface {
+        pic,
+        stats,
+        side_info,
+    })
+}
+
+pub(crate) fn finish_inter(
+    surface: InterSurface,
+    walk: SliceWalkInputs,
+    decode: SliceDecodeInputs,
+) -> Result<(YuvPicture, InterDecodeStats)> {
+    let InterSurface {
+        mut pic,
+        mut stats,
+        side_info,
+    } = surface;
+    stats.deblock_edges = deblock_picture(&mut pic, &side_info, walk, decode)?;
     stats.side_info = side_info;
     Ok((pic, stats))
 }

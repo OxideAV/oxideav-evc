@@ -34,11 +34,11 @@ B slices, multiple references, output reordering and tiled pictures.
 Picture reconstruction uses 16-bit sample storage. Most testing covers
 4:2:0 video, including 10-bit input.
 
-IDR pictures can contain multiple slices sent in separate packets. The
-decoder emits one picture after all tiles arrive and uses the timestamp
-of the first slice. It requires consistent loop filter settings and no
-intervening parameter sets. Multi-slice P and B pictures remain
-unsupported.
+IDR, P and B pictures can contain multiple slices sent in separate
+packets. The decoder emits one picture after all tiles arrive and uses
+the timestamp of the first slice. Slices must share a type, reference
+list signalling and loop filter settings. Parameter set changes between
+slices are unsupported.
 
 The implementation includes Baseline intra prediction and motion
 compensation, binary and ternary splits, advanced motion prediction,

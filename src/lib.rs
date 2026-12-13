@@ -517,29 +517,89 @@ pub fn decode_idr_slice_full(
 /// reconstruction and tile coverage, never the source packets.
 pub(crate) struct PendingIdr {
     surface: slice_data::IdrSurface,
-    seen: Vec<bool>,
-    remaining: usize,
-    previous: slice_header::SliceHeader,
-    temporal_id: u8,
-    pts: Option<i64>,
+    slices: PictureSlices,
 }
 
-impl PendingIdr {
+/// Tile ownership and the header of the most recent slice. The first
+/// slice supplies the timestamp, even when later slices use other packets.
+pub(crate) struct PictureSlices {
+    seen: Vec<bool>,
+    remaining: usize,
+    pub(crate) header: slice_header::SliceHeader,
+    temporal_id: u8,
+    pub(crate) pts: Option<i64>,
+}
+
+impl PictureSlices {
+    pub(crate) fn collect(
+        previous: Option<Self>,
+        header: slice_header::SliceHeader,
+        temporal_id: u8,
+        pts: Option<i64>,
+        tile_count: u32,
+        order: &slice_data::SliceTileWalkOrder,
+    ) -> oxideav_core::Result<Self> {
+        use oxideav_core::Error;
+        let mut state = if let Some(mut prev) = previous {
+            prev.check_next(&header, temporal_id)?;
+            prev.header = header;
+            prev
+        } else {
+            Self {
+                seen: vec![false; tile_count as usize],
+                remaining: tile_count as usize,
+                header,
+                temporal_id,
+                pts,
+            }
+        };
+        for segment in &order.segments {
+            let tile = state
+                .seen
+                .get_mut(segment.tile_idx as usize)
+                .ok_or_else(|| Error::invalid("evc decoder: tile outside picture"))?;
+            if *tile {
+                return Err(Error::invalid("evc decoder: duplicate tile in picture"));
+            }
+            *tile = true;
+            state.remaining -= 1;
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        self.remaining == 0
+    }
+
     fn check_next(
         &self,
         h: &slice_header::SliceHeader,
         temporal_id: u8,
     ) -> oxideav_core::Result<()> {
         use oxideav_core::Error;
-        let prev = &self.previous;
+        let prev = &self.header;
         // §7.4.5 orders slices by first_tile_id, including arbitrary sets.
         if h.first_tile_id <= prev.first_tile_id
             || h.slice_pic_parameter_set_id != prev.slice_pic_parameter_set_id
             || h.no_output_of_prior_pics_flag != prev.no_output_of_prior_pics_flag
+            || h.slice_pic_order_cnt_lsb != prev.slice_pic_order_cnt_lsb
             || temporal_id != self.temporal_id
         {
             return Err(Error::invalid(
-                "evc decoder: inconsistent or out-of-order IDR slices",
+                "evc decoder: inconsistent or out-of-order slices",
+            ));
+        }
+        // The stored motion field uses one pair of reference lists.
+        // Do not reinterpret a reference index under a different list.
+        if h.slice_type != prev.slice_type
+            || h.ref_pic_list_sps_flag != prev.ref_pic_list_sps_flag
+            || h.ref_pic_list_idx != prev.ref_pic_list_idx
+            || h.slice_rpl != prev.slice_rpl
+            || h.num_ref_idx_active_override_flag != prev.num_ref_idx_active_override_flag
+            || h.num_ref_idx_active_minus1 != prev.num_ref_idx_active_minus1
+        {
+            return Err(Error::unsupported(
+                "evc decoder: different slice types or reference lists within one picture",
             ));
         }
         // Per-tile QP and ALF maps are decoded separately. The final
@@ -557,7 +617,7 @@ impl PendingIdr {
             || h.slice_alf_chroma2_aps_id != prev.slice_alf_chroma2_aps_id
         {
             return Err(Error::unsupported(
-                "evc decoder: different loop filter settings across IDR slices",
+                "evc decoder: different loop filter settings across slices",
             ));
         }
         Ok(())
@@ -658,23 +718,16 @@ pub(crate) fn decode_idr_slice_part(
         log2_max_ibc_cand_size,
         sps_htdf_flag: sps.sps_htdf_flag,
     };
-    let (surface, mut seen, mut remaining, pts) = if let Some(prev) = previous {
-        prev.check_next(&header, temporal_id)?;
-        (Some(prev.surface), prev.seen, prev.remaining, prev.pts)
-    } else {
-        let tiles = pps.num_tiles_in_pic() as usize;
-        (None, vec![false; tiles], tiles, pts)
-    };
-    for segment in &plumbing.order.segments {
-        let tile = seen
-            .get_mut(segment.tile_idx as usize)
-            .ok_or_else(|| Error::invalid("evc decoder: IDR tile outside picture"))?;
-        if *tile {
-            return Err(Error::invalid("evc decoder: duplicate IDR tile"));
-        }
-        *tile = true;
-        remaining -= 1;
-    }
+    let (previous_slices, surface) =
+        previous.map_or((None, None), |prev| (Some(prev.slices), Some(prev.surface)));
+    let slices = PictureSlices::collect(
+        previous_slices,
+        header,
+        temporal_id,
+        pts,
+        pps.num_tiles_in_pic(),
+        &plumbing.order,
+    )?;
     let surface = slice_data::decode_idr_tiles(
         slice_data_bytes,
         walk,
@@ -685,17 +738,11 @@ pub(crate) fn decode_idr_slice_part(
         pps.constrained_intra_pred_flag,
         surface,
     )?;
-    if remaining != 0 {
-        *pending = Some(Box::new(PendingIdr {
-            surface,
-            seen,
-            remaining,
-            previous: header,
-            temporal_id,
-            pts,
-        }));
+    if !slices.complete() {
+        *pending = Some(Box::new(PendingIdr { surface, slices }));
         return Ok(None);
     }
+    let PictureSlices { header, pts, .. } = slices;
     let (pic, stats) = slice_data::finish_idr(surface, walk, decode)?;
     Ok(Some((
         IdrDecodeResult {
@@ -2392,6 +2439,127 @@ mod tests {
             idr(1, &b),
             tile_nal(0, nals[3].rbsp()),
         ]
+    }
+
+    /// The left tile skips with zero motion. The right tile changes to
+    /// the same DC value as the left, so a subsequent skip picture must
+    /// copy the newly assembled reference, not the original IDR.
+    fn inter_tile(tile: u32, b_slice: bool) -> Vec<u8> {
+        let mut h = BitEmitter::new();
+        h.ue(0); // slice_pps_id
+        h.u(1, 1); // single_tile_in_slice_flag
+        h.u(1, tile);
+        h.ue(if b_slice { 0 } else { 1 });
+        h.u(1, 0); // num_ref_idx_active_override_flag
+        h.u(1, 0); // deblock
+        h.u(6, 51);
+        h.ue(0);
+        h.ue(0);
+        while !h.bit_position().is_multiple_of(8) {
+            h.u(1, 0);
+        }
+        let mut rbsp = h.into_bytes();
+        let mut enc = crate::cabac::CabacEncoder::new();
+        enc.encode_decision(41, 1, 0); // no split
+        if tile == 0 {
+            enc.encode_decision(47, 1, 1); // skip
+            for _ in 0..if b_slice { 2 } else { 1 } {
+                for bin in 0..3 {
+                    enc.encode_decision(48, 3 + bin, 1); // mvp_idx = 3
+                }
+            }
+        } else {
+            enc.encode_decision(47, 1, 0); // non-skip
+            enc.encode_decision(61, 1, 1); // intra
+            enc.encode_decision(62, 2, 0); // DC
+            enc.encode_decision(76, 1, 0); // cbf_cb
+            enc.encode_decision(77, 1, 0); // cbf_cr
+            enc.encode_decision(75, 1, 1); // cbf_luma
+            enc.encode_decision(84, 4, 0); // zero run
+            for bin in 0..11 {
+                enc.encode_decision(85, 4 + bin.min(1), 1);
+            }
+            enc.encode_decision(85, 5, 0); // level 12
+            enc.encode_bypass(0);
+            enc.encode_decision(86, 2, 1); // last
+        }
+        enc.encode_terminate(true);
+        rbsp.extend(enc.finish());
+        tile_nal(0, &rbsp)
+    }
+
+    #[test]
+    fn split_inter_assembles_both_tiles_across_packet_boundaries() {
+        use oxideav_core::{Decoder, Error, Frame, Packet, TimeBase};
+        for b_slice in [false, true] {
+            for combined in [false, true] {
+                let [params, left, right, p] = split_tile_packets();
+                let mut decoder = decoder::EvcDecoder::new();
+                let packet = |bytes, pts| Packet::new(0, TimeBase::MILLIS, bytes).with_pts(pts);
+                decoder
+                    .send_packet(&packet([params, left, right].concat(), 0))
+                    .unwrap();
+                let Frame::Video(idr) = decoder.receive_frame().unwrap() else {
+                    panic!("expected IDR")
+                };
+                assert_ne!(idr.planes[0].data[0], idr.planes[0].data[64]);
+                let left = inter_tile(0, b_slice);
+                let right = inter_tile(1, b_slice);
+                if combined {
+                    decoder
+                        .send_packet(&packet([left, right].concat(), 42))
+                        .unwrap();
+                } else {
+                    decoder.send_packet(&packet(left, 42)).unwrap();
+                    assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+                    decoder.send_packet(&packet(right, 43)).unwrap();
+                }
+                decoder.send_packet(&packet(p, 84)).unwrap();
+                decoder.flush().unwrap();
+                for pts in [42, 84] {
+                    let Frame::Video(pic) = decoder.receive_frame().unwrap() else {
+                        panic!("expected inter picture")
+                    };
+                    assert_eq!(pic.pts, Some(pts));
+                    assert_eq!(pic.planes.len(), 3);
+                    for (a, b) in pic.planes.iter().zip(&idr.planes) {
+                        assert_eq!(a.data.len(), b.data.len());
+                        assert!(a.data.iter().all(|&sample| sample == b.data[0]));
+                    }
+                }
+                assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+            }
+        }
+    }
+
+    #[test]
+    fn split_inter_rejects_incomplete_and_inconsistent_pictures() {
+        use oxideav_core::{Decoder, Error, Packet, TimeBase};
+        let [params, left, right, _] = split_tile_packets();
+        for (first, second) in [
+            (inter_tile(0, false), None),
+            (inter_tile(0, true), Some(inter_tile(0, true))),
+            (inter_tile(1, false), Some(inter_tile(0, false))),
+            (inter_tile(0, true), Some(inter_tile(1, false))),
+            (inter_tile(0, false), Some(left.clone())),
+            (inter_tile(0, false), Some(params.clone())),
+        ] {
+            let mut decoder = decoder::EvcDecoder::new();
+            let packet = |bytes| Packet::new(0, TimeBase::MILLIS, bytes);
+            decoder
+                .send_packet(&packet(
+                    [params.clone(), left.clone(), right.clone()].concat(),
+                ))
+                .unwrap();
+            decoder.receive_frame().unwrap();
+            decoder.send_packet(&packet(first)).unwrap();
+            assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+            match second {
+                Some(next) => decoder.send_packet(&packet(next)).unwrap_err(),
+                None => decoder.flush().unwrap_err(),
+            };
+            assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+        }
     }
 
     #[test]
