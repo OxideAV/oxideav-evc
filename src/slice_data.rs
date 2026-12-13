@@ -3913,10 +3913,8 @@ pub struct InterDecodeStats {
     /// §8.7.6.1 applicability gates and were filtered (zero unless
     /// `sps_htdf_flag`).
     pub htdf_blocks: u32,
-    /// `NumHmvpCand` at slice end — useful for fixture tests that want
-    /// to confirm the §8.5.2.7 update process actually fired. Resets
-    /// every CTU row, so on a single-CTU-row slice this equals the
-    /// number of inter CUs decoded (capped at 23).
+    /// `NumHmvpCand` at slice end, reset at each CTU row and capped at 23.
+    /// The registry decoder leaves it at zero when the SPS disables HMVP.
     pub hmvp_cand_count_final: u32,
     /// Round 95: `ibc_flag` regular-coded bins decoded per §7.3.8.4
     /// line 2846 inside the non-skip P/B inter-CU path. One per
@@ -4107,7 +4105,9 @@ pub fn decode_baseline_inter_slice(
 /// tile bullet).
 ///
 /// Standalone calls use zero for the Baseline temporal predictor.
-/// The registered decoder supplies the retained motion fields.
+/// The registered decoder supplies the retained motion fields and the
+/// SPS history flag. Standalone calls keep collecting history for callers
+/// that inspect `hmvp_cand_count_final`.
 pub fn decode_baseline_inter_slice_tiled(
     rbsp: &[u8],
     inputs: InterDecodeInputs<'_, '_>,
@@ -4121,7 +4121,10 @@ pub fn decode_baseline_inter_slice_tiled(
         order,
         subset_ranges,
         layout,
-        InterReferences::default(),
+        InterReferences {
+            hmvp_enabled: true,
+            ..InterReferences::default()
+        },
     )
 }
 
@@ -4131,6 +4134,7 @@ pub fn decode_baseline_inter_slice_tiled(
 pub(crate) struct InterReferences<'a> {
     pub temporal: [Option<&'a SideInfoGrid>; 2],
     pub constrained_intra: bool,
+    pub hmvp_enabled: bool,
 }
 
 pub(crate) fn decode_inter_slice_with_grids(
@@ -4185,7 +4189,7 @@ pub(crate) fn decode_inter_slice_with_grids(
     // per-tile) and resets at the left boundary of each row within the
     // tile. Consulted by §8.5.2.4.4 when an inter CU's neighbour-based
     // AMVP candidates are all unavailable.
-    let mut hmvp = crate::hmvp::HmvpCandList::new();
+    let mut hmvp = crate::hmvp::HmvpCandList::with_enabled(references.hmvp_enabled);
     let mut hmvp_final = 0u32;
     for (seg, range) in order.segments.iter().zip(subset_ranges.iter()) {
         let subset = rbsp.get(range.clone()).ok_or_else(|| {

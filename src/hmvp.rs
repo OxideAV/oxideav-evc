@@ -61,6 +61,7 @@ pub struct HmvpCandList {
     /// Number of valid entries (`NumHmvpCand` in spec notation), in
     /// `0..=MAX_HMVP_CAND`.
     num: usize,
+    enabled: bool,
 }
 
 impl Default for HmvpCandList {
@@ -73,6 +74,11 @@ impl HmvpCandList {
     /// Fresh list with `NumHmvpCand = 0`. All slots are zero-MV with
     /// `refIdx = -1` (the spec's empty-list state).
     pub const fn new() -> Self {
+        Self::with_enabled(true)
+    }
+
+    /// Keep the history empty when the SPS disables §8.5.2.7 updates.
+    pub(crate) const fn with_enabled(enabled: bool) -> Self {
         Self {
             cands: [HmvpCandidate {
                 mv_l0: MotionVector { x: 0, y: 0 },
@@ -81,6 +87,7 @@ impl HmvpCandList {
                 ref_idx_l1: -1,
             }; MAX_HMVP_CAND],
             num: 0,
+            enabled,
         }
     }
 
@@ -132,7 +139,7 @@ impl HmvpCandList {
     /// No-ops if the candidate has no valid ref index (matching the spec
     /// gate "If slice_type is P and refIdxL0 is valid, or B and either …").
     pub fn update(&mut self, cand: HmvpCandidate) {
-        if !cand.any_ref_valid() {
+        if !self.enabled || !cand.any_ref_valid() {
             return;
         }
         if self.num == MAX_HMVP_CAND {
@@ -291,6 +298,24 @@ mod tests {
         assert!(h.is_empty());
         assert_eq!(h.len(), 0);
         assert!(h.get(0).is_none());
+    }
+
+    #[test]
+    fn disabled_history_cannot_supply_predictors_after_a_row_reset() {
+        for enabled in [false, true] {
+            let mut history = HmvpCandList::with_enabled(enabled);
+            for _row in 0..2 {
+                history.reset();
+                for x in 0..4 {
+                    history.update(make_cand_l0(x, 0, 0));
+                }
+                assert_eq!(history.derive_default_mv(0, 0).is_some(), enabled);
+                assert_eq!(
+                    !history.hmvp_merge_candidates(6, 16, 16).is_empty(),
+                    enabled
+                );
+            }
+        }
     }
 
     #[test]

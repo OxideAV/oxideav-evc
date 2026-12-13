@@ -1111,6 +1111,7 @@ impl EvcDecoder {
                 crate::slice_data::InterReferences {
                     temporal,
                     constrained_intra: pps.constrained_intra_pred_flag,
+                    hmvp_enabled: sps.sps_hmvp_flag,
                 },
             )
         };
