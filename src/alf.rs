@@ -332,14 +332,14 @@ pub fn parse_alf_data(payload: &[u8]) -> Result<AlfData> {
         // --- alf_luma_coeff_delta_idx[ ] ------------------------------
         if num_signalled > 1 {
             let bits = ceil_log2(num_signalled as u32);
-            for i in 0..ALF_MAX_LUMA_FILTERS {
+            for (i, index) in data.alf_luma_coeff_delta_idx.iter_mut().enumerate() {
                 let v = br.u(bits)? as usize;
                 if v >= num_signalled {
                     return Err(Error::invalid(format!(
                         "evc alf: alf_luma_coeff_delta_idx[{i}] {v} >= NumSignalledFilter {num_signalled}"
                     )));
                 }
-                data.alf_luma_coeff_delta_idx[i] = v as u8;
+                *index = v as u8;
             }
         } else {
             // Inferred to 0.
@@ -356,8 +356,8 @@ pub fn parse_alf_data(payload: &[u8]) -> Result<AlfData> {
             )));
         }
         if fixed_pattern == 2 {
-            for i in 0..ALF_MAX_LUMA_FILTERS {
-                data.alf_luma_fixed_filter_usage_flag[i] = br.u1()? != 0;
+            for flag in &mut data.alf_luma_fixed_filter_usage_flag {
+                *flag = br.u1()? != 0;
             }
         } else if fixed_pattern == 1 {
             for slot in data.alf_luma_fixed_filter_usage_flag.iter_mut() {
@@ -2092,15 +2092,15 @@ mod tests {
         assert!(!alf.chroma_filter_signal);
         assert_eq!(alf.num_signalled_luma_filters, 1);
         assert!(alf.luma_type_flag);
-        for filt_idx in 0..NUM_ALF_FILTERS {
-            for j in 0..12 {
+        for (filt_idx, filter) in alf.luma_filters.iter().enumerate() {
+            for (j, &tap) in filter.coef[..12].iter().enumerate() {
                 assert_eq!(
-                    alf.luma_filters[filt_idx].coef[j], 0,
+                    tap, 0,
                     "tap {j} of class {filt_idx} must be zero (no fixed, no delta)"
                 );
             }
             // eq. 104: DC = 512 − 0 = 512.
-            assert_eq!(alf.luma_filters[filt_idx].coef[12], 512);
+            assert_eq!(filter.coef[12], 512);
         }
     }
 
@@ -2124,9 +2124,9 @@ mod tests {
             &[0, 0, 0],
         );
         let alf = parse_alf_data(&payload).unwrap();
-        for filt_idx in 0..NUM_ALF_FILTERS {
-            assert_eq!(alf.luma_filters[filt_idx].coef[0], 3);
-            assert_eq!(alf.luma_filters[filt_idx].coef[12], 506);
+        for filter in &alf.luma_filters {
+            assert_eq!(filter.coef[0], 3);
+            assert_eq!(filter.coef[12], 506);
         }
     }
 
@@ -2139,8 +2139,8 @@ mod tests {
         assert_eq!(alf.num_chroma_alts, 1);
         // All-zero chroma taps → DC = 512 − 0 = 512 (eq. 110).
         assert_eq!(alf.chroma_filters[0].coef[6], 512);
-        for j in 0..6 {
-            assert_eq!(alf.chroma_filters[0].coef[j], 0);
+        for &tap in &alf.chroma_filters[0].coef[..6] {
+            assert_eq!(tap, 0);
         }
     }
 
@@ -2716,11 +2716,11 @@ mod tests {
         );
         let alf = parse_alf_data(&payload).unwrap();
         assert!(!alf.luma_type_flag);
-        for filt_idx in 0..NUM_ALF_FILTERS {
-            for j in 0..12 {
-                assert_eq!(alf.luma_filters[filt_idx].coef[j], 0);
+        for filter in &alf.luma_filters {
+            for &tap in &filter.coef[..12] {
+                assert_eq!(tap, 0);
             }
-            assert_eq!(alf.luma_filters[filt_idx].coef[12], 512);
+            assert_eq!(filter.coef[12], 512);
         }
     }
 
@@ -2896,11 +2896,9 @@ mod tests {
             &[0, 0, 0],
         );
         let alf = parse_alf_data(&payload).unwrap();
-        for filt_idx in 0..NUM_ALF_FILTERS {
-            let sum2: i32 = (0..12)
-                .map(|j| (alf.luma_filters[filt_idx].coef[j] as i32) << 1)
-                .sum();
-            assert_eq!(alf.luma_filters[filt_idx].coef[12] as i32, 512 - sum2);
+        for filter in &alf.luma_filters {
+            let sum2: i32 = (0..12).map(|j| (filter.coef[j] as i32) << 1).sum();
+            assert_eq!(filter.coef[12] as i32, 512 - sum2);
         }
     }
 
@@ -2913,8 +2911,8 @@ mod tests {
         let payload = emit_spec_alf_data(false, true, 0, &[], true, &[0; 6], 1, [1, 0], 0, &[]);
         let alf = parse_alf_data(&payload).unwrap();
         assert!(alf.chroma_filter_signal);
-        for j in 0..6 {
-            assert_eq!(alf.chroma_filters[0].coef[j], 0);
+        for &tap in &alf.chroma_filters[0].coef[..6] {
+            assert_eq!(tap, 0);
         }
         assert_eq!(alf.chroma_filters[0].coef[6], 512);
     }
@@ -2934,9 +2932,9 @@ mod tests {
             num_luma_filters: NUM_ALF_FILTERS,
             ..AlfData::default()
         };
-        for filt_idx in 0..NUM_ALF_FILTERS {
-            alf.luma_filters[filt_idx].coef = [0; 13];
-            alf.luma_filters[filt_idx].coef[12] = 512;
+        for filter in &mut alf.luma_filters {
+            filter.coef = [0; 13];
+            filter.coef[12] = 512;
         }
         let cls = derive_alf_classification(&pic.y, pic.y_stride(), 16, 16, 0, 0, 16, 16, 8);
         apply_alf_luma_classified(&mut pic, &alf, &cls, 0, 0, 8);
@@ -2968,8 +2966,8 @@ mod tests {
             num_luma_filters: NUM_ALF_FILTERS,
             ..AlfData::default()
         };
-        for filt_idx in 0..NUM_ALF_FILTERS {
-            alf.luma_filters[filt_idx].coef = [0; 13];
+        for filter in &mut alf.luma_filters {
+            filter.coef = [0; 13];
         }
         // Identity-DC for the chosen class; every other class stays at 0.
         alf.luma_filters[chosen_class].coef[12] = 512;
@@ -3015,9 +3013,9 @@ mod tests {
             num_luma_filters: NUM_ALF_FILTERS,
             ..AlfData::default()
         };
-        for filt_idx in 0..NUM_ALF_FILTERS {
-            alf.luma_filters[filt_idx].coef = [0; 13];
-            alf.luma_filters[filt_idx].coef[12] = 512;
+        for filter in &mut alf.luma_filters {
+            filter.coef = [0; 13];
+            filter.coef[12] = 512;
         }
         let pre = pic.y.clone();
         apply_alf_luma_classified_masked(&mut pic, &alf, &map, 8);
@@ -3026,8 +3024,8 @@ mod tests {
         // are unchanged even where the filter ran. To make a behavioural
         // assertion: switch one CTB to a zero filter and verify it nukes
         // the left CTB while the right one stays at 100.
-        for filt_idx in 0..NUM_ALF_FILTERS {
-            alf.luma_filters[filt_idx].coef[12] = 0;
+        for filter in &mut alf.luma_filters {
+            filter.coef[12] = 0;
         }
         // Restore the pre-filter plane (since the identity run didn't move it).
         pic.y.copy_from_slice(&pre);
@@ -3060,8 +3058,8 @@ mod tests {
             ..AlfData::default()
         };
         // Every class → zero filter so the affected region becomes 0.
-        for filt_idx in 0..NUM_ALF_FILTERS {
-            alf.luma_filters[filt_idx].coef = [0; 13];
+        for filter in &mut alf.luma_filters {
+            filter.coef = [0; 13];
         }
         apply_alf_luma_classified_masked(&mut pic, &alf, &map, 8);
         let stride = pic.y_stride();

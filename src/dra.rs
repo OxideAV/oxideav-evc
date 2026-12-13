@@ -125,8 +125,8 @@ pub fn parse_dra_data(payload: &[u8]) -> Result<DraData> {
     data.num_ranges = num_ranges;
 
     // dra_range_l[i] for i in 0..=num_ranges_minus1.
-    for i in 0..num_ranges {
-        data.range_l[i] = br.u(10)? as u16;
+    for range in &mut data.range_l[..num_ranges] {
+        *range = br.u(10)? as u16;
     }
 
     // dra_scale[0]: 11-bit unsigned Q8.3 (represents scale × 8).
@@ -305,8 +305,8 @@ pub fn build_ranges_array(dra: &DraData, bit_depth: u32) -> Vec<i32> {
     // historical behaviour).
     let shift = bit_depth.saturating_sub(10);
     let mut out = Vec::with_capacity(dra.num_ranges + 1);
-    for i in 0..dra.num_ranges {
-        out.push((dra.range_l[i] as i32) << shift);
+    for &range in &dra.range_l[..dra.num_ranges] {
+        out.push((range as i32) << shift);
     }
     out.push(1i32 << bit_depth);
     out
@@ -1065,8 +1065,7 @@ pub fn build_inv_luma_lut_8bit(derived: &DraDerived) -> [u8; 256] {
 fn out_ranges_l_as_i32(derived: &DraDerived) -> Vec<i32> {
     let n = derived.num_ranges + 1;
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let v = derived.out_ranges_l[i];
+    for &v in &derived.out_ranges_l[..n] {
         let clamped = v.clamp(i32::MIN as i64, i32::MAX as i64);
         out.push(clamped as i32);
     }
@@ -2280,8 +2279,8 @@ pub fn derive_dra_chroma_state_joined(
             "evc dra: dra_table_idx must be in [0, 57] on the joined path",
         ));
     }
-    for i in 0..derived.num_ranges {
-        if syntax.dra_scale_value[i] == 0 {
+    for &scale in &syntax.dra_scale_value[..derived.num_ranges] {
+        if scale == 0 {
             return Err(Error::invalid(
                 "evc dra: dra_scale_value[i] == 0 (forbidden by §7.4.7); \
                  joined chromaScale[i] would collapse",
@@ -2432,8 +2431,7 @@ fn out_ranges_c_as_i32(chroma_derived: &DraChromaDerived) -> Vec<i32> {
     // rangesArray[numRangesC].
     let n = chroma_derived.num_ranges_l + 2;
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let v = chroma_derived.out_ranges_c[i];
+    for &v in &chroma_derived.out_ranges_c[..n] {
         let clamped = v.clamp(i32::MIN as i64, i32::MAX as i64);
         out.push(clamped as i32);
     }
@@ -4845,11 +4843,8 @@ mod tests {
         // `chroma_scale_joined(lumaScales[i], …)` — at minimum not
         // a single constant when the underlying luma scales differ.
         // Verify all are strictly positive (so eq. 1386 reciprocates).
-        for i in 0..out_j.num_ranges_l {
-            assert!(
-                out_j.chroma_scales[i] > 0,
-                "joined chromaScales[{i}] must be > 0"
-            );
+        for (i, &scale) in out_j.chroma_scales[..out_j.num_ranges_l].iter().enumerate() {
+            assert!(scale > 0, "joined chromaScales[{i}] must be > 0");
         }
         // And the joined+unjoined paths produce different states
         // (under three_range_joined the per-range luma scales vary

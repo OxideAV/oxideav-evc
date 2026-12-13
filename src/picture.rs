@@ -127,18 +127,18 @@ impl YuvPicture {
             }
         };
         if y > 0 {
-            for i in 0..span {
+            for (i, sample) in refs.top[..span].iter_mut().enumerate() {
                 let xi = x as usize + i;
                 if xi < w && in_tile(xi, y as usize - 1) {
-                    refs.top[i] = plane[(y as usize - 1) * stride + xi] as i32;
+                    *sample = plane[(y as usize - 1) * stride + xi] as i32;
                 }
             }
         }
         if x > 0 {
-            for j in 0..span {
+            for (j, sample) in refs.left[..span].iter_mut().enumerate() {
                 let yj = y as usize + j;
                 if yj < h && in_tile(x as usize - 1, yj) {
-                    refs.left[j] = plane[yj * stride + (x as usize - 1)] as i32;
+                    *sample = plane[yj * stride + (x as usize - 1)] as i32;
                 }
             }
         }

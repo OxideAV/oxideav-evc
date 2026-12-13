@@ -118,11 +118,11 @@ fn predict_dc(refs: &RefSamples, n_cb_w: usize, n_cb_h: usize, dst: &mut [i32], 
     // Constraint: nCbW must be a power of two (Baseline tree always is).
     let log2_w = (n_cb_w as u32).trailing_zeros();
     let mut sum: i32 = 0;
-    for x in 0..n_cb_w {
-        sum += refs.top[x];
+    for &sample in &refs.top[..n_cb_w] {
+        sum += sample;
     }
-    for y in 0..n_cb_h {
-        sum += refs.left[y];
+    for &sample in &refs.left[..n_cb_h] {
+        sum += sample;
     }
     let dc = (sum + n_cb_w as i32) >> (log2_w + 1);
     for v in dst.iter_mut() {
