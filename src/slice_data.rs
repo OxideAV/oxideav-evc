@@ -291,10 +291,9 @@ struct SplitResolution {
 /// body — and resolve the split geometry. Shared by the IDR and the
 /// P/B walkers.
 ///
-/// Under `sps_btt_flag == 0` this reproduces the Baseline behaviour
-/// exactly: one `split_cu_flag` bin on the `(0, 0)` context slot when
-/// the block can recurse and lies fully inside the picture, an implicit
-/// quad split when it does not. Under `sps_btt_flag == 1` it derives the
+/// Under `sps_btt_flag == 0`, every recursable block carries a
+/// `split_cu_flag`, including blocks straddling a picture boundary.
+/// Under `sps_btt_flag == 1` the decoder derives the
 /// §7.4.8.3 `allowSplit*` set, reads the `btt_split_flag`/`dir`/`type`
 /// group via [`crate::split::decode_btt_split`], and applies the
 /// picture-boundary implicit-split rules for blocks straddling an edge.
@@ -338,15 +337,17 @@ fn resolve_split_unit(
         // §7.3.8.3 sps_btt_flag == 0: quad split via split_cu_flag only.
         let can_recurse =
             log2_cb_width > walk.min_cb_log2_size_y && log2_cb_height > walk.min_cb_log2_size_y;
-        if can_recurse && cb_within_picture && (log2_cb_width > 2 || log2_cb_height > 2) {
+        if can_recurse && (log2_cb_width > 2 || log2_cb_height > 2) {
             // Table 41, ctxInc 0 (Table 95).
             let (t, i) = sel.ctx(MainCtxTable::SplitCuFlag, 0);
             let bin = eng.decode_decision(t, i)?;
             *split_cu_flag_bins += 1;
             split_cu_flag = bin != 0;
-        } else if can_recurse && !cb_within_picture {
-            // Boundary CU: implicit split without reading a flag.
-            split_cu_flag = true;
+            if !split_cu_flag && !cb_within_picture {
+                return Err(Error::invalid(
+                    "evc: unsplit quad block crosses picture edge",
+                ));
+            }
         }
         mode = SplitMode::NoSplit;
     } else {
@@ -900,27 +901,24 @@ fn walk_split_unit(
     log2_cb_width: u32,
     log2_cb_height: u32,
 ) -> Result<()> {
-    // §7.3.8.3: with sps_btt_flag == 0 the split_cu_flag is read iff
-    // log2CbWidth > 2 || log2CbHeight > 2 and the block lies within the
-    // picture; a boundary-straddling block reads no flag and splits
-    // implicitly (the pixel walker's `resolve_split_unit` behaviour —
-    // the historical `can_split` fold of `cb_within_picture` made the
-    // implicit-split arm unreachable here).
+    // §7.3.8.3: only BTT omits the decision at a picture boundary.
     let mut split = false;
-    let cb_w = 1u32 << log2_cb_width;
-    let cb_h = 1u32 << log2_cb_height;
-    let cb_within_picture = x0 + cb_w <= inputs.pic_width && y0 + cb_h <= inputs.pic_height;
     let can_split =
         log2_cb_width > inputs.min_cb_log2_size_y && log2_cb_height > inputs.min_cb_log2_size_y;
-    if can_split && cb_within_picture && (log2_cb_width > 2 || log2_cb_height > 2) {
+    if can_split && (log2_cb_width > 2 || log2_cb_height > 2) {
         // Baseline I slice, Table 41, ctxInc 0.
         let bin =
             eng.decode_decision(crate::cabac_init::MainCtxTable::SplitCuFlag.as_usize(), 0)?;
         stats.split_cu_flag_bins += 1;
         split = bin != 0;
-    } else if can_split && !cb_within_picture {
-        // Boundary CU: implicit split, no coded flag.
-        split = true;
+        if !split
+            && (x0 + (1 << log2_cb_width) > inputs.pic_width
+                || y0 + (1 << log2_cb_height) > inputs.pic_height)
+        {
+            return Err(Error::invalid(
+                "evc: unsplit quad block crosses picture edge",
+            ));
+        }
     }
 
     if split {
@@ -2879,22 +2877,21 @@ fn decode_coding_unit(
         // Decode intra_pred_mode under sps_eipd_flag = 0. Binarisation:
         // U with cMax=4 (Table 91). Table 62; Table 95 ctxInc: bin0 →
         // 0, every later bin → 1 under both entropy shapes.
-        let intra_idx = if is_luma_tree {
+        let m = if is_luma_tree {
             let table = crate::cabac_init::MainCtxTable::IntraPredMode;
             let (t, off) = sel.ctx(table, 0);
             let v = eng.decode_u_regular(t, |bin_idx| off + (bin_idx as usize).min(1))?;
             stats.intra_pred_mode_bins += 1;
-            v
+            crate::intra::baseline_mode(side_info, x0, y0, v).ok_or_else(|| {
+                Error::invalid(format!(
+                    "evc decode: intra_pred_mode {v} out of Baseline range 0..=4"
+                ))
+            })?
         } else {
-            // DUAL_TREE_CHROMA: §8.4.3 DM — the co-located luma mode
-            // (INTRA_DC when the cell is not intra-stamped).
-            colocated_luma_mode(side_info, x0, y0).clamp(0, 4) as u32
+            // A separate chroma tree inherits an already resolved mode.
+            IntraMode::from_baseline_idx(colocated_luma_mode(side_info, x0, y0).clamp(0, 4) as u32)
+                .unwrap_or(IntraMode::Dc)
         };
-        let m = IntraMode::from_baseline_idx(intra_idx).ok_or_else(|| {
-            Error::invalid(format!(
-                "evc decode: intra_pred_mode {intra_idx} out of Baseline range 0..=4"
-            ))
-        })?;
         // §8.4.3 with the inferred-0 intra_chroma_pred_mode:
         // IntraPredModeC = IntraPredModeY.
         (CuIntraMode::Baseline(m), CuIntraMode::Baseline(m))
@@ -7661,7 +7658,7 @@ fn decode_inter_intra_cu(
             let table = crate::cabac_init::MainCtxTable::IntraPredMode;
             let (t, off) = sel.ctx(table, 0);
             let intra_idx = eng.decode_u_regular(t, |bin_idx| off + (bin_idx as usize).min(1))?;
-            IntraMode::from_baseline_idx(intra_idx).ok_or_else(|| {
+            crate::intra::baseline_mode(side_info, x0, y0, intra_idx).ok_or_else(|| {
                 Error::invalid(format!(
                     "evc inter decode: intra_pred_mode {intra_idx} out of range"
                 ))
@@ -8569,6 +8566,17 @@ mod tests {
         enc.finish()
     }
 
+    #[test]
+    fn unsplit_partial_quad_ctu_is_invalid() {
+        let mut enc = crate::cabac::CabacEncoder::new();
+        enc.encode_decision(41, 0, 0);
+        enc.encode_terminate(true);
+        let rbsp = enc.finish();
+        let walk = tile_walk_inputs(16, 32);
+        assert!(walk_baseline_idr_slice(&rbsp, walk).is_err());
+        assert!(decode_baseline_idr_slice(&rbsp, walk, tile_decode_inputs()).is_err());
+    }
+
     fn tile_walk_inputs(pic_width: u32, pic_height: u32) -> SliceWalkInputs {
         SliceWalkInputs {
             pic_width,
@@ -8604,8 +8612,8 @@ mod tests {
     /// reconstructed samples.
     #[test]
     fn round416_two_tile_idr_decode_stitches_standalone_tiles() {
-        let subset_a = encode_dc_ctu_subset(149); // level 150 → bright shift
-        let subset_b = encode_dc_ctu_subset(49); // level 50 → small shift
+        let subset_a = encode_dc_ctu_subset(11); // level 12 → bright shift
+        let subset_b = encode_dc_ctu_subset(3); // level 4 → small shift
         let mut rbsp = subset_a.clone();
         rbsp.extend_from_slice(&subset_b);
         let ranges = [0..subset_a.len(), subset_a.len()..rbsp.len()];
@@ -9438,6 +9446,7 @@ mod tests {
             chroma_format_idc: 1,
         };
         let mut enc = CabacEncoder::new();
+        enc.encode_decision(41, 1, 1); // split the 32×32 CTU at the picture edge
         enc.encode_decision(47, 0, 0); // cu_skip_flag = 0
         enc.encode_decision(61, 0, 0); // pred_mode_flag = 0 (MODE_INTER)
         enc.encode_decision(68, 0, 1); // direct_mode_flag = 1
@@ -9632,6 +9641,7 @@ mod tests {
         };
         // Arm 1: quiet chroma → cbf_luma inferred 1, no bin.
         let mut enc = CabacEncoder::new();
+        enc.encode_decision(41, 1, 1); // split the 32×32 CTU at the picture edge
         enc.encode_decision(47, 1, 0); // cu_skip_flag = 0
         enc.encode_decision(61, 1, 0); // pred_mode_flag = 0
         enc.encode_decision(70, 1, 1); // merge_mode_flag = 1
@@ -9674,6 +9684,7 @@ mod tests {
         // P slice, cm_init == 0: single-ctx elements at 1, merge_idx at
         // 5, chroma run/level at 6/7, chroma coeff_last at 3.
         let mut enc = CabacEncoder::new();
+        enc.encode_decision(41, 1, 1); // split the 32×32 CTU at the picture edge
         enc.encode_decision(47, 1, 0); // cu_skip_flag = 0
         enc.encode_decision(61, 1, 0); // pred_mode_flag = 0
         enc.encode_decision(70, 1, 1); // merge_mode_flag = 1
@@ -9756,6 +9767,7 @@ mod tests {
         // terminate(true)
         // B slice, cm_init == 0: skip at ctxIdx 1, mvp at 3 + Min(b, 2).
         let mut enc = CabacEncoder::new();
+        enc.encode_decision(41, 1, 1); // split the 32×32 CTU at the picture edge
         enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
             enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 prefix
@@ -9884,6 +9896,9 @@ mod tests {
     fn idr_decode_with_residual_dc_only() {
         use crate::cabac::CabacEncoder;
         let mut enc = CabacEncoder::new();
+        for _ in 0..3 {
+            enc.encode_decision(41, 0, 1);
+        } // coded edge splits
         // 4×4 picture → no split (log2 = 2 == min). One SINGLE_TREE CU:
         //   intra_pred_mode = 0 (1 bin "0")
         //   cbf_cb = 0, cbf_cr = 0, cbf_luma = 1 (§7.3.8.5 order)
@@ -9951,6 +9966,9 @@ mod tests {
     fn round404_ats_intra_idr_decode_uses_dst7_dct8_kernels() {
         use crate::cabac::CabacEncoder;
         let mut enc = CabacEncoder::new();
+        for _ in 0..3 {
+            enc.encode_decision(41, 0, 1);
+        } // coded edge splits
         // One SINGLE_TREE CU (sps_eipd_flag = 0, sps_cm_init_flag = 0):
         enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
         enc.encode_decision(76, 0, 0); // cbf_cb = 0
@@ -10063,6 +10081,9 @@ mod tests {
         // Baseline reference: no ATS syntax at all (sps_ats_flag off).
         let build = |ats_on: bool| {
             let mut enc = CabacEncoder::new();
+            for _ in 0..3 {
+                enc.encode_decision(41, 0, 1);
+            } // coded edge splits
             enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
             enc.encode_decision(76, 0, 0); // cbf_cb = 0
             enc.encode_decision(77, 0, 0); // cbf_cr = 0
@@ -10139,6 +10160,9 @@ mod tests {
             chroma_format_idc: 1,
         };
         let mut enc = CabacEncoder::new();
+        for _ in 0..3 {
+            enc.encode_decision(41, 1, 1);
+        } // coded edge splits
         // Single 4x4 leaf — log2 == min == 2 → no split.
         // Round 431: residual rides a NON-skip explicit CU (§7.3.8.4 —
         // a skip CU carries no residual syntax):
@@ -10247,6 +10271,9 @@ mod tests {
             chroma_format_idc: 1,
         };
         let mut enc = CabacEncoder::new();
+        for _ in 0..2 {
+            enc.encode_decision(41, 1, 1);
+        } // coded edge splits
         // 8×8 leaf (log2 == 3). Round 431: residual-carrying CUs are
         // non-skip — Baseline explicit body with the temporal-slot MVP
         // and zero MVD (same zero-MV prediction the old skip shape had).
@@ -10346,6 +10373,7 @@ mod tests {
             chroma_format_idc: 1,
         };
         let mut enc = CabacEncoder::new();
+        enc.encode_decision(41, 1, 1); // split the 32×32 CTU at the picture edge
         enc.encode_decision(47, 1, 0); // cu_skip_flag = 0 (round 431: skip = no residual)
         enc.encode_decision(61, 1, 0); // pred_mode_flag = 0 (MODE_INTER)
         for b in 0..3usize {
@@ -10999,12 +11027,18 @@ mod tests {
             enc.encode_decision(77, 0, 0); // cbf_cr = 0
             enc.encode_decision(75, 0, cbf); // cbf_luma
             if cbf != 0 {
-                enc.encode_decision(84, 0, 0); // coeff_zero_run = 0
+                // Use a small high-frequency coefficient so the HTDF
+                // threshold acts on the reconstructed texture.
+                enc.encode_decision(84, 0, 1);
+                for _ in 1..24 {
+                    enc.encode_decision(84, 1, 1);
+                }
+                enc.encode_decision(84, 1, 0);
                 enc.encode_decision(85, 0, 1); // coeff_abs_level_minus1 bin 0
-                for _ in 1..39 {
+                for _ in 1..3 {
                     enc.encode_decision(85, 1, 1);
                 }
-                enc.encode_decision(85, 1, 0); // U terminator → level 40
+                enc.encode_decision(85, 1, 0); // U terminator → level 4
                 enc.encode_bypass(0); // sign = +
                 enc.encode_decision(86, 0, 1); // coeff_last_flag = 1
             }
@@ -11116,6 +11150,7 @@ mod tests {
         // merge-family CU is quiet).
         let encode = |cbf: u8| -> Vec<u8> {
             let mut enc = CabacEncoder::new();
+            enc.encode_decision(41, 1, 1); // split the 32×32 CTU at the picture edge
             // P slice, cm_init == 0: single-ctx elements at ctxIdx 1,
             // merge_idx at 5 + binIdx, luma run/level at 4/5, luma
             // coeff_last at 2 (Table 39 initType-1 offsets).
@@ -11126,12 +11161,18 @@ mod tests {
                 enc.encode_decision(49, 5, 0); // merge_idx = 0 → zero-MV
                 enc.encode_decision(76, 1, 0); // cbf_cb = 0
                 enc.encode_decision(77, 1, 0); // cbf_cr = 0 → cbf_luma inferred 1
-                enc.encode_decision(84, 4, 0); // coeff_zero_run = 0
+                // Use a small high-frequency coefficient so the HTDF
+                // threshold acts on the reconstructed texture.
+                enc.encode_decision(84, 4, 1);
+                for _ in 1..24 {
+                    enc.encode_decision(84, 5, 1);
+                }
+                enc.encode_decision(84, 5, 0);
                 enc.encode_decision(85, 4, 1); // coeff_abs_level_minus1 bin 0
-                for _ in 1..39 {
+                for _ in 1..3 {
                     enc.encode_decision(85, 5, 1);
                 }
-                enc.encode_decision(85, 5, 0); // U terminator → level 40
+                enc.encode_decision(85, 5, 0); // U terminator → level 4
                 enc.encode_bypass(0); // sign = +
                 enc.encode_decision(86, 2, 1); // coeff_last_flag = 1
             } else {
@@ -11500,6 +11541,7 @@ mod tests {
             chroma_format_idc: 1,
         };
         let mut enc = CabacEncoder::new();
+        enc.encode_decision(41, 1, 1); // split the 32×32 CTU at the picture edge
         // 16×16 leaf at log2 = 4 == min → no split. cu_skip uses
         // ref_idx 0 implicitly, so no ref_idx bin is emitted.
         // P slice, cm_init == 0: skip at ctxIdx 1, mvp at 3 + Min(b, 2).
@@ -11701,6 +11743,9 @@ mod tests {
     fn round90_idr_decode_without_ibc_flag_consumes_no_ibc_bins() {
         use crate::cabac::CabacEncoder;
         let mut enc = CabacEncoder::new();
+        for _ in 0..3 {
+            enc.encode_decision(41, 0, 1);
+        } // coded edge splits
         // Single 4×4 CU. Luma tree: intra_pred_mode = 0, cbf_luma = 0.
         // No IBC since sps_ibc_flag = 0.
         enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
@@ -11743,6 +11788,9 @@ mod tests {
     fn round90_idr_decode_skips_ibc_flag_when_cu_exceeds_cand_size() {
         use crate::cabac::CabacEncoder;
         let mut enc = CabacEncoder::new();
+        for _ in 0..3 {
+            enc.encode_decision(41, 0, 1);
+        } // coded edge splits
         // Single 4×4 CU. With log2_max_ibc_cand_size = 1 (= 2-sample
         // limit), a 4×4 CU is too large for IBC; the walker must
         // suppress `ibc_flag` and read intra_pred_mode directly.
@@ -13098,8 +13146,7 @@ mod tests {
             chroma_format_idc: 1,
         };
         let mut enc = CabacEncoder::new();
-        // 16×16 picture under a 32-CTU: the walker force-splits without
-        // a bin, leaving one 16×16 CU (min_cb 4 stops recursion).
+        enc.encode_decision(41, 1, 1); // split the 32×32 CTU at the picture edge
         enc.encode_decision(47, 0, 0); // cu_skip_flag = 0
         enc.encode_decision(61, 0, 0); // pred_mode_flag = 0 (inter)
         enc.encode_decision(70, 0, 0); // merge_mode_flag = 0 → explicit
@@ -15734,7 +15781,8 @@ mod tests {
             chroma_format_idc: 1,
         };
         let mut enc = CabacEncoder::new();
-        // 32×16 picture under a 32-CTU: the walker force-splits (no bin);
+        enc.encode_decision(41, 1, 1); // split the 32×32 CTU at the picture edge
+        // 32×16 picture under a 32-CTU: one split bin;
         // the two in-picture 16×16 children are leaves (min_cb 4).
         // --- CU0 (0, 0): explicit affine, 4-param, MVDs (4,0) / (8,0).
         enc.encode_decision(47, 1, 0); // cu_skip_flag = 0
@@ -16118,7 +16166,8 @@ mod tests {
         // residual-carrying row 15 above it (INTRA_VER would copy it).
         enc.encode_decision(42, 0, 0);
         enc.encode_decision(62, 0, 1); // intra_pred_mode ...
-        enc.encode_decision(62, 1, 0); //   = 1 (INTRA_HOR)
+        enc.encode_decision(62, 1, 1); // rank 2 for HOR with DC above
+        enc.encode_decision(62, 1, 0);
         enc.encode_decision(76, 0, 0); // cbf_cb = 0
         enc.encode_decision(77, 0, 0); // cbf_cr = 0
         enc.encode_decision(75, 0, 0); // cbf_luma = 0
@@ -16338,6 +16387,9 @@ mod tests {
     fn round391_idr_decode_10bit_dc_residual() {
         use crate::cabac::CabacEncoder;
         let mut enc = CabacEncoder::new();
+        for _ in 0..3 {
+            enc.encode_decision(41, 0, 1);
+        } // coded edge splits
         enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
         enc.encode_decision(76, 0, 0); // cbf_cb = 0
         enc.encode_decision(77, 0, 0); // cbf_cr = 0
@@ -16404,6 +16456,9 @@ mod tests {
         };
         // P slice, cm_init == 0: skip at ctxIdx 1, mvp at 3 + Min(b, 2).
         let mut enc = CabacEncoder::new();
+        for _ in 0..3 {
+            enc.encode_decision(41, 1, 1);
+        } // coded edge splits
         enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         enc.encode_decision(48, 3, 0); // mvp_idx_l0 = 0
         // round 431: skip CU — no residual syntax (§7.3.8.4).
@@ -16465,9 +16520,11 @@ mod tests {
         enc.encode_decision(85, 1, 0); // U terminator → level 20
         enc.encode_bypass(0); // sign = +
         enc.encode_decision(86, 0, 1); // coeff_last_flag = 1
-        // TL, BR, BL: plain DC leaves.
-        for _ in 0..3 {
-            enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+        // TL uses DC. Both bottom leaves use HOR (rank 2 with
+        // DC above and no decoded left neighbour) so the top-right
+        // residual cannot propagate into the bottom half.
+        for rank in [0, 2, 2] {
+            enc.encode_u_regular_capped(rank, 4, 62, |bin| (bin as usize).min(1));
             enc.encode_decision(76, 0, 0); // cbf_cb = 0
             enc.encode_decision(77, 0, 0); // cbf_cr = 0
             enc.encode_decision(75, 0, 0); // cbf_luma = 0
@@ -17731,18 +17788,18 @@ mod tests {
         let encode = || {
             let mut enc = CabacEncoder::new();
             enc.encode_decision(41, 0, 1); // split_cu_flag = 1 → 4× 16×16
-            // CU (0,0): DC + strong residual (level 60 at qp 40).
+            // CU (0,0): DC + residual (level 4 at qp 40).
             enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
             enc.encode_decision(76, 0, 0); // cbf_cb = 0
             enc.encode_decision(77, 0, 0); // cbf_cr = 0
             enc.encode_decision(75, 0, 1); // cbf_luma = 1
             enc.encode_decision(84, 0, 0); // coeff_zero_run = 0
             enc.encode_decision(85, 0, 1); // level bin 0
-            for _ in 1..59 {
+            for _ in 1..3 {
                 enc.encode_decision(85, 1, 1);
             }
             enc.encode_decision(85, 1, 0);
-            enc.encode_bypass(0); // +60
+            enc.encode_bypass(0); // +4
             enc.encode_decision(86, 0, 1); // coeff_last_flag
             // CU (16,0): INTRA_VER (copies the unavailable-top 128
             // column, keeping a sharp step against the shifted CU 1).
@@ -17812,8 +17869,10 @@ mod tests {
     fn build_ibc_cbf_all_stream(tail: impl Fn(&mut crate::cabac::CabacEncoder)) -> Vec<u8> {
         use crate::cabac::CabacEncoder;
         let mut enc = CabacEncoder::new();
-        // CU 0 (4×4 leaf reached through implicit boundary splits — no
-        // split_cu_flag bins anywhere on an 8×4 picture under CTB 32).
+        for _ in 0..3 {
+            enc.encode_decision(41, 0, 1);
+        } // coded edge splits
+        // CU 0 is the first 4×4 leaf in the 8×4 picture.
         enc.encode_decision(66, 0, 0); // ibc_flag = 0 (MODE_INTRA)
         enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
         enc.encode_decision(76, 0, 1); // cbf_cb = 1
@@ -17876,7 +17935,7 @@ mod tests {
             enc.encode_decision(74, 0, 0); // cbf_all = 0
         });
         let decode = SliceDecodeInputs {
-            slice_qp: 40,
+            slice_qp: 10, // keep copied residuals below clipping
             sps_ibc_flag: true,
             log2_max_ibc_cand_size: 5,
             ..Default::default()
@@ -17921,6 +17980,8 @@ mod tests {
         );
         // The stats-only walker consumes the identical bin stream.
         let walk_stats = walk_baseline_idr_slice(&rbsp, ibc_cbf_all_walk()).unwrap();
+        assert_eq!(stats.split_cu_flag_bins, 3);
+        assert_eq!(walk_stats.split_cu_flag_bins, 3);
         assert_eq!(walk_stats.cbf_all_bins, 1);
         assert_eq!(walk_stats.cbf_luma_bins, 1);
         assert_eq!(walk_stats.cbf_chroma_bins, 2);
@@ -17951,7 +18012,7 @@ mod tests {
             enc.encode_decision(86, 1, 1); // coeff_last_flag = 1
         });
         let decode = SliceDecodeInputs {
-            slice_qp: 40,
+            slice_qp: 10, // keep copied residuals below clipping
             sps_ibc_flag: true,
             log2_max_ibc_cand_size: 5,
             ..Default::default()
@@ -18004,7 +18065,10 @@ mod tests {
     fn round444_dm_chroma_ver_copies_top_chroma_row() {
         use crate::cabac::CabacEncoder;
         let mut enc = CabacEncoder::new();
-        // CU 0 at (0,0) (implicit boundary splits only): DC luma, Cb AC.
+        for _ in 0..3 {
+            enc.encode_decision(41, 0, 1);
+        } // coded edge splits
+        // CU 0 at (0,0): DC luma, Cb AC.
         enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
         enc.encode_decision(76, 0, 1); // cbf_cb = 1
         enc.encode_decision(77, 0, 0); // cbf_cr = 0
@@ -18019,9 +18083,9 @@ mod tests {
         enc.encode_decision(85, 3, 0); // U terminator → level 40
         enc.encode_bypass(0); // sign +
         enc.encode_decision(86, 1, 1); // coeff_last_flag = 1
-        // CU 1 at (0,4): INTRA_VER (U "110"), no residual.
+        // CU 1 at (0,4): INTRA_VER (rank 1 with DC above), no residual.
         enc.encode_decision(62, 0, 1); // intra_pred_mode ...
-        enc.encode_decision(62, 1, 1); //   = 2 (INTRA_VER)
+
         enc.encode_decision(62, 1, 0); //   U terminator
         enc.encode_decision(76, 0, 0); // cbf_cb = 0
         enc.encode_decision(77, 0, 0); // cbf_cr = 0
@@ -18039,7 +18103,7 @@ mod tests {
             ..Default::default()
         };
         let decode = SliceDecodeInputs {
-            slice_qp: 40,
+            slice_qp: 10, // keep copied residuals below clipping
             ..Default::default()
         };
         let (pic, stats) = decode_baseline_idr_slice(&rbsp, walk, decode).unwrap();

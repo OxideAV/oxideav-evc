@@ -2474,7 +2474,10 @@ fn emit_intra_head<S: BinSink>(
     let (t, i) = pred_mode_flag_ctx(ctx, sel, grid, x0, y0, log2_w, log2_h);
     enc.encode_decision(t, i, 1); // pred_mode_flag = 1 (MODE_INTRA)
     match intra {
-        IntraSel::Baseline(mode_idx) => emit_intra_pred_mode(enc, sel, mode_idx),
+        IntraSel::Baseline(mode_idx) => {
+            let ranks = crate::intra::baseline_ranks(grid, x0, y0);
+            emit_intra_pred_mode(enc, sel, ranks[mode_idx]);
+        }
         IntraSel::Eipd { mode_y, .. } => {
             let lists = intra_enc::mode_lists(grid, ctx.pic_w, ctx.pic_h, x0, y0, log2_w);
             intra_enc::emit_luma_selector(enc, sel, intra_enc::selector_for(&lists, mode_y));
@@ -3045,7 +3048,7 @@ mod tests {
     #[test]
     fn p_gop_qcif_characterization() {
         let (w, h) = (176u32, 144u32);
-        let qp = 30;
+        let qp = 6; // same quantizer step after coefficient normalization
         let pixels = (w * h) as f64;
         let f0 = synth_moving(w, h, 0, 8);
         let (idr_payload, mut refr, _s) =

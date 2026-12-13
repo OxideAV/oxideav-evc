@@ -4,8 +4,7 @@
 //! prefix (`resolve_split_unit`) under both SPS shapes —
 //!
 //! * `sps_btt_flag == 0` — the quad tree: one `split_cu_flag` per
-//!   recursable in-picture block, implicit quad splits at the picture
-//!   edges (the round-429 shape, unchanged bin for bin);
+//!   recursable block, including those crossing the picture edges;
 //! * `sps_btt_flag == 1` — the binary / ternary tree: the
 //!   `btt_split_flag` / `btt_split_dir` / `btt_split_type` group
 //!   (Tables 42-44, the §9.3.4.2.5 eq. 1439/1440 `numSmaller` ctxInc
@@ -130,7 +129,7 @@ impl TreeGeometry {
 /// How a non-leaf `split_unit()` splits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitKind {
-    /// `split_cu_flag == 1` (or the implicit boundary quad split) —
+    /// `split_cu_flag == 1` —
     /// `sps_btt_flag == 0` only.
     Quad,
     /// A `sps_btt_flag == 1` shape (signalled, or the implicit boundary
@@ -228,12 +227,10 @@ fn children_of(
         .collect()
 }
 
-/// §7.3.8.3 — the implicit split of a block straddling the picture
-/// boundary (no bins): the quad split under `sps_btt_flag == 0`, the
-/// §7.4.8.3 boundary binary split toward the in-picture side under
-/// `== 1`. `None` when the block lies inside the picture (or is a 4×4
-/// leaf that cannot recurse).
-fn implicit_split(geom: &TreeGeometry, x0: u32, y0: u32, lw: u32, lh: u32) -> Option<SplitKind> {
+/// §7.3.8.3 — split a block straddling a picture boundary. The
+/// encoder always subdivides such a quad block and writes the bin.
+/// Only BTT implies a split without sending a split decision.
+fn boundary_split(geom: &TreeGeometry, x0: u32, y0: u32, lw: u32, lh: u32) -> Option<SplitKind> {
     if geom.within(x0, y0, lw, lh) {
         return None;
     }
@@ -256,7 +253,7 @@ fn implicit_split(geom: &TreeGeometry, x0: u32, y0: u32, lw: u32, lh: u32) -> Op
 /// all (a `split_cu_flag`, or — when `allowSplit*` permits anything —
 /// a `btt_split_flag`).
 fn decision_present(geom: &TreeGeometry, x0: u32, y0: u32, lw: u32, lh: u32) -> bool {
-    if !geom.within(x0, y0, lw, lh) || (lw <= 2 && lh <= 2) {
+    if (geom.btt.is_some() && !geom.within(x0, y0, lw, lh)) || (lw <= 2 && lh <= 2) {
         return false;
     }
     match &geom.btt {
@@ -282,8 +279,8 @@ pub fn emit_split_syntax<S: BinSink>(
     kind: Option<SplitKind>,
     stats: &mut TreeStats,
 ) {
-    if !geom.within(x0, y0, lw, lh) || (lw <= 2 && lh <= 2) {
-        // Implicit boundary split / 4×4 leaf: nothing signalled.
+    if (geom.btt.is_some() && !geom.within(x0, y0, lw, lh)) || (lw <= 2 && lh <= 2) {
+        // BTT boundary split / 4×4 leaf: nothing signalled.
         return;
     }
     match &geom.btt {
@@ -427,9 +424,11 @@ fn search_quad<C: TreeCoder>(
     lh: u32,
 ) -> Result<(TreeNode<C::Leaf>, f64)> {
     let geom = *c.geometry();
-    if let Some(kind) = implicit_split(&geom, x0, y0, lw, lh) {
+    if let Some(kind) = boundary_split(&geom, x0, y0, lw, lh) {
+        // The geometry forces this choice but the CABAC context still adapts.
+        let bits = commit_split_bins(c, model, x0, y0, lw, lh, Some(kind));
         let (children, cost) = search_children(c, model, x0, y0, lw, lh, kind, Depth::Full)?;
-        return Ok((TreeNode::Split(kind, children), cost));
+        return Ok((TreeNode::Split(kind, children), cost + c.lambda() * bits));
     }
     if !decision_present(&geom, x0, y0, lw, lh) {
         let (leaf, cost) = c.decide_leaf(model, x0, y0, lw, lh)?;
@@ -518,7 +517,7 @@ fn search_btt<C: TreeCoder>(
     depth: Depth,
 ) -> Result<(TreeNode<C::Leaf>, f64)> {
     let geom = *c.geometry();
-    if let Some(kind) = implicit_split(&geom, x0, y0, lw, lh) {
+    if let Some(kind) = boundary_split(&geom, x0, y0, lw, lh) {
         let (children, cost) = search_children(c, model, x0, y0, lw, lh, kind, depth)?;
         return Ok((TreeNode::Split(kind, children), cost));
     }
@@ -808,17 +807,19 @@ mod tests {
         // vertically toward the picture.
         let geom = TreeGeometry::encoder(96, 64, true);
         assert_eq!(
-            implicit_split(&geom, 64, 0, 6, 6),
+            boundary_split(&geom, 64, 0, 6, 6),
             Some(SplitKind::Btt(SplitMode::SplitBtVer))
         );
         assert_eq!(
             children_of(&geom, 64, 0, 6, 6, SplitKind::Btt(SplitMode::SplitBtVer)).len(),
             1
         );
-        assert!(implicit_split(&geom, 0, 0, 6, 6).is_none());
-        // Quad shape: the same CTU splits implicitly into the in-picture quadrants.
+        assert!(boundary_split(&geom, 0, 0, 6, 6).is_none());
+        assert!(!decision_present(&geom, 64, 0, 6, 6));
+        // Quad shape: the same CTU explicitly codes the split flag.
         let geom = TreeGeometry::encoder(96, 64, false);
-        assert_eq!(implicit_split(&geom, 64, 0, 6, 6), Some(SplitKind::Quad));
+        assert!(decision_present(&geom, 64, 0, 6, 6));
+        assert_eq!(boundary_split(&geom, 64, 0, 6, 6), Some(SplitKind::Quad));
         assert_eq!(children_of(&geom, 64, 0, 6, 6, SplitKind::Quad).len(), 2);
     }
 }

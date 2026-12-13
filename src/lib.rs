@@ -2185,7 +2185,8 @@ mod tests {
         // leaves; the first CU carries a luma DC level of +30, the rest
         // are residual-free.
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(41, 0, 1); // split_cu_flag = 1
+        enc.encode_decision(41, 0, 1); // 64×64 edge CTU → one 32×32 child
+        enc.encode_decision(41, 0, 1); // 32×32 → four 16×16 leaves
         for leaf_idx in 0..4 {
             enc.encode_decision(41, 0, 0); // child split_cu_flag = 0
             enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
@@ -2211,15 +2212,12 @@ mod tests {
         let (pic, stats) = decode_idr_slice(&sps, &pps, &slice_rbsp).unwrap();
         assert_eq!(pic.bit_depth, 10);
         assert_eq!(stats.coeff_runs, 1);
-        // First 16x16 leaf: DC 512 + non-negative residual (position-
-        // dependent magnitudes under the literal eq. 1062 basis; the
-        // smallest round to zero) — at least one sample must exceed the
-        // 8-bit-impossible 512 and none may drop below it.
+        // A DC coefficient adds the same positive offset over the first leaf.
         assert!(
             (0..16).any(|j| (0..16).any(|i| pic.y[j * 32 + i] > 512)),
             "10-bit residual leaf must lift samples above the mid-level"
         );
-        assert!((0..16).all(|j| (0..16).all(|i| pic.y[j * 32 + i] >= 512)));
+        assert!((0..16).all(|j| (0..16).all(|i| pic.y[j * 32 + i] == pic.y[0])));
         // The residual-free leaves DC-predict from their causal
         // neighbours (which include the first leaf's lifted samples at
         // the eq. 1050 Qp′Y = QpY + 12 scale), so they sit at or above
@@ -2287,8 +2285,8 @@ mod tests {
         let pps_rbsp = build_two_tile_pps_rbsp();
 
         // --- IDR slice: both tiles, distinct DC levels per tile. ---
-        let subset_a = encode_tile_ctu_subset(149);
-        let subset_b = encode_tile_ctu_subset(49);
+        let subset_a = encode_tile_ctu_subset(11);
+        let subset_b = encode_tile_ctu_subset(3);
         let mut idr_hdr = BitEmitter::new();
         idr_hdr.ue(0); // slice_pps_id
         idr_hdr.u(1, 0); // single_tile_in_slice_flag = 0
@@ -2506,7 +2504,8 @@ mod tests {
         let mut idr_rbsp = hdr.into_bytes();
         // One 32x32 CTU: quad split into four residual-free DC leaves.
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(41, 0, 1); // split_cu_flag = 1
+        enc.encode_decision(41, 0, 1); // 64×64 edge CTU → one 32×32 child
+        enc.encode_decision(41, 0, 1); // 32×32 → four 16×16 leaves
         for _ in 0..4 {
             enc.encode_decision(41, 0, 0); // child split = 0
             enc.encode_decision(62, 0, 0); // intra_pred_mode = 0

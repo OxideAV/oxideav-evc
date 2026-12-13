@@ -20,8 +20,8 @@
 //! so the emit is byte-exact under re-decode:
 //!
 //! * per CTU — `split_unit()` quad recursion (§7.3.8.3, `sps_btt_flag
-//!   == 0` shape): `split_cu_flag` on recursable in-picture blocks,
-//!   implicit splits at picture edges, each leaf one SINGLE_TREE
+//!   == 0` shape): `split_cu_flag` on recursable blocks including
+//!   those crossing picture edges, each leaf one SINGLE_TREE
 //!   `coding_unit()` (§7.3.8.3 lines 2788-2795 — the in-leaf INTRA_IBC
 //!   reassignment binds only the CU-internal presence gates, so no
 //!   per-leaf chroma partner CU exists);
@@ -898,6 +898,7 @@ fn decide_leaf_at(
         let refs = ctx.recon.fetch_intra_refs(x0, y0, w, h, 0);
         let mut best: Option<BaselineLumaCand> = None;
         let mut best_cost = f64::INFINITY;
+        let ranks = crate::intra::baseline_ranks(&ctx.side_info, x0, y0);
         for (mode_idx, &mode) in MODES.iter().enumerate() {
             let rdoq = RdoqInputs::new(model, ctx.lambda, sel, 0, MainCtxTable::CbfLuma);
             let (levels, cbf, res, dist) = quantize_block(
@@ -912,7 +913,7 @@ fn decide_leaf_at(
                 Some(&rdoq),
                 spec,
             )?;
-            let mode_bits = model.measure(|m| emit_intra_pred_mode(m, sel, mode_idx));
+            let mode_bits = model.measure(|m| emit_intra_pred_mode(m, sel, ranks[mode_idx]));
             let bits = mode_bits
                 + luma_tail_bits(
                     model,
@@ -1226,22 +1227,12 @@ pub(crate) fn quantize_residual(
 /// `TransCoeffLevel` unit at `Qp′Y` (eq. 1043),
 ///
 /// ```text
-/// Δ = levelScale[ Qp′ % 6 ] · 2^( Qp′ / 6 ) / 2^10
+/// Δ = levelScale[ Qp′ % 6 ] · 2^( Qp′ / 6 ) / 64
 /// ```
 ///
-/// — eq. 1059's `levelScale << ( qP / 6 ) >> bdShift` (eq. 1056:
-/// `BitDepth + Log2( nTbS ) − 5`) carried through the eq. 1062 kernels
-/// (row norm² `nTbS · 64²`) and the eq. 1053/1055 `( 20 − BitDepth ) +
-/// 7` renormalisation: the bit-depth and size terms cancel, leaving the
-/// step above for every TB shape (rectangular shapes via `rectNorm`,
-/// eq. 1058, to within its 181/128 rounding). At 8 bits, Qp′ 32 gives
-/// Δ ≈ 1.6 and Qp′ 51 ≈ 14 — this chain's QP scale is 24 finer than
-/// the classic `2^(( QP − 4 ) / 6)` step, which is why the historical
-/// `0.57 · 2^(( qp − 12 ) / 3)` (right for that classic step) sat ~256×
-/// too high here and drove every inter picture into the skip ladder.
-/// `RD_LAMBDA_SCALE` is the classic constant re-expressed in Δ²
-/// (`0.57 · 2^(( QP − 12 ) / 3) / Δ_classic( QP )²`, QP-independent), then
-/// tuned on the crate's corpus (see the CHANGELOG round-455 entry).
+/// This includes the §8.7.3 coefficient scale, transform normalization
+/// and final shifts. For rectangular blocks the 181/128 approximation
+/// introduces a small rounding difference.
 ///
 /// Evaluated without transcendental calls (`2^( Qp′ / 6 )` is an exact
 /// power of two here since Δ² only needs `2^( 2 · ⌊Qp′ / 6⌋ )`), so
@@ -1257,7 +1248,7 @@ pub(crate) fn rd_lambda(qp: i32, bit_depth: u32) -> f64 {
 /// *their* step.
 pub(crate) fn rd_lambda_at_qp_prime(qp_prime: i32) -> f64 {
     let ls = f64::from(crate::dequant::LEVEL_SCALE_BASELINE[qp_prime.rem_euclid(6) as usize]);
-    let step = ls * 2f64.powi(qp_prime.div_euclid(6)) / 1024.0;
+    let step = ls * 2f64.powi(qp_prime.div_euclid(6)) / 64.0;
     RD_LAMBDA_SCALE * step * step
 }
 
@@ -1443,7 +1434,10 @@ fn emit_leaf<S: BinSink>(
     qp_delta: Option<i32>,
 ) {
     match plan.intra {
-        IntraSel::Baseline(mode_idx) => emit_intra_pred_mode(enc, sel, mode_idx),
+        IntraSel::Baseline(mode_idx) => {
+            let ranks = crate::intra::baseline_ranks(grid, x0, y0);
+            emit_intra_pred_mode(enc, sel, ranks[mode_idx]);
+        }
         IntraSel::Eipd { mode_y, chroma_raw } => {
             let lists = intra_enc::mode_lists(grid, pic_w, pic_h, x0, y0, log2_w);
             intra_enc::emit_luma_selector(enc, sel, intra_enc::selector_for(&lists, mode_y));
@@ -1708,7 +1702,7 @@ mod tests {
     /// must (a) consume every bin cleanly and (b) reconstruct
     /// byte-exactly the encoder's recon, across a size × QP ×
     /// `sps_cm_init_flag` matrix that covers CTU-aligned, sub-CTU and
-    /// implicit-boundary-split shapes on both entropy shapes.
+    /// picture-edge splits on both entropy shapes.
     #[test]
     fn round_trip_recon_exact_size_qp_matrix() {
         for &cm_init in &[false, true] {
@@ -2055,7 +2049,14 @@ mod tests {
     #[test]
     fn cm_init_shrinks_payload_at_every_qp() {
         let (w, h) = (128u32, 96u32);
-        let src = synth_picture(w, h, 0xFEED_BEEF);
+        let mut src = synth_picture(w, h, 0xFEED_BEEF);
+        // Keep a textured region active even at QP 51. With the corrected
+        // coefficient scale, a smooth scene mostly sends skip/zero bins.
+        let mut seed = 0x3a4b_19dcu32;
+        for v in src.y.iter_mut().skip((w * h / 2) as usize) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (seed >> 24) as u16;
+        }
         for &qp in &[4i32, 16, 28, 40, 51] {
             let (p0, _, _) = encode_idr_slice_data_opts(&src, qp, false, false).unwrap();
             let (p1, _, _) = encode_idr_slice_data_opts(&src, qp, false, true).unwrap();
