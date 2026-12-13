@@ -25,7 +25,7 @@
 //!    no rescale; intermediate values pass straight through (eq. 1061).
 //! 3. **Horizontal pass** — invoke the 1-D transform on each row.
 //!
-//! The 1-D transform is `y[i] = Σ transMatrix[i][j] · x[j]` (eq. 1062).
+//! The 1-D inverse sums frequency rows at each sample position (eq. 1062).
 //! The transform matrices are the well-known integer DCT-II tables from
 //! the HEVC family (§8.7.4.3 eq. 1063–1070 here).
 
@@ -195,8 +195,10 @@ pub(crate) fn trans_matrix_typed(n_tb_s: usize, tr_type: u32) -> Result<&'static
     }
 }
 
-/// 1-D transform: `y[i] = Σ_j transMatrix[i][j] * x[j]` (§8.7.4.2 eq.
-/// 1062). `mat` is row-major `n_tb_s × n_tb_s`.
+/// Each matrix row holds the spatial basis of one frequency. In
+/// §8.7.4.2, i is the output sample index and j the input frequency.
+/// The printed matrices in §8.7.4.3 store j first. In particular a
+/// DCT-II DC coefficient must contribute equally to every sample.
 fn transform_1d(x: &[i32], y: &mut [i32], mat: &[i16], n_tb_s: usize) {
     debug_assert_eq!(x.len(), n_tb_s);
     debug_assert_eq!(y.len(), n_tb_s);
@@ -204,7 +206,7 @@ fn transform_1d(x: &[i32], y: &mut [i32], mat: &[i16], n_tb_s: usize) {
     for i in 0..n_tb_s {
         let mut acc: i64 = 0;
         for j in 0..n_tb_s {
-            acc += (mat[i * n_tb_s + j] as i64) * (x[j] as i64);
+            acc += (mat[j * n_tb_s + i] as i64) * (x[j] as i64);
         }
         y[i] = acc as i32;
     }
@@ -581,30 +583,22 @@ fn mat_64() -> &'static [i16] {
 mod tests {
     use super::*;
 
-    /// 4x4 inverse DCT applied to a single DC coefficient at (0,0).
-    /// The cascaded matrix multiply (no renorm) produces a basis-vector
-    /// outer product of the DCT-II first column with itself.
-    ///
-    /// Vertical pass on col 0 = [1,0,0,0] yields `mat_4_col[0] = [64, 84,
-    /// 64, 35]` placed in column 0 of the intermediate.
-    ///
-    /// Horizontal pass on row 0 = [64,0,0,0] yields `[4096, 5376, 4096,
-    /// 2240]` (i.e. 64 × first row of mat_4).
-    ///
-    /// In row-major flat storage:
-    ///   coeffs[0] = 64*64 = 4096 (row 0 col 0)
-    ///   coeffs[1] = 64*84 = 5376 (row 0 col 1)
-    ///   coeffs[4] = 84*64 = 5376 (row 1 col 0)
-    ///   coeffs[5] = 84*84 = 7056 (row 1 col 1)
     #[test]
     fn inverse_transform_dc_only_4x4() {
-        let mut coeffs = vec![0i32; 16];
+        let mut coeffs = [0; 16];
         coeffs[0] = 1;
         inverse_transform(&mut coeffs, 4, 4, false).unwrap();
-        assert_eq!(coeffs[0], 4096);
-        assert_eq!(coeffs[1], 5376);
-        assert_eq!(coeffs[4], 5376);
-        assert_eq!(coeffs[5], 7056);
+        assert_eq!(coeffs, [64 * 64; 16]);
+    }
+
+    #[test]
+    fn inverse_transform_first_horizontal_frequency() {
+        let mut coeffs = [0; 16];
+        coeffs[1] = 1;
+        inverse_transform(&mut coeffs, 4, 4, false).unwrap();
+        for row in coeffs.chunks_exact(4) {
+            assert_eq!(row, [84 * 64, 35 * 64, -35 * 64, -84 * 64]);
+        }
     }
 
     /// ATS trType 0/0 must reproduce the plain DCT-II inverse exactly
@@ -620,20 +614,16 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    /// DST-VII 4×4 single-DC. Both stages DST-VII (trType 1). Vertical pass
-    /// on col0 = [1,0,0,0] yields DST-VII column 0 = [29,74,84,55] into the
-    /// intermediate's column 0. Each row stage is `out[i] = DST7[i][0] *
-    /// e_row0_val`. coeffs[0] = 29*29, coeffs[1] = 74*29, coeffs[4] = 29*74,
-    /// coeffs[5] = 74*74.
+    /// The DC impulse selects row zero of the DST-VII kernel in both passes.
     #[test]
     fn ats_dst7_4x4_dc() {
-        let mut coeffs = vec![0i32; 16];
+        let mut coeffs = vec![0i32; 4 * 4];
         coeffs[0] = 1;
         inverse_transform_ats(&mut coeffs, 4, 4, 1, 1, false).unwrap();
         assert_eq!(coeffs[0], 29 * 29);
-        assert_eq!(coeffs[1], 74 * 29);
-        assert_eq!(coeffs[4], 29 * 74);
-        assert_eq!(coeffs[5], 74 * 74);
+        assert_eq!(coeffs[1], 55 * 29);
+        assert_eq!(coeffs[4], 29 * 55);
+        assert_eq!(coeffs[5], 55 * 55);
     }
 
     /// DCT-VIII 4×4 single-DC. Both stages DCT-VIII (trType 2), column 0 =
@@ -650,18 +640,14 @@ mod tests {
         assert_eq!(coeffs[5], 74 * 74);
     }
 
-    /// Mixed kernels: trTypeHor = DST-VII (1), trTypeVer = DCT-VIII (2).
-    /// Vertical (col) stage uses DCT-VIII → its column 0 is [84,74,55,29],
-    /// so e[row0] = 84. Horizontal (row) stage uses DST-VII →
-    /// `out[i] = DST7[i][0] * 84` with DST-VII column 0 = [29,74,84,55].
-    /// coeffs[0] = 84*29, coeffs[1] = 84*74, coeffs[4] = 74*29.
+    /// A horizontal DST-VII and vertical DCT-VIII must select different bases.
     #[test]
     fn ats_mixed_kernels_dc() {
         let mut coeffs = vec![0i32; 16];
         coeffs[0] = 1;
         inverse_transform_ats(&mut coeffs, 4, 4, 1, 2, false).unwrap();
         assert_eq!(coeffs[0], 84 * 29);
-        assert_eq!(coeffs[1], 84 * 74);
+        assert_eq!(coeffs[1], 84 * 55);
         assert_eq!(coeffs[4], 74 * 29);
     }
 
@@ -697,18 +683,16 @@ mod tests {
         }
     }
 
-    /// DST-VII 32×32 single-DC. Column 0 of [`DST7_32`] starts
-    /// [4,13,21,30,...]; e_row0 = 4. coeffs[0] = 4*4, coeffs[1] = 13*4,
-    /// coeffs[32] (row 1 col 0) = 4*13, coeffs[33] = 13*13.
+    /// The DC impulse selects row zero of the DST-VII kernel in both passes.
     #[test]
     fn ats_dst7_32x32_dc() {
         let mut coeffs = vec![0i32; 32 * 32];
         coeffs[0] = 1;
         inverse_transform_ats(&mut coeffs, 32, 32, 1, 1, false).unwrap();
         assert_eq!(coeffs[0], 4 * 4);
-        assert_eq!(coeffs[1], 13 * 4);
-        assert_eq!(coeffs[32], 4 * 13);
-        assert_eq!(coeffs[33], 13 * 13);
+        assert_eq!(coeffs[1], 9 * 4);
+        assert_eq!(coeffs[32], 4 * 9);
+        assert_eq!(coeffs[33], 9 * 9);
     }
 
     /// DCT-VIII 32×32 single-DC. Column 0 of [`DCT8_32`] starts
@@ -735,20 +719,16 @@ mod tests {
         }
     }
 
-    /// DST-VII 16×16 single-DC. Vertical DST-VII column 0 = the first
-    /// column of [`DST7_16`] = [8,25,41,55,67,77,84,88,89,87,81,73,62,
-    /// 48,33,17]; e_row0 = 8. Each row stage `out[i] = DST7_16[i][0]*8`.
-    /// coeffs[0] = 8*8, coeffs[1] = 25*8, coeffs[16] (row 1 col 0) =
-    /// 8*25, coeffs[17] = 25*25.
+    /// The DC impulse selects row zero of the DST-VII kernel in both passes.
     #[test]
     fn ats_dst7_16x16_dc() {
         let mut coeffs = vec![0i32; 16 * 16];
         coeffs[0] = 1;
         inverse_transform_ats(&mut coeffs, 16, 16, 1, 1, false).unwrap();
         assert_eq!(coeffs[0], 8 * 8);
-        assert_eq!(coeffs[1], 25 * 8);
-        assert_eq!(coeffs[16], 8 * 25);
-        assert_eq!(coeffs[17], 25 * 25);
+        assert_eq!(coeffs[1], 17 * 8);
+        assert_eq!(coeffs[16], 8 * 17);
+        assert_eq!(coeffs[17], 17 * 17);
     }
 
     /// DCT-VIII 16×16 single-DC. Column 0 of [`DCT8_16`] =
@@ -841,26 +821,14 @@ mod tests {
         assert!(coeffs.iter().all(|&v| v == 0));
     }
 
-    /// 64×64 DC-only at (0,0) → coeffs[y][x] = mat[x][0] * mat[y][0]
-    /// (cascaded matrix multiplication, no renorm — dequant adds the
-    /// bit-depth shift). Storage convention: `coeffs[y*64+x]` (row-major
-    /// with x as inner dimension).
     #[test]
     fn inverse_transform_dc_only_64x64() {
-        let mut coeffs = vec![0i32; 64 * 64];
-        coeffs[0] = 1; // (y=0, x=0)
+        let mut coeffs = vec![0; 64 * 64];
+        coeffs[0] = 1;
         inverse_transform(&mut coeffs, 64, 64, false).unwrap();
-        // After cascade: coeffs[y*64 + x] = mat_64[x][0] * mat_64[y][0].
-        // mat[0][0]=64, mat[1][0]=90, mat[63][0]=2.
-        assert_eq!(coeffs[0], 64 * 64); // (y=0, x=0)
-        assert_eq!(coeffs[1], 90 * 64); // (y=0, x=1) = AC1 first col times DC
-        assert_eq!(coeffs[63], 2 * 64); // (y=0, x=63)
-        assert_eq!(coeffs[64], 64 * 90); // (y=1, x=0)
-        assert_eq!(coeffs[63 * 64], 64 * 2); // (y=63, x=0)
-        assert_eq!(coeffs[63 * 64 + 63], 2 * 2); // (y=63, x=63)
+        assert_eq!(coeffs, vec![64 * 64; 64 * 64]);
     }
 
-    /// Unsupported size (3) — 64 is now supported.
     #[test]
     fn rejects_unsupported_size() {
         let mut coeffs = vec![0i32; 9];
