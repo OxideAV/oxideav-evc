@@ -13333,7 +13333,7 @@ mod tests {
         enc.encode_decision(55, 0, 1); // affine_flag = 1
         enc.encode_decision(57, 0, 0); // affine_mode_flag = 0 (4-param)
         enc.encode_decision(58, 0, 0); // affine_mvp_flag_l0 = 0
-        enc.encode_decision(59, 0, 0); // affine_mvd_flag_l0 = 0
+        enc.encode_decision(59, 0, 1); // all affine MVDs zero
         // round 431: explicit CU → cbf_all = 0 elides the TU.
         enc.encode_decision(74, 0, 0); // cbf_all = 0
         enc.encode_terminate(true);
@@ -16128,11 +16128,11 @@ mod tests {
         enc.encode_decision(55, 1, 1); // affine_flag = 1
         enc.encode_decision(57, 1, 0); // affine_mode_flag = 0 (4-param)
         enc.encode_decision(58, 1, 0); // affine_mvp_flag_l0 = 0
-        enc.encode_decision(59, 1, 1); // affine_mvd_flag_l0 = 1
+        enc.encode_decision(59, 1, 0); // affine MVDs present
         crate::cabac::encode_abs_mvd(&mut enc, 73, 1, 4); // v0 mvd_x abs = 4 (bin 0 regular)
         enc.encode_bypass(0); //            v0 mvd_x sign = +
         crate::cabac::encode_abs_mvd(&mut enc, 73, 1, 0); // v0 mvd_y abs = 0
-        crate::cabac::encode_abs_mvd(&mut enc, 73, 1, 8); // v1 mvd_x abs = 8
+        crate::cabac::encode_abs_mvd(&mut enc, 73, 1, 4); // v1 x difference = 8 − 4
         enc.encode_bypass(0); //            v1 mvd_x sign = +
         crate::cabac::encode_abs_mvd(&mut enc, 73, 1, 0); // v1 mvd_y abs = 0
         // round 431: explicit CU → cbf_all = 0 elides the TU.

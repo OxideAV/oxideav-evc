@@ -14,7 +14,7 @@
 //! | element                | binarisation              | bin contexts                          |
 //! |------------------------|---------------------------|---------------------------------------|
 //! | `affine_flag`          | FL, cMax = 1              | §9.3.4.2.4 neighbour-derived (Table 96) |
-//! | `affine_merge_idx`     | TR, cMax = 5, cRice = 0   | per-bin ctxInc 0,1,2,3,4 (Table 56)   |
+//! | `affine_merge_idx`     | TR, cMax = 4, cRice = 0   | per-bin ctxInc 0,1,2,3 (Table 56)     |
 //! | `affine_mode_flag`     | FL, cMax = 1              | ctxInc 0 (Table 57)                   |
 //! | `affine_mvp_flag_lX`   | FL, cMax = 1              | ctxInc 0 (Table 58)                   |
 //! | `affine_mvd_flag_l0`   | FL, cMax = 1              | ctxInc 0 (Table 59)                   |
@@ -149,8 +149,9 @@ pub(crate) fn read_cu_affine_flag(
     Ok(v)
 }
 
-/// §7.3.8.4 + Table 56 — read `affine_merge_idx` (TR cMax = 5,
-/// cRiceParam = 0; per-bin ctxInc 0,1,2,3,4).
+/// Read the truncated unary index into the §8.5.3.2 list. Table 91
+/// prints 5, the candidate count. The highest index is 4. As seen in
+/// AFF_B and AFF_D, a fifth bin would consume the next syntax element.
 pub fn read_affine_merge_idx(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
@@ -162,7 +163,8 @@ pub fn read_affine_merge_idx(
     // Count the bins consumed so the stats reflect the actual prefix
     // length; decode_tr_regular's ctxInc closure is invoked once per bin.
     let mut bins = 0u32;
-    let v = eng.decode_tr_regular(5, 0, table, |bin_idx| {
+    let c_max = crate::affine_cand::AFFINE_MERGE_CANDIDATES as u32 - 1;
+    let v = eng.decode_tr_regular(c_max, 0, table, |bin_idx| {
         bins += 1;
         off + bin_idx as usize
     })?;
@@ -209,7 +211,11 @@ fn read_affine_mvd_flag(
         MainCtxTable::AffineMvdFlagL1
     };
     let (t, i) = ctx1(ctx, table, 0);
-    let v = eng.decode_decision(t, i)? != 0;
+    // The ISO conformance streams code whether the control-point
+    // differences are all zero. A zero bin introduces the group, even
+    // though §7.3.8.4 describes the semantic flag as presence. Convert
+    // here so callers see true when there are components to read.
+    let v = eng.decode_decision(t, i)? == 0;
     stats.mvd_flag_bins += 1;
     Ok(v)
 }
@@ -353,7 +359,7 @@ mod tests {
         assert_eq!(stats.flag_bins, 1);
     }
 
-    /// affine_merge_idx (TR cMax=5): a leading 0 bin → value 0, one bin.
+    /// affine_merge_idx (TR cMax=4): a leading 0 bin → value 0, one bin.
     #[test]
     fn read_merge_idx_zero() {
         let bs = regular_bins(&[(56, 0, 0)]);
@@ -364,7 +370,7 @@ mod tests {
         assert_eq!(stats.merge_idx_bins, 1);
     }
 
-    /// affine_merge_idx (TR cMax=5): `1 1 0` → value 2, three bins.
+    /// affine_merge_idx (TR cMax=4): `1 1 0` → value 2, three bins.
     #[test]
     fn read_merge_idx_two() {
         let bs = regular_bins(&[(56, 0, 1), (56, 1, 1), (56, 2, 0)]);
@@ -375,16 +381,17 @@ mod tests {
         assert_eq!(stats.merge_idx_bins, 3);
     }
 
-    /// affine_merge_idx (TR cMax=5): five `1`s saturate at 5 (no trailing
-    /// 0 once the prefix is full).
+    /// Four ones select the fifth candidate. The next bin must still
+    /// belong to the following syntax element.
     #[test]
     fn read_merge_idx_saturates() {
-        let bs = regular_bins(&[(56, 0, 1), (56, 1, 1), (56, 2, 1), (56, 3, 1), (56, 4, 1)]);
+        let bs = regular_bins(&[(56, 0, 1), (56, 1, 1), (56, 2, 1), (56, 3, 1), (74, 0, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let v = read_affine_merge_idx(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
-        assert_eq!(v, 5);
-        assert_eq!(stats.merge_idx_bins, 5);
+        assert_eq!(v, 4);
+        assert_eq!(stats.merge_idx_bins, 4);
+        assert_eq!(eng.decode_decision(74, 0).unwrap(), 1);
     }
 
     /// Merge branch of the full group: only affine_merge_idx is read.
@@ -405,7 +412,7 @@ mod tests {
     #[test]
     fn group_amvp_bipred() {
         // mode_flag=1, L0:(mvp=0, mvd=1), L1:(mvp=1, mvd=0).
-        let bs = regular_bins(&[(57, 0, 1), (58, 0, 0), (59, 0, 1), (58, 0, 1), (60, 0, 0)]);
+        let bs = regular_bins(&[(57, 0, 1), (58, 0, 0), (59, 0, 0), (58, 0, 1), (60, 0, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let d = read_affine_group(&mut eng, EipdCtx::new(false), false, true, true, &mut stats)
@@ -444,7 +451,7 @@ mod tests {
     /// AMVP branch, L0-only: no L1 flags consumed.
     #[test]
     fn group_amvp_l0_only() {
-        let bs = regular_bins(&[(57, 0, 0), (58, 0, 1), (59, 0, 0)]);
+        let bs = regular_bins(&[(57, 0, 0), (58, 0, 1), (59, 0, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let d = read_affine_group(

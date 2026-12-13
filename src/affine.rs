@@ -16,7 +16,7 @@
 //!   `mvLX[ xSbIdx ][ ySbIdx ]` luma array (1/16-pel, eqs. 873-878) plus
 //!   the §8.5.2.6 chroma field `mvCLX` (eqs. 676/677).
 //! * §8.5.3.1 [`reconstruct_cp_mv`] — the AMVP-path control-point
-//!   reconstruction `cpMvLX = (mvpCpLX + mvdCpLX) wrapped to 18 bits`
+//!   reconstruction `cpMvLX = (mvpCpLX + mvdCpLX) wrapped to 16 bits`
 //!   (eqs. 688-691), and [`affine_center_mv`] — the §8.5.3 center MV
 //!   (eqs. 696-701) the §8.5.2.7 HMVP update consumes.
 //!

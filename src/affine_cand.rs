@@ -816,6 +816,9 @@ fn two_corner_const(
     })
 }
 
+/// Number of entries after §8.5.3.2 zero-candidate padding.
+pub(crate) const AFFINE_MERGE_CANDIDATES: usize = 5;
+
 /// §8.5.3.2 — assemble `affineMergeCandList` (≤ 5 entries).
 ///
 /// Steps:
@@ -842,11 +845,11 @@ pub fn build_affine_merge_cand_list(
     cb_height: u32,
     ctb_size_y: i32,
 ) -> Vec<AffineCand> {
-    let mut list: Vec<AffineCand> = Vec::with_capacity(5);
+    let mut list: Vec<AffineCand> = Vec::with_capacity(AFFINE_MERGE_CANDIDATES);
 
     // Step 7 — inherited (model-based) candidates.
     for nb in inherited.iter() {
-        if list.len() >= 5 {
+        if list.len() >= AFFINE_MERGE_CANDIDATES {
             break;
         }
         if nb.available_flag {
@@ -857,14 +860,14 @@ pub fn build_affine_merge_cand_list(
     // Step 7 (continued) — constructed candidates Const1..Const6.
     let consts = constructed_merge_candidates(corners, cb_width, cb_height);
     for c in consts.into_iter().flatten() {
-        if list.len() >= 5 {
+        if list.len() >= AFFINE_MERGE_CANDIDATES {
             break;
         }
         list.push(c);
     }
 
     // Step 9 — zero-CPMV tail.
-    while list.len() < 5 {
+    while list.len() < AFFINE_MERGE_CANDIDATES {
         list.push(AffineCand::zero(slice_is_b));
     }
 
@@ -876,9 +879,8 @@ pub fn build_affine_merge_cand_list(
 ///
 /// Returns the `affineMergeCandList[ affine_merge_idx ]` entry; the caller
 /// reads its `num_cp_mv()` + per-list CPMVs/refIdx/predFlag for the
-/// §8.5.3.7 subblock-MV derivation (eqs. 735-741). The TR binarization
-/// can represent 5, but §8.5.3.2 defines only slots 0 through 4. An
-/// out-of-range index returns `None`.
+/// §8.5.3.7 subblock-MV derivation (eqs. 735-741). An out-of-range
+/// index returns `None`.
 pub fn select_affine_merge_candidate(list: &[AffineCand], merge_idx: usize) -> Option<AffineCand> {
     list.get(merge_idx).copied()
 }

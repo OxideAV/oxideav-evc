@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Decode affine vector differences relative to the first control point. Read their zero flag with the polarity used in AFF_B and AFF_D, and stop the affine merge index at the fifth candidate.
+- Use the bidirectional prediction prefix from the ISO streams. Retain the list-selection context on blocks too small for bidirectional prediction.
 - Select the Hadamard filter table using the coding unit's unshifted luma QP and the block dimensions. Both editions of HTDF_B and HTDF_D now match every output picture.
 - Assemble all slices of IDR, P and B pictures before loop filtering, reference insertion and display. Reject duplicate or missing tiles and out-of-order slices.
 - Keep inactive entries in both explicit reference lists for future pictures. This preserves the previous anchor across a 16-picture sub-GOP while releasing pictures absent from both lists.

@@ -539,6 +539,13 @@ fn read_explicit_affine_list(
             *slot = MotionVector { x, y };
         }
     }
+    // AFF_B and AFF_D code the later vertex differences relative
+    // to the first. Expand them before applying each vertex predictor
+    // in §8.5.3.1. The addition is modulo 2^16 just like the final MV.
+    let base = mvd_cp[0];
+    for slot in &mut mvd_cp[1..vertex_num as usize] {
+        *slot = base.wrapping_add(slot);
+    }
     Ok(ExplicitAffineList {
         ref_idx,
         mvp_flag: flags.mvp_flag,
@@ -1171,7 +1178,7 @@ mod tests {
             (55, 0, 1), // affine_flag
             (57, 0, 0), // affine_mode_flag → 4-param
             (58, 0, 0), // affine_mvp_flag_l0
-            (59, 0, 1), // affine_mvd_flag_l0
+            (59, 0, 0), // affine MVDs present
             (73, 0, 1), // v0 mvd_x abs = 0
             (73, 0, 1), // v0 mvd_y abs = 0
             (73, 0, 1), // v1 mvd_x abs = 0
@@ -1216,6 +1223,48 @@ mod tests {
         assert_eq!(stats.gate.bi_pred_idx_bins, 0);
     }
 
+    /// For a six-parameter L1 model, both later vectors use the
+    /// first vector as their base, including negative components.
+    #[test]
+    fn affine_l1_deltas_are_relative_to_first_vertex() {
+        use crate::cabac::{CabacEncoder, InitType, encode_abs_mvd};
+
+        let mut enc = CabacEncoder::new();
+        enc.encode_decision(58, 1, 1); // second predictor
+        enc.encode_decision(60, 1, 0); // differences present
+        for value in [-6_i32, 3, 0, -4, 8, 1] {
+            encode_abs_mvd(&mut enc, 73, 1, value.unsigned_abs());
+            if value != 0 {
+                enc.encode_bypass(u8::from(value < 0));
+            }
+        }
+        enc.encode_terminate(true);
+        let bs = enc.finish();
+        let mut eng = CabacEngine::new(&bs).unwrap();
+        let mut stats = ExplicitAmvpStats::default();
+        let list = read_explicit_affine_list(
+            &mut eng,
+            EipdCtx::for_slice(false, InitType::Pb),
+            1,
+            0,
+            3,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(list.mvp_flag, 1);
+        assert!(list.mvd_flag);
+        assert_eq!(
+            list.mvd_cp,
+            [
+                MotionVector::quarter_pel(-6, 3),
+                MotionVector::quarter_pel(-6, -1),
+                MotionVector::quarter_pel(2, 4),
+            ]
+        );
+        assert_eq!(stats.abs_mvd_bins, 6);
+        assert!(eng.decode_terminate().unwrap());
+    }
+
     /// Round 384: `affine_mvd_flag == 0` suppresses every per-vertex MVD
     /// (the §7.4 all-zero inference) — the bin budget proves it.
     #[test]
@@ -1224,7 +1273,7 @@ mod tests {
             (55, 0, 1), // affine_flag
             (57, 0, 1), // affine_mode_flag → 6-param
             (58, 0, 1), // affine_mvp_flag_l0 = 1
-            (59, 0, 0), // affine_mvd_flag_l0 = 0 → no MVDs
+            (59, 0, 1), // all affine MVDs zero
         ];
         let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
