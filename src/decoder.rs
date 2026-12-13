@@ -376,7 +376,8 @@ impl EvcDecoder {
     /// lists (§8.3.2.2). A 16-picture sub-GOP plus its preceding anchor
     /// exceeds the DPB capacity, but the next temporal-layer-zero picture
     /// can still reference that anchor. Discard the oldest picture within
-    /// the highest layer first. Explicit lists retain their existing policy.
+    /// the highest layer first. Explicit lists free space before decoding
+    /// the current picture through §8.3.3.1 reference marking.
     fn dpb_insert(&mut self, entry: DpbEntry) {
         if self.dpb.len() >= MAX_DPB_ENTRIES {
             let implicit = self.sps.as_ref().is_some_and(|sps| !sps.sps_rpl_flag);
@@ -917,12 +918,6 @@ impl EvcDecoder {
             self.dpb.retain(|e| e.used_for_reference);
         }
 
-        // Round-9 reference-list construction. Per §8.3.5: for each list
-        // i ∈ {0, 1}, walk the RPL entries (either inline or SPS-resident);
-        // each STRP entry contributes a POC delta (positive or negative)
-        // applied to the current slice's POC; LTRPs would resolve via
-        // poc_lsb_lt (deferred). The resulting POC is matched against
-        // the DPB; a missing match makes the slice undecodable.
         let n_active_l0 = (num_ref_idx_active_minus1_l0 + 1) as usize;
         let n_active_l1 = if slice_is_b {
             (num_ref_idx_active_minus1_l1 + 1) as usize
@@ -941,14 +936,15 @@ impl EvcDecoder {
             0
         };
         let (mut pocs_l0, mut pocs_l1) = if sps.sps_rpl_flag {
+            // Both lists participate in marking, including L1 on a P slice.
             let rpl_l0 = self.resolve_slice_rpl(&header, sps, 0)?;
-            let l0 = self.build_ref_pocs(&rpl_l0, poc, n_active_l0, max_poc_lsb)?;
-            let l1 = if slice_is_b {
-                let rpl_l1 = self.resolve_slice_rpl(&header, sps, 1)?;
-                self.build_ref_pocs(&rpl_l1, poc, n_active_l1, max_poc_lsb)?
-            } else {
-                Vec::new()
-            };
+            let rpl_l1 = self.resolve_slice_rpl(&header, sps, 1)?;
+            let [l0, l1] = self.explicit_ref_pocs(
+                [&rpl_l0, &rpl_l1],
+                poc,
+                [n_active_l0, n_active_l1],
+                max_poc_lsb,
+            )?;
             (l0, l1)
         } else {
             // §8.3.2.2: lists built from the marked DPB pictures by
@@ -1356,17 +1352,34 @@ impl EvcDecoder {
 }
 
 impl EvcDecoder {
-    /// Walk an `RefPicListStruct` to produce up to `n_active` reference
-    /// POCs per §8.3.5. Each STRP entry contributes a running-sum POC
-    /// (delta added to the prior entry's POC, with the slice's current
-    /// POC seeding the chain). Round-10 also resolves LTRP entries by
-    /// matching the entry's `poc_lsb_lt` against `(POC & (max_poc_lsb − 1))`
-    /// for every DPB entry; the matching DPB POC is the LTRP's POC.
-    ///
-    /// LTRP resolution does NOT advance the running STRP delta sum:
-    /// per §8.3.2 / §8.3.5 the spec defines the LTRP slot independently
-    /// (the POC carried by the LTRP entry is absolute, not relative to
-    /// the previous entry).
+    /// §8.3.3.1 marks references using the union of the complete lists.
+    /// Inactive entries can be needed by a later picture, but must never
+    /// become motion candidates in the current slice. Output frames are
+    /// already queued independently of the DPB.
+    fn explicit_ref_pocs(
+        &mut self,
+        rpls: [&crate::rpl::RefPicListStruct; 2],
+        cur_poc: i32,
+        active: [usize; 2],
+        max_poc_lsb: i32,
+    ) -> Result<[Vec<i32>; 2]> {
+        let mut l0 = self.build_ref_pocs(rpls[0], cur_poc, active[0], max_poc_lsb)?;
+        let mut l1 = self.build_ref_pocs(rpls[1], cur_poc, active[1], max_poc_lsb)?;
+        let referenced = |entry: &DpbEntry| l0.contains(&entry.poc) || l1.contains(&entry.poc);
+        if self.dpb.iter().filter(|entry| referenced(entry)).count() >= MAX_DPB_ENTRIES {
+            return Err(Error::invalid(
+                "evc decoder: no DPB slot for current picture",
+            ));
+        }
+        self.dpb.retain(referenced);
+        l0.truncate(active[0]);
+        l1.truncate(active[1]);
+        Ok([l0, l1])
+    }
+
+    /// §8.3.2.1 constructs the full explicit list. Missing active entries
+    /// are errors. Missing inactive entries are ignored for marking, but
+    /// their STRP deltas still advance the running POC.
     fn build_ref_pocs(
         &self,
         rpl: &crate::rpl::RefPicListStruct,
@@ -1374,44 +1387,43 @@ impl EvcDecoder {
         n_active: usize,
         max_poc_lsb: i32,
     ) -> Result<Vec<i32>> {
-        let mut out = Vec::with_capacity(n_active);
-        let mut running = cur_poc;
-        for entry in rpl.entries.iter().take(n_active) {
-            match entry {
-                crate::rpl::RefPicListEntry::Strp { .. } => {
-                    // STRP delta-POC is signed per §7.4.8 eq. 124.
-                    let delta = entry.signed_delta_poc().expect("STRP carries signed delta");
-                    running += delta;
-                    out.push(running);
-                }
-                crate::rpl::RefPicListEntry::Ltrp { poc_lsb_lt } => {
-                    // §8.3.2 LTRP marking: match the entry's poc_lsb_lt
-                    // against (poc & mask) for each DPB entry. The first
-                    // matching long-term-marked entry (or any entry if
-                    // none have been explicitly marked LT yet) is the
-                    // resolved POC. round-10 keeps every IDR + non-IDR
-                    // picture marked as `used_for_reference == true`,
-                    // so we accept any matching POC.
-                    let mask = max_poc_lsb - 1;
-                    let lsb = (*poc_lsb_lt as i32) & mask;
-                    let matched =
-                        self.dpb
-                            .iter()
-                            .find(|e| (e.poc & mask) == lsb)
-                            .ok_or_else(|| {
-                                Error::invalid(format!(
-                                    "evc decoder: LTRP poc_lsb_lt {lsb} not in DPB"
-                                ))
-                            })?;
-                    out.push(matched.poc);
-                }
-            }
-        }
-        if out.len() < n_active {
+        if rpl.entries.len() < n_active {
             return Err(Error::invalid(format!(
                 "evc decoder: RPL has {} entries but n_active = {n_active}",
-                out.len()
+                rpl.entries.len()
             )));
+        }
+        let mut out = Vec::with_capacity(rpl.entries.len());
+        let mut running = cur_poc;
+        for (i, entry) in rpl.entries.iter().enumerate() {
+            match *entry {
+                crate::rpl::RefPicListEntry::Strp { delta_poc_st, sign } => {
+                    let delta = i32::try_from(delta_poc_st)
+                        .map_err(|_| Error::invalid("evc decoder: STRP delta outside i32"))?;
+                    running = running
+                        .checked_add(if sign { delta } else { -delta })
+                        .ok_or_else(|| Error::invalid("evc decoder: STRP POC overflow"))?;
+                    if self.dpb_find(running).is_some() {
+                        out.push(running);
+                    } else if i < n_active {
+                        return Err(Error::invalid(format!(
+                            "evc decoder: reference picture POC {running} not in DPB"
+                        )));
+                    }
+                }
+                crate::rpl::RefPicListEntry::Ltrp { poc_lsb_lt } => {
+                    // LTRPs are absolute and do not advance the STRP chain.
+                    let mask = max_poc_lsb - 1;
+                    let lsb = (poc_lsb_lt as i32) & mask;
+                    if let Some(entry) = self.dpb.iter().find(|e| (e.poc & mask) == lsb) {
+                        out.push(entry.poc);
+                    } else if i < n_active {
+                        return Err(Error::invalid(format!(
+                            "evc decoder: LTRP poc_lsb_lt {lsb} not in DPB"
+                        )));
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -1884,6 +1896,87 @@ mod tests {
         dec.drain_dpb_to_output();
         let pocs: Vec<i32> = dec.out_pocs.iter().copied().collect();
         assert_eq!(pocs, vec![0, 2]);
+    }
+
+    fn short_term_list(deltas: &[i32]) -> crate::rpl::RefPicListStruct {
+        crate::rpl::RefPicListStruct {
+            num_strp_entries: deltas.len() as u32,
+            num_ltrp_entries: 0,
+            entries: deltas
+                .iter()
+                .map(|&delta| crate::rpl::RefPicListEntry::Strp {
+                    delta_poc_st: delta.unsigned_abs(),
+                    sign: delta >= 0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn explicit_lists_keep_an_inactive_anchor_across_a_full_sub_gop() {
+        let mut dec = EvcDecoder::new();
+        for poc in (0..=16i32).filter(|&p| p != 15) {
+            dec.dpb_insert(test_reference(poc, 4 - poc.trailing_zeros().min(4) as u8));
+        }
+        assert_eq!(dec.dpb.len(), MAX_DPB_ENTRIES);
+        // The last leaf names POC 0 only in its inactive L0 tail.
+        let l0 = short_term_list(&[-1, -2, -4, -8]);
+        let l1 = short_term_list(&[1, -2]);
+        let active = dec.explicit_ref_pocs([&l0, &l1], 15, [2, 2], 256).unwrap();
+        assert_eq!(active, [vec![14, 12], vec![16, 14]]);
+        assert_eq!(dec.dpb.len(), 5);
+        assert!(dec.dpb_find(0).is_some());
+        assert!(dec.dpb_find(13).is_none());
+        dec.dpb_insert(test_reference(15, 4));
+
+        // The next anchor uses both POC 16 and POC 0 for prediction.
+        let l0 = short_term_list(&[-16, -16, 8]);
+        let l1 = short_term_list(&[-16, -16]);
+        let active = dec.explicit_ref_pocs([&l0, &l1], 32, [2, 2], 256).unwrap();
+        assert_eq!(active, [vec![16, 0], vec![16, 0]]);
+        assert_eq!(dec.dpb.len(), 3);
+        assert!(dec.dpb_find(8).is_some());
+        assert!(dec.dpb_find(15).is_none());
+    }
+
+    #[test]
+    fn explicit_lists_ignore_missing_inactive_entries_and_mark_both_lists_on_p() {
+        use crate::rpl::{RefPicListEntry, RefPicListStruct};
+        let mut dec = EvcDecoder::new();
+        for poc in [0, 4, 6, 7] {
+            dec.dpb_insert(test_reference(poc, 0));
+        }
+        // The missing POC 5 still seeds the next delta (5 + 1 = 6).
+        let l0 = short_term_list(&[-1, -2, 1]);
+        let l1 = RefPicListStruct {
+            num_strp_entries: 0,
+            num_ltrp_entries: 2,
+            entries: vec![
+                RefPicListEntry::Ltrp { poc_lsb_lt: 2 },
+                RefPicListEntry::Ltrp { poc_lsb_lt: 4 },
+            ],
+        };
+        for active in [[2, 0], [1, 1], [4, 0]] {
+            assert!(dec.explicit_ref_pocs([&l0, &l1], 8, active, 256).is_err());
+            assert_eq!(dec.dpb.len(), 4);
+        }
+        let active = dec.explicit_ref_pocs([&l0, &l1], 8, [1, 0], 256).unwrap();
+        assert_eq!(active, [vec![7], vec![]]);
+        assert!(dec.dpb_find(6).is_some());
+        assert!(dec.dpb_find(4).is_some());
+        assert!(dec.dpb_find(0).is_none());
+    }
+
+    #[test]
+    fn explicit_lists_require_space_for_the_current_picture() {
+        let mut dec = EvcDecoder::new();
+        for poc in 0..MAX_DPB_ENTRIES as i32 {
+            dec.dpb_insert(test_reference(poc, 0));
+        }
+        let full = short_term_list(&[-1; MAX_DPB_ENTRIES]);
+        let result = dec.explicit_ref_pocs([&full, &full], MAX_DPB_ENTRIES as i32, [1, 1], 256);
+        assert!(result.is_err());
+        assert_eq!(dec.dpb.len(), MAX_DPB_ENTRIES);
     }
 
     /// **Round-10 LTRP RPL resolution.** An LTRP entry's `poc_lsb_lt`

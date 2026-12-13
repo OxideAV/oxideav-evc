@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Keep inactive entries in both explicit reference lists for future pictures. This preserves the previous anchor across a 16-picture sub-GOP while releasing pictures absent from both lists.
 - Honour constrained intra prediction in IDR slices when an adjacent block uses intra block copy. Apply the same rule to luma, chroma and Hadamard padding.
 - Check coding order and constrained intra prediction before sampling neighbouring blocks for the Hadamard filter. Replicate unavailable borders from the current block.
 - Restore the adaptive loop filter's 12 symmetric luma pairs and unity-gain defaults. Use adjacent reconstructed blocks at internal edges in single-tile pictures, and keep partial classification groups inside their input halo.
