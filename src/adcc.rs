@@ -33,10 +33,8 @@
 //!    at `numNZ`; the §7.3.8.8 `<< (32 − numNZ)` walk consumes the
 //!    first-read bin for `blkPosArray[0]`).
 //!
-//! Under `sps_cm_init_flag == 0` every regular bin collapses to the
-//! crate's Baseline `(0, 0)` slot (the walker-wide convention); under
-//! `== 1` each element lands on its Table 39 table at
-//! `ctxIdxOffset(initType) + ctxInc`.
+//! Both initialization modes use the element's Table 39 offsets and
+//! the corresponding Table 95 context increments.
 //!
 //! All clause / equation / table numbers cite ISO/IEC 23094-1:2020(E).
 
@@ -108,11 +106,25 @@ fn stencil_sum(
     sum
 }
 
-/// Read one `last_sig_coeff_{x,y}_prefix` (TR, Tables 87/88) plus its
-/// optional FL bypass suffix, resolving eqs. 149-152 into the
-/// coefficient coordinate.
-#[allow(clippy::too_many_arguments)]
-fn decode_last_sig_coord(
+/// Table 95 context index within the X or Y prefix table.
+fn last_sig_prefix_idx(
+    sel: CtxSel,
+    table: MainCtxTable,
+    c_idx: u32,
+    chroma_array_type: u32,
+    log2_trafo_size: u32,
+    bin_idx: u32,
+) -> usize {
+    if sel.cm_init {
+        table.ctx_idx_offset(sel.init_type)
+            + ctx_inc_last_sig_coeff_prefix(bin_idx, c_idx, log2_trafo_size, chroma_array_type)
+    } else {
+        let component_offset = if c_idx == 0 { 0 } else { 11 };
+        table.cm0_ctx_idx_offset(sel.init_type) + component_offset + bin_idx as usize
+    }
+}
+
+fn decode_last_sig_prefix(
     eng: &mut CabacEngine,
     sel: CtxSel,
     table: MainCtxTable,
@@ -122,28 +134,25 @@ fn decode_last_sig_coord(
     stats: &mut AdccStats,
 ) -> Result<u32> {
     let c_max = (log2_trafo_size << 1) - 1;
-    let mut bins = 0u32;
-    let prefix = if sel.cm_init {
-        let off = table.ctx_idx_offset(sel.init_type);
-        eng.decode_tr_regular(c_max, 0, table.as_usize(), |bin_idx| {
-            bins += 1;
-            off + ctx_inc_last_sig_coeff_prefix(bin_idx, c_idx, log2_trafo_size, chroma_array_type)
-        })?
-    } else {
-        // Table 95, sps_cm_init_flag == 0 row: ctxInc = binIdx for luma,
-        // 11 + binIdx for chroma, on the shared ctxTable 0 at the
-        // element's Table-39 offset.
-        let off = table.cm0_ctx_idx_offset(sel.init_type);
-        eng.decode_tr_regular(c_max, 0, 0, |bin_idx| {
-            bins += 1;
-            off + if c_idx == 0 {
-                bin_idx as usize
-            } else {
-                11 + bin_idx as usize
-            }
-        })?
-    };
-    stats.last_sig_prefix_bins += bins;
+    eng.decode_tr_regular(c_max, 0, table.as_usize(), |bin_idx| {
+        stats.last_sig_prefix_bins += 1;
+        last_sig_prefix_idx(
+            sel,
+            table,
+            c_idx,
+            chroma_array_type,
+            log2_trafo_size,
+            bin_idx,
+        )
+    })
+}
+
+/// Reconstruct one coordinate from its prefix and optional FL suffix.
+fn decode_last_sig_suffix(
+    eng: &mut CabacEngine,
+    prefix: u32,
+    stats: &mut AdccStats,
+) -> Result<u32> {
     if prefix > 3 {
         // eq. 150/152: FL bypass suffix of ((prefix >> 1) − 1) bins.
         let suffix_len = (prefix >> 1) - 1;
@@ -217,8 +226,8 @@ pub(crate) fn decode_residual_coding_adv(
     }
     stats.blocks += 1;
 
-    // last_sig_coeff_{x,y}: prefix TR + FL bypass suffix (eqs. 149-152).
-    let last_x = decode_last_sig_coord(
+    // §7.3.8.8 codes both TR prefixes before either FL suffix.
+    let prefix_x = decode_last_sig_prefix(
         eng,
         sel,
         MainCtxTable::LastSigCoeffXPrefix,
@@ -227,7 +236,7 @@ pub(crate) fn decode_residual_coding_adv(
         log2_tb_width,
         stats,
     )?;
-    let last_y = decode_last_sig_coord(
+    let prefix_y = decode_last_sig_prefix(
         eng,
         sel,
         MainCtxTable::LastSigCoeffYPrefix,
@@ -236,6 +245,8 @@ pub(crate) fn decode_residual_coding_adv(
         log2_tb_height,
         stats,
     )?;
+    let last_x = decode_last_sig_suffix(eng, prefix_x, stats)?;
+    let last_y = decode_last_sig_suffix(eng, prefix_y, stats)?;
     if last_x as usize >= blk_w || last_y as usize >= blk_h {
         return Err(Error::invalid(format!(
             "evc residual_coding_adv: last position ({last_x}, {last_y}) outside {blk_w}x{blk_h}"
@@ -399,9 +410,8 @@ fn last_sig_prefix_suffix(v: u32) -> (u32, u32, u32) {
     (prefix, v & ((1 << suffix_len) - 1), suffix_len)
 }
 
-/// Write one `last_sig_coeff_{x,y}_prefix` (TR, Tables 87/88 — the
-/// prefix's `cMax` ones carry no terminator) plus its FL bypass suffix.
-fn encode_last_sig_coord<S: BinSink>(
+/// Emit one TR prefix and defer its suffix until both prefixes are coded.
+fn encode_last_sig_prefix<S: BinSink>(
     enc: &mut S,
     sel: CtxSel,
     table: MainCtxTable,
@@ -409,37 +419,18 @@ fn encode_last_sig_coord<S: BinSink>(
     chroma_array_type: u32,
     log2_trafo_size: u32,
     v: u32,
-) {
+) -> (u32, u32) {
     let c_max = (log2_trafo_size << 1) - 1;
     let (prefix, suffix, suffix_len) = last_sig_prefix_suffix(v);
     debug_assert!(prefix <= c_max);
-    let (t, ctx_of): (usize, Box<dyn Fn(u32) -> usize>) = if sel.cm_init {
-        let off = table.ctx_idx_offset(sel.init_type);
-        (
-            table.as_usize(),
-            Box::new(move |b| {
-                off + ctx_inc_last_sig_coeff_prefix(b, c_idx, log2_trafo_size, chroma_array_type)
-            }),
-        )
-    } else {
-        let off = table.cm0_ctx_idx_offset(sel.init_type);
-        (
-            0,
-            Box::new(move |b| {
-                off + if c_idx == 0 {
-                    b as usize
-                } else {
-                    11 + b as usize
-                }
-            }),
-        )
-    };
-    for b in 0..prefix {
-        enc.encode_decision(t, ctx_of(b), 1);
+    for b in 0..(prefix + 1).min(c_max) {
+        let idx = last_sig_prefix_idx(sel, table, c_idx, chroma_array_type, log2_trafo_size, b);
+        enc.encode_decision(table.as_usize(), idx, u8::from(b < prefix));
     }
-    if prefix < c_max {
-        enc.encode_decision(t, ctx_of(prefix), 0);
-    }
+    (suffix, suffix_len)
+}
+
+fn encode_last_sig_suffix<S: BinSink>(enc: &mut S, (suffix, suffix_len): (u32, u32)) {
     for i in (0..suffix_len).rev() {
         enc.encode_bypass(((suffix >> i) & 1) as u8);
     }
@@ -557,7 +548,7 @@ fn encode_last_position<S: BinSink>(
     let raster_last = scan[scan_pos_last] as usize;
     let last_x = (raster_last & ((1usize << log2_tb_width) - 1)) as u32;
     let last_y = (raster_last >> log2_tb_width) as u32;
-    encode_last_sig_coord(
+    let suffix_x = encode_last_sig_prefix(
         enc,
         sel,
         MainCtxTable::LastSigCoeffXPrefix,
@@ -566,7 +557,7 @@ fn encode_last_position<S: BinSink>(
         log2_tb_width,
         last_x,
     );
-    encode_last_sig_coord(
+    let suffix_y = encode_last_sig_prefix(
         enc,
         sel,
         MainCtxTable::LastSigCoeffYPrefix,
@@ -575,6 +566,8 @@ fn encode_last_position<S: BinSink>(
         log2_tb_height,
         last_y,
     );
+    encode_last_sig_suffix(enc, suffix_x);
+    encode_last_sig_suffix(enc, suffix_y);
 }
 
 /// One 16-coefficient group `cg_idx` of [`encode_residual_coding_adv`]
@@ -1335,16 +1328,16 @@ mod tests {
         }
     }
 
-    /// Single DC coefficient of +1 under the Baseline `(0, 0)` collapse:
+    /// Single DC coefficient of +1 with default initialization.
     /// `last_sig = (0, 0)` (two single-bin TR prefixes), the sig flag is
     /// inferred at the last position, one greaterA "0", no greaterB, no
     /// escape, one bypass sign.
     #[test]
     fn adcc_single_dc_plus_one_cm0() {
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 0); // last_sig_x_prefix = 0
-        enc.encode_decision(0, 0, 0); // last_sig_y_prefix = 0
-        enc.encode_decision(0, 0, 0); // greaterA[0] = 0
+        enc.encode_decision(87, 0, 0); // last_sig_x_prefix = 0
+        enc.encode_decision(88, 0, 0); // last_sig_y_prefix = 0
+        enc.encode_decision(90, 0, 0); // greaterA[0] = 0
         enc.encode_bypass(0); // sign +
         enc.encode_terminate(true);
         let rbsp = enc.finish();
@@ -1448,22 +1441,24 @@ mod tests {
         // x_prefix = 4 → TR "11110" (cMax = 5 on log2 3); baseline
         // per-bin ctxIdx = binIdx for luma (Table 95, cm_init == 0 row).
         for b in 0..4 {
-            enc.encode_decision(0, b, 1);
+            enc.encode_decision(87, b, 1);
         }
-        enc.encode_decision(0, 4, 0);
+        enc.encode_decision(87, 4, 0);
+        enc.encode_decision(88, 0, 0); // y_prefix = 0
         enc.encode_bypass(1); // x_suffix = 1 (1 bin)
-        // y_prefix = 0.
-        enc.encode_decision(0, 0, 0);
         // The last coefficient at (5, 0): sig walk from scanPosLast down
         // to scan position 0 reads sig flags for every non-last position
         // in the two 16-coefficient groups; encode them all as 0.
         let scan = crate::scan::zig_zag_scan(8, 8);
         let scan_pos_last = scan.iter().position(|&p| p == 5).unwrap();
-        for _ in 0..scan_pos_last {
-            enc.encode_decision(0, 0, 0);
+        for _ in 0..(scan_pos_last % 16) {
+            enc.encode_decision(89, 0, 0);
         }
-        enc.encode_decision(0, 0, 0); // greaterA[0] = 0
+        enc.encode_decision(90, 0, 0); // greaterA[0] = 0
         enc.encode_bypass(0); // sign +
+        for _ in 0..(scan_pos_last / 16 * 16) {
+            enc.encode_decision(89, 0, 0);
+        }
         enc.encode_terminate(true);
         let rbsp = enc.finish();
 
@@ -1504,27 +1499,30 @@ mod tests {
         // terminator), 2-bin x_suffix "00" → (1 << 2)·(2 + 1) + 0 = 12.
         // Baseline per-bin ctxIdx = binIdx for luma.
         for b in 0..7 {
-            enc.encode_decision(0, b, 1);
+            enc.encode_decision(87, b, 1);
         }
-        enc.encode_bypass(0);
-        enc.encode_bypass(0);
         // last_y = 5: y_prefix = 4 (TR "11110"), 1-bin y_suffix "1" →
         // (1 << 1)·(2 + 0) + 1 = 5.
         for b in 0..4 {
-            enc.encode_decision(0, b, 1);
+            enc.encode_decision(88, b, 1);
         }
-        enc.encode_decision(0, 4, 0);
-        enc.encode_bypass(1);
+        enc.encode_decision(88, 4, 0);
+        enc.encode_bypass(0); // x_suffix = 00
+        enc.encode_bypass(0);
+        enc.encode_bypass(1); // y_suffix = 1
         // Single non-zero coefficient at (12, 5): the reverse sig walk reads
         // a 0 for every non-last scan position below scanPosLast.
         let scan = crate::scan::zig_zag_scan(16, 16);
         let raster_last = 12 + 5 * 16;
         let scan_pos_last = scan.iter().position(|&p| p == raster_last).unwrap();
-        for _ in 0..scan_pos_last {
-            enc.encode_decision(0, 0, 0);
+        for _ in 0..(scan_pos_last % 16) {
+            enc.encode_decision(89, 0, 0);
         }
-        enc.encode_decision(0, 0, 0); // greaterA[0] = 0
+        enc.encode_decision(90, 0, 0); // greaterA[0] = 0
         enc.encode_bypass(0); // sign +
+        for _ in 0..(scan_pos_last / 16 * 16) {
+            enc.encode_decision(89, 0, 0);
+        }
         enc.encode_terminate(true);
         let rbsp = enc.finish();
 
@@ -1542,6 +1540,11 @@ mod tests {
             4,
         )
         .unwrap();
+        // Check the encoder against the independently assembled syntax too.
+        let mut writer = CabacEncoder::new();
+        encode_residual_coding_adv(&mut writer, CtxSel::baseline(), 0, 1, &levels, 4, 4);
+        writer.encode_terminate(true);
+        assert_eq!(writer.finish(), rbsp);
         // The single coefficient lands at raster (12 + 5·16) = 92.
         assert_eq!(levels[raster_last as usize], 1);
         assert_eq!(levels.iter().filter(|&&v| v != 0).count(), 1);

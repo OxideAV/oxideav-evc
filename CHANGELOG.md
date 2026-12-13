@@ -9,7 +9,20 @@
 - Repair rustdoc links and mark literal notation as code
 - API hygiene: EvcFileInfo and the encoder stats records are non_exhaustive
 
+### Fixed
+
+- Decode both reference index layouts found in the published syntax and the ISO conformance streams.
+- Resolve inter transform dimensions and offsets from the split direction and position. A quarter split of an 8×32 block now uses an 8×8 transform. Updated the P and B fixture hashes because the encoder evaluates residuals at the corrected positions. The fixture with ATS disabled is unchanged.
+- Applied signalled chroma QP tables during reconstruction and Baseline deblocking. Corrected interpolation between pivots and selected the centre luma mode for separate chroma trees.
+- Prevented an out-of-bounds access when the two affine predictors derive different subblock sizes.
+
+- Terminate the longest explicit chroma mode and code motion differences with a zero-run prefix. Updated the generated P/B stream hashes and two reconstructed video hashes because the new bin costs change encoder mode choices. The Baseline reconstruction is unchanged.
+- Corrected EVC CABAC bypass intervals and independent context adaptation, quad-tree edge flags, Baseline intra mode ranks, quad delta-QP signalling, ADCC prefix order and B-slice prediction directions.
+- Corrected transform orientation and coefficient gain, default chroma QPs and intra-picture deblocking. Replaced the synthetic encoder stream and reconstructed-frame MD5 pins because the matching writer and reconstruction changes alter both. QP values now give coarser quantization than earlier builds at the same setting.
+
 ### Changed
+
+- The ISO/IEC 23094-4 tests now report how many initial pictures matched before a failure. The full stream still has to match to pass.
 
 - `#[non_exhaustive]`: the `probe` result `EvcFileInfo` and the encoder statistics records `EncStats` / `PEncStats`. The bitstream-level modules were already `#[doc(hidden)]`; nothing new is hidden.
 

@@ -125,8 +125,8 @@ pub fn parse_dra_data(payload: &[u8]) -> Result<DraData> {
     data.num_ranges = num_ranges;
 
     // dra_range_l[i] for i in 0..=num_ranges_minus1.
-    for i in 0..num_ranges {
-        data.range_l[i] = br.u(10)? as u16;
+    for range in &mut data.range_l[..num_ranges] {
+        *range = br.u(10)? as u16;
     }
 
     // dra_scale[0]: 11-bit unsigned Q8.3 (represents scale × 8).
@@ -305,8 +305,8 @@ pub fn build_ranges_array(dra: &DraData, bit_depth: u32) -> Vec<i32> {
     // historical behaviour).
     let shift = bit_depth.saturating_sub(10);
     let mut out = Vec::with_capacity(dra.num_ranges + 1);
-    for i in 0..dra.num_ranges {
-        out.push((dra.range_l[i] as i32) << shift);
+    for &range in &dra.range_l[..dra.num_ranges] {
+        out.push((range as i32) << shift);
     }
     out.push(1i32 << bit_depth);
     out
@@ -1065,8 +1065,7 @@ pub fn build_inv_luma_lut_8bit(derived: &DraDerived) -> [u8; 256] {
 fn out_ranges_l_as_i32(derived: &DraDerived) -> Vec<i32> {
     let n = derived.num_ranges + 1;
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let v = derived.out_ranges_l[i];
+    for &v in &derived.out_ranges_l[..n] {
         let clamped = v.clamp(i32::MIN as i64, i32::MAX as i64);
         out.push(clamped as i32);
     }
@@ -1512,23 +1511,6 @@ pub fn apply_chroma_inverse_mapping_u8(
 // otherwise a pure function of `(lumaScale, dra_cb_scale_value /
 // dra_cr_scale_value, dra_table_idx, ChromaQpTable, ScaleQP, QpScale)`.
 //
-// Round 193 lands the joined path against an externally-supplied
-// `ChromaQpTable`, plus a `default_chroma_qp_table()` builder for the
-// `chroma_qp_table_present_flag == 0` case — the simpler and more
-// common path where the SPS does not signal a user-defined chroma QP
-// mapping and the spec falls back to Table 5 (`sps_iqt_flag == 0`) or
-// Table 6 (`sps_iqt_flag == 1`).
-//
-// The SPS-signalled chroma-QP-table path (eq. 74, with `qpInVal[][]`
-// / `qpOutVal[][]` interpolation across user-supplied pivot points)
-// stays a documented gap: round 193 has the consumer side complete
-// — callers can hand-build a `ChromaQpTable` from any source — but
-// the SPS parser still discards `delta_qp_in_val_minus1` and
-// `delta_qp_out_val`. That's the round-194 follow-up.
-//
-// Stays bit-faithful: every eq. number quoted below is a verbatim
-// transcription of ISO/IEC 23094-1:2020(E).
-
 /// §8.9.8 eq. 1420: `ScaleQP[]` — the 55-entry integer-QP scale table
 /// indexed by `IndexScaleQP ∈ [0, 53]` (one extra trailing entry so
 /// eq. 1399's `ScaleQP[IndexScaleQP + 1]` is in-bounds at the top).
@@ -1795,65 +1777,12 @@ pub struct SignalledChromaQpTablePivots {
 /// `bit_depth_chroma_minus8` selects `QpBdOffsetC = 6 *
 /// bit_depth_chroma_minus8` (eq. 39 + the chroma table layout).
 ///
-/// Algorithm transcribed verbatim from the spec text:
-///
-/// ```text
-/// startQp = ( global_offset_flag == 1 ) ? 16 : −QpBdOffsetC
-/// qpInVal[i][0]  = startQP + delta_qp_in_val_minus1[i][0]
-/// qpOutVal[i][0] = startQP + delta_qp_in_val_minus1[i][0]
-///                          + delta_qp_out_val[i][0]
-/// for j = 1..=num_points_in_qp_table_minus1[i]:
-///     qpInVal[i][j]  = qpInVal[i][j−1]  + delta_qp_in_val_minus1[i][j] + 1
-///     qpOutVal[i][j] = qpOutVal[i][j−1] + ( delta_qp_in_val_minus1[i][j] + 1
-///                                          − delta_qp_out_val[i][j] )      (74)
-/// ChromaQpTable[i][qpInVal[i][0]] = qpOutVal[i][0]
-/// for k = qpInVal[i][0] − 1 down to −QpBdOffsetC:
-///     ChromaQpTable[i][k] = Clip3(−QpBdOffsetC, 57,
-///                                  ChromaQpTable[i][k+1] − 1)
-/// for j = 0..num_points_in_qp_table_minus1[i] − 1:
-///     sh = ( delta_qp_in_val_minus1[i][j+1] + 1 ) >> 1
-///     for k = qpInVal[i][j] + 1, m = 1; k <= qpInVal[i][j+1]; k+=1, m+=1:
-///         ChromaQpTable[i][k] = ChromaQpTable[i][qpInVal[i][j]]
-///             + ( delta_qp_out_val[i][j+1] * m + sh )
-///             / ( delta_qp_in_val_minus1[i][j+1] + 1 )
-/// for k = qpInVal[i][last] + 1..=57:
-///     ChromaQpTable[i][k] = Clip3(−QpBdOffsetC, 57,
-///                                  ChromaQpTable[i][k−1] + 1)
-/// ```
-///
-/// When `same_qp_table_for_chroma == 1`, `ChromaQpTable[1][k]` is set
-/// equal to `ChromaQpTable[0][k]` for `k ∈ [−QpBdOffsetC, 57]`.
-///
-/// # Spec-text note (eq. 74)
-///
-/// The literal eq. 74 line in the 2020-published PDF lacks the trailing
-/// `)` after `delta_qp_out_val[i][j]`. The bracketing we follow here
-/// closes the `(` opened just before `delta_qp_in_val_minus1[i][j] + 1`,
-/// so the recurrence is
-/// `qpOutVal[i][j] = qpOutVal[i][j−1] + (delta_qp_in_val_minus1[i][j] + 1 − delta_qp_out_val[i][j])`.
-///
-/// # Errata #238 (c) — `startQP` vs `startQp`
-///
-/// The spec text assigns `startQp` (line 4003) but the two eq. 74 seed
-/// reads (lines 4004–4005) are spelled `startQP` — a single-character
-/// case typo of the just-assigned variable (neither spelling is bound
-/// anywhere else in the document). Per the in-repo errata entry
-/// #238 (c), both reads resolve to the line-4003 `startQp`
-/// (`16` when `global_offset_flag == 1`, else `−QpBdOffsetC`), which is
-/// exactly what the single `start_qp` binding below implements. The
-/// errata entry's secondary observation (the unclosed parenthesis in
-/// the `qpOutVal` recurrence) matches the eq. 74 bracketing note above
-/// and remains resolved the same way.
-///
-/// `qpOutVal[]` is **not** used to fill `ChromaQpTable[]` except at
-/// `qpInVal[0]` (line 4011 of the spec text); the per-segment loop
-/// (lines 4015–4019) uses `delta_qp_out_val[]` directly. So the only
-/// observable consequence of this bracketing choice is the value of
-/// `ChromaQpTable[qpInVal[0]] = qpOutVal[0]` (which is bracketed
-/// unambiguously, line 4005). A docs collaborator should confirm
-/// eq. 74's bracketing before any conformance fixture exercises a
-/// `chroma_qp_table_present_flag == 1` stream whose validity check
-/// hinges on `qpOutVal[]`.
+/// Each signed output delta adjusts the rise over the corresponding
+/// input interval. A zero delta gives slope 1. The interpolation uses
+/// the distance between the derived output pivots, including that rise.
+/// Eq. 74 in the 2020 text and its interpolation loop disagree on the
+/// use of the delta. Interpreting it as an adjustment matches the
+/// chroma hashes of the ISO 23094-4 APS stream with a signalled table.
 pub fn build_signalled_chroma_qp_table(
     params: &SignalledChromaQpTableParams,
     bit_depth_chroma_minus8: u32,
@@ -1929,38 +1858,27 @@ fn build_one_signalled_table(
             pivots.delta_qp_out_val.len()
         )));
     }
-    let num_points_minus1 = (n_points - 1) as i32;
-
-    // qpInVal[] / qpOutVal[] derivation (eq. 74 + line 4004 / 4005).
-    let mut qp_in_val = Vec::with_capacity(n_points);
-    let mut qp_out_val = Vec::with_capacity(n_points);
-    // j == 0
-    let delta_in_0 = pivots.delta_qp_in_val_minus1[0] as i32;
-    let delta_out_0 = pivots.delta_qp_out_val[0];
-    qp_in_val.push(start_qp + delta_in_0);
-    qp_out_val.push(start_qp + delta_in_0 + delta_out_0);
-    for j in 1..n_points {
-        let delta_in_j = pivots.delta_qp_in_val_minus1[j] as i32;
-        let delta_out_j = pivots.delta_qp_out_val[j];
-        let qp_in_j = qp_in_val[j - 1] + delta_in_j + 1;
-        // eq. 74 — see module note above re: bracketing.
-        let qp_out_j = qp_out_val[j - 1] + (delta_in_j + 1 - delta_out_j);
-        qp_in_val.push(qp_in_j);
-        qp_out_val.push(qp_out_j);
-    }
-
-    // Spec page 68: "The values of qpInVal[i][j] and qpOutval[i][j] shall
-    // be in the range of −QpBdOffsetC to 57, inclusive." Catch the
-    // qpInVal[] over-run (qpOutVal[] is informational with the eq. 74
-    // bracketing — see fn doc) so we surface bad streams instead of
-    // panicking on the indexing below.
-    for (j, &in_v) in qp_in_val.iter().enumerate() {
-        if !(-qp_bd_offset_c..=57).contains(&in_v) {
+    // Derive both coordinates in a wider type. In particular the signed
+    // Exp-Golomb offset can be much larger than a valid pivot.
+    let mut points = Vec::with_capacity(n_points);
+    let (mut x, mut y) = (i64::from(start_qp), i64::from(start_qp));
+    let valid = i64::from(-qp_bd_offset_c)..=57;
+    for (j, (&dx, &dy)) in pivots
+        .delta_qp_in_val_minus1
+        .iter()
+        .zip(&pivots.delta_qp_out_val)
+        .enumerate()
+    {
+        let span = i64::from(dx) + i64::from(j != 0);
+        x += span;
+        y += span + i64::from(dy);
+        if !valid.contains(&x) || !valid.contains(&y) {
             return Err(Error::invalid(format!(
-                "evc dra: qpInVal[{j}] = {in_v} out of range [{}, 57]",
+                "evc dra: qpInVal[{j}]={x}, qpOutVal[{j}]={y} outside [{}, 57]",
                 -qp_bd_offset_c
             )));
         }
+        points.push((x as i32, y as i32));
     }
 
     let len = (qp_bd_offset_c + 58) as usize;
@@ -1970,8 +1888,8 @@ fn build_one_signalled_table(
     let clip = |v: i32| -> i32 { v.clamp(-qp_bd_offset_c, 57) };
 
     // Anchor: ChromaQpTable[qpInVal[0]] = qpOutVal[0] (line 4011).
-    let qp_in_0 = qp_in_val[0];
-    table[pack(qp_in_0)] = clip(qp_out_val[0]);
+    let (qp_in_0, qp_out_0) = points[0];
+    table[pack(qp_in_0)] = qp_out_0;
 
     // Down-fill below the first pivot (line 4012 / 4013).
     let mut k = qp_in_0 - 1;
@@ -1980,29 +1898,16 @@ fn build_one_signalled_table(
         k -= 1;
     }
 
-    // Per-segment linear interpolation between consecutive pivots
-    // (lines 4015–4019).
-    for j in 0..(num_points_minus1 as usize) {
-        let d_next = pivots.delta_qp_in_val_minus1[j + 1] as i32 + 1;
-        let sh = d_next >> 1;
-        let out_next = pivots.delta_qp_out_val[j + 1];
-        let anchor = table[pack(qp_in_val[j])];
-        let mut m = 1;
-        let mut k = qp_in_val[j] + 1;
-        while k <= qp_in_val[j + 1] {
-            // Spec uses integer division on a numerator that can be
-            // negative when delta_qp_out_val[] is negative; preserve
-            // that semantics by using i32 truncated division (Rust's
-            // `/` matches the spec's truncate-toward-zero behaviour).
-            let v = anchor + (out_next * m + sh) / d_next;
-            table[pack(k)] = clip(v);
-            k += 1;
-            m += 1;
+    for pair in points.windows(2) {
+        let [(x0, y0), (x1, y1)] = [pair[0], pair[1]];
+        let span = x1 - x0;
+        for m in 1..=span {
+            table[pack(x0 + m)] = y0 + ((y1 - y0) * m + (span >> 1)) / span;
         }
     }
 
     // Up-fill above the last pivot (line 4022 / 4023).
-    let qp_in_last = qp_in_val[n_points - 1];
+    let qp_in_last = points[n_points - 1].0;
     let mut k = qp_in_last + 1;
     while k <= 57 {
         table[pack(k)] = clip(table[pack(k - 1)] + 1);
@@ -2024,9 +1929,13 @@ pub(crate) fn table5_qp_c(qpi: i32) -> i32 {
     if qpi < 30 {
         return qpi;
     }
+    // Table 5 prints three 29s at qPi 30..32 and an extra column
+    // at qPi 58, beyond the clipped input range. Dropping one repeated
+    // 29 matches the ISO 23094-4 chroma reconstructions at qPi 31,
+    // 32, 34, 36, 39 and 41 and places the final column at qPi 57.
     const TBL: [i32; 28] = [
-        29, 29, 29, 30, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36, // 30..=43
-        36, 36, 37, 37, 37, 38, 38, 39, 39, 40, 40, 40, 41, 41, // 44..=57
+        29, 29, 30, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36, 36, // 30..=43
+        36, 37, 37, 37, 38, 38, 39, 39, 40, 40, 40, 41, 41, 41, // 44..=57
     ];
     let idx = (qpi.min(57) - 30) as usize;
     TBL[idx]
@@ -2280,8 +2189,8 @@ pub fn derive_dra_chroma_state_joined(
             "evc dra: dra_table_idx must be in [0, 57] on the joined path",
         ));
     }
-    for i in 0..derived.num_ranges {
-        if syntax.dra_scale_value[i] == 0 {
+    for &scale in &syntax.dra_scale_value[..derived.num_ranges] {
+        if scale == 0 {
             return Err(Error::invalid(
                 "evc dra: dra_scale_value[i] == 0 (forbidden by §7.4.7); \
                  joined chromaScale[i] would collapse",
@@ -2432,8 +2341,7 @@ fn out_ranges_c_as_i32(chroma_derived: &DraChromaDerived) -> Vec<i32> {
     // rangesArray[numRangesC].
     let n = chroma_derived.num_ranges_l + 2;
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let v = chroma_derived.out_ranges_c[i];
+    for &v in &chroma_derived.out_ranges_c[..n] {
         let clamped = v.clamp(i32::MIN as i64, i32::MAX as i64);
         out.push(clamped as i32);
     }
@@ -3888,7 +3796,7 @@ mod tests {
     fn round193_default_chroma_qp_table_iqt_off_table5_spot_checks() {
         // sps_iqt_flag == 0 ⇒ Table 5.
         // qPi < 30 ⇒ QpC = qPi.
-        // qPi 30 → 29, qPi 33 → 30, qPi 35 → 32, qPi 43 → 36, qPi 50 → 38,
+        // qPi 30 → 29, qPi 33 → 31, qPi 35 → 32, qPi 43 → 36, qPi 50 → 39,
         // qPi 57 → 41.
         let t = default_chroma_qp_table(false, 0).unwrap();
         assert_eq!(t.cb.qp_bd_offset_c, 0);
@@ -3896,10 +3804,10 @@ mod tests {
         assert_eq!(t.lookup(ChromaIdx::Cb, 10), 10);
         assert_eq!(t.lookup(ChromaIdx::Cb, 29), 29);
         assert_eq!(t.lookup(ChromaIdx::Cb, 30), 29);
-        assert_eq!(t.lookup(ChromaIdx::Cb, 33), 30);
+        assert_eq!(t.lookup(ChromaIdx::Cb, 33), 31);
         assert_eq!(t.lookup(ChromaIdx::Cb, 35), 32);
         assert_eq!(t.lookup(ChromaIdx::Cb, 43), 36);
-        assert_eq!(t.lookup(ChromaIdx::Cb, 50), 38);
+        assert_eq!(t.lookup(ChromaIdx::Cb, 50), 39);
         assert_eq!(t.lookup(ChromaIdx::Cb, 57), 41);
         // Cb and Cr identical under chroma_qp_table_present_flag == 0.
         for qpi in 0..=57 {
@@ -4214,30 +4122,20 @@ mod tests {
 
     #[test]
     fn round195_signalled_chroma_qp_table_two_pivots_interpolates_linearly() {
-        // Two pivots at qPi = 10 and qPi = 20, with
-        // delta_qp_out_val[1] = 10 ⇒ ChromaQpTable[20] − ChromaQpTable[10]
-        // = 10 (slope 1 across a 10-unit input span).
-        //
-        // QpBdOffsetC = 0, startQP = 0:
-        //  * delta_qp_in_val_minus1[0] = 10 ⇒ qpInVal[0] = 10
-        //  * delta_qp_out_val[0] = 5 ⇒ qpOutVal[0] = 15 ⇒ table[10] = 15
-        //  * delta_qp_in_val_minus1[1] = 9 ⇒ qpInVal[1] = 10 + 9 + 1 = 20
-        //  * delta_qp_out_val[1] = 10
-        //  * sh = (9 + 1) >> 1 = 5
-        //  * for k = 11..=20, m = 1..=10:
-        //      table[k] = 15 + (10*m + 5) / 10
+        // Same input span of ten. Cb has no slope adjustment and Cr
+        // subtracts four steps from the output rise.
         let params = SignalledChromaQpTableParams {
             same_qp_table_for_chroma: false,
             global_offset_flag: false,
             tables: vec![
                 SignalledChromaQpTablePivots {
                     delta_qp_in_val_minus1: vec![10, 9],
-                    delta_qp_out_val: vec![5, 10],
+                    delta_qp_out_val: vec![5, 0],
                 },
                 // Cr distinct: just verify it's parsed independently.
                 SignalledChromaQpTablePivots {
                     delta_qp_in_val_minus1: vec![10, 9],
-                    delta_qp_out_val: vec![5, 6],
+                    delta_qp_out_val: vec![5, -4],
                 },
             ],
         };
@@ -4265,6 +4163,37 @@ mod tests {
             t.lookup(ChromaIdx::Cr, 20),
             "Cb and Cr must differ when same_qp_table_for_chroma == 0"
         );
+    }
+
+    #[test]
+    fn signalled_chroma_qp_signed_rise_and_bounds() {
+        // 10-bit, three pivots (16,16), (24,22), (28,27).
+        let mut params = SignalledChromaQpTableParams {
+            same_qp_table_for_chroma: true,
+            global_offset_flag: true,
+            tables: vec![SignalledChromaQpTablePivots {
+                delta_qp_in_val_minus1: vec![0, 7, 3],
+                delta_qp_out_val: vec![0, -2, 1],
+            }],
+        };
+        let t = build_signalled_chroma_qp_table(&params, 2).unwrap();
+        for (x, y) in [
+            (-12, -12),
+            (16, 16),
+            (18, 18),
+            (20, 19),
+            (24, 22),
+            (26, 25),
+            (28, 27),
+            (57, 56),
+        ] {
+            assert_eq!(t.cb.lookup(x), y);
+            assert_eq!(t.cr.lookup(x), y);
+        }
+        for bad in [i32::MAX, i32::MIN, -40, 50] {
+            params.tables[0].delta_qp_out_val[1] = bad;
+            assert!(build_signalled_chroma_qp_table(&params, 2).is_err());
+        }
     }
 
     #[test]
@@ -4845,11 +4774,8 @@ mod tests {
         // `chroma_scale_joined(lumaScales[i], …)` — at minimum not
         // a single constant when the underlying luma scales differ.
         // Verify all are strictly positive (so eq. 1386 reciprocates).
-        for i in 0..out_j.num_ranges_l {
-            assert!(
-                out_j.chroma_scales[i] > 0,
-                "joined chromaScales[{i}] must be > 0"
-            );
+        for (i, &scale) in out_j.chroma_scales[..out_j.num_ranges_l].iter().enumerate() {
+            assert!(scale > 0, "joined chromaScales[{i}] must be > 0");
         }
         // And the joined+unjoined paths produce different states
         // (under three_range_joined the per-range luma scales vary

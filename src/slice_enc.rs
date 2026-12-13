@@ -5,8 +5,7 @@
 //! The emitted bin stream mirrors the decoder's read order bin for bin.
 //! Two entropy shapes, selected by `sps_cm_init_flag`:
 //!
-//! * `cm_init == false` — the Baseline collapse: every regular bin
-//!   shares the single `(ctxTable 0, ctxIdx 0)` context;
+//! * `cm_init == false` — per-element contexts start at (256, 0),
 //! * `cm_init == true` — the §9.3.2.2 context-model initialization
 //!   (Tables 40-90 at the slice QP, initType 0) with the §9.3.4.2.1
 //!   `ctxIdx = ctxIdxOffset + ctxInc` selection per syntax element,
@@ -21,8 +20,8 @@
 //! so the emit is byte-exact under re-decode:
 //!
 //! * per CTU — `split_unit()` quad recursion (§7.3.8.3, `sps_btt_flag
-//!   == 0` shape): `split_cu_flag` on recursable in-picture blocks,
-//!   implicit splits at picture edges, each leaf one SINGLE_TREE
+//!   == 0` shape): `split_cu_flag` on recursable blocks including
+//!   those crossing picture edges, each leaf one SINGLE_TREE
 //!   `coding_unit()` (§7.3.8.3 lines 2788-2795 — the in-leaf INTRA_IBC
 //!   reassignment binds only the CU-internal presence gates, so no
 //!   per-leaf chroma partner CU exists);
@@ -327,10 +326,7 @@ pub fn encode_idr_slice_data(
 /// `deblock_chroma` post-pass, so the output stays byte-exact.
 /// (Prediction during the encode uses un-deblocked samples, exactly
 /// like the decoder — deblocking is a whole-picture post-pass.)
-/// Note the §8.8.2.3 semantics: intra edges derive `bS = 0` and
-/// Table 33 defines `sT` only for `bS ∈ {1, 2, 3}`, so on an all-intra
-/// picture the pass is normatively a no-op — this wiring becomes
-/// pixel-effective once the P encoder lands.
+/// Intra boundaries use the first strength column in Table 33.
 ///
 /// Requirements: 4:2:0 source, dimensions multiples of 4 (the §7.4.3.1
 /// minimum CB), any bit depth the recon chain supports (8..=16).
@@ -346,8 +342,7 @@ pub fn encode_idr_slice_data_with(
 /// selection (round 431): with `cm_init` the emit pass initialises the
 /// §9.3.2.2 Main-profile context tables (initType 0 at `slice_qp`) and
 /// routes every regular bin through the decoder's §9.3.4.2.1
-/// `ctxIdxOffset + ctxInc` selection — the per-syntax-element context
-/// modelling that collapses the Baseline single-context rate penalty.
+/// `ctxIdxOffset + ctxInc` selection.
 /// The caller must signal `sps_cm_init_flag = 1` in the SPS
 /// ([`crate::headers_enc::EncSequenceConfig::cm_init`]).
 pub fn encode_idr_slice_data_opts(
@@ -900,6 +895,7 @@ fn decide_leaf_at(
         let refs = ctx.recon.fetch_intra_refs(x0, y0, w, h, 0);
         let mut best: Option<BaselineLumaCand> = None;
         let mut best_cost = f64::INFINITY;
+        let ranks = crate::intra::baseline_ranks(&ctx.side_info, x0, y0);
         for (mode_idx, &mode) in MODES.iter().enumerate() {
             let rdoq = RdoqInputs::new(model, ctx.lambda, sel, 0, MainCtxTable::CbfLuma);
             let (levels, cbf, res, dist) = quantize_block(
@@ -914,7 +910,7 @@ fn decide_leaf_at(
                 Some(&rdoq),
                 spec,
             )?;
-            let mode_bits = model.measure(|m| emit_intra_pred_mode(m, sel, mode_idx));
+            let mode_bits = model.measure(|m| emit_intra_pred_mode(m, sel, ranks[mode_idx]));
             let bits = mode_bits
                 + luma_tail_bits(
                     model,
@@ -1228,22 +1224,12 @@ pub(crate) fn quantize_residual(
 /// `TransCoeffLevel` unit at `Qp′Y` (eq. 1043),
 ///
 /// ```text
-/// Δ = levelScale[ Qp′ % 6 ] · 2^( Qp′ / 6 ) / 2^10
+/// Δ = levelScale[ Qp′ % 6 ] · 2^( Qp′ / 6 ) / 64
 /// ```
 ///
-/// — eq. 1059's `levelScale << ( qP / 6 ) >> bdShift` (eq. 1056:
-/// `BitDepth + Log2( nTbS ) − 5`) carried through the eq. 1062 kernels
-/// (row norm² `nTbS · 64²`) and the eq. 1053/1055 `( 20 − BitDepth ) +
-/// 7` renormalisation: the bit-depth and size terms cancel, leaving the
-/// step above for every TB shape (rectangular shapes via `rectNorm`,
-/// eq. 1058, to within its 181/128 rounding). At 8 bits, Qp′ 32 gives
-/// Δ ≈ 1.6 and Qp′ 51 ≈ 14 — this chain's QP scale is 24 finer than
-/// the classic `2^(( QP − 4 ) / 6)` step, which is why the historical
-/// `0.57 · 2^(( qp − 12 ) / 3)` (right for that classic step) sat ~256×
-/// too high here and drove every inter picture into the skip ladder.
-/// `RD_LAMBDA_SCALE` is the classic constant re-expressed in Δ²
-/// (`0.57 · 2^(( QP − 12 ) / 3) / Δ_classic( QP )²`, QP-independent), then
-/// tuned on the crate's corpus (see the CHANGELOG round-455 entry).
+/// This includes the §8.7.3 coefficient scale, transform normalization
+/// and final shifts. For rectangular blocks the 181/128 approximation
+/// introduces a small rounding difference.
 ///
 /// Evaluated without transcendental calls (`2^( Qp′ / 6 )` is an exact
 /// power of two here since Δ² only needs `2^( 2 · ⌊Qp′ / 6⌋ )`), so
@@ -1259,7 +1245,7 @@ pub(crate) fn rd_lambda(qp: i32, bit_depth: u32) -> f64 {
 /// *their* step.
 pub(crate) fn rd_lambda_at_qp_prime(qp_prime: i32) -> f64 {
     let ls = f64::from(crate::dequant::LEVEL_SCALE_BASELINE[qp_prime.rem_euclid(6) as usize]);
-    let step = ls * 2f64.powi(qp_prime.div_euclid(6)) / 1024.0;
+    let step = ls * 2f64.powi(qp_prime.div_euclid(6)) / 64.0;
     RD_LAMBDA_SCALE * step * step
 }
 
@@ -1415,16 +1401,11 @@ pub(crate) fn restore_region(
 // ---------------------------------------------------------------------
 
 /// `intra_pred_mode` — U over Table 62 with the Table 95 ctxInc (bin0
-/// → 0, later bins → 1) under `cm_init`; all bins on (0, 0) under the
-/// Baseline collapse. The decoder reads it via `decode_u_regular`
+/// → 0, later bins → 1) in both entropy shapes. See `decode_u_regular`
 /// (63-bin compat cap).
 pub(crate) fn emit_intra_pred_mode<S: BinSink>(enc: &mut S, sel: CtxSel, mode_idx: usize) {
     let table = MainCtxTable::IntraPredMode;
-    let (t, off) = if sel.cm_init {
-        (table.as_usize(), table.ctx_idx_offset(sel.init_type))
-    } else {
-        (0, table.cm0_ctx_idx_offset(sel.init_type))
-    };
+    let (t, off) = sel.ctx(table, 0);
     enc.encode_u_regular_capped(mode_idx as u32, 63, t, |bin_idx| {
         off + (bin_idx as usize).min(1)
     });
@@ -1450,7 +1431,10 @@ fn emit_leaf<S: BinSink>(
     qp_delta: Option<i32>,
 ) {
     match plan.intra {
-        IntraSel::Baseline(mode_idx) => emit_intra_pred_mode(enc, sel, mode_idx),
+        IntraSel::Baseline(mode_idx) => {
+            let ranks = crate::intra::baseline_ranks(grid, x0, y0);
+            emit_intra_pred_mode(enc, sel, ranks[mode_idx]);
+        }
         IntraSel::Eipd { mode_y, chroma_raw } => {
             let lists = intra_enc::mode_lists(grid, pic_w, pic_h, x0, y0, log2_w);
             intra_enc::emit_luma_selector(enc, sel, intra_enc::selector_for(&lists, mode_y));
@@ -1567,16 +1551,22 @@ pub fn emit_residual_rle<S: BinSink>(
         } else {
             // Table 95, sps_cm_init_flag == 0 rows: bin 0 is
             // `cIdx == 0 ? 0 : 2`, later bins `cIdx == 0 ? 1 : 3`, on
-            // the shared ctxTable 0 at each element's Table-39 offset.
+            // each element's Table-39 offset.
             let chroma = if c_idx == 0 { 0 } else { 2 };
             let zr_off = MainCtxTable::CoeffZeroRun.cm0_ctx_idx_offset(sel.init_type);
-            enc.encode_u_regular_capped(zero_run, zero_run_c_max, 0, |bin_idx| {
-                zr_off + chroma + (bin_idx.min(1) as usize)
-            });
+            enc.encode_u_regular_capped(
+                zero_run,
+                zero_run_c_max,
+                MainCtxTable::CoeffZeroRun.as_usize(),
+                |bin_idx| zr_off + chroma + (bin_idx.min(1) as usize),
+            );
             let lv_off = MainCtxTable::CoeffAbsLevelMinus1.cm0_ctx_idx_offset(sel.init_type);
-            enc.encode_u_regular_capped(lvl_minus1, 32767, 0, |bin_idx| {
-                lv_off + chroma + (bin_idx.min(1) as usize)
-            });
+            enc.encode_u_regular_capped(
+                lvl_minus1,
+                32767,
+                MainCtxTable::CoeffAbsLevelMinus1.as_usize(),
+                |bin_idx| lv_off + chroma + (bin_idx.min(1) as usize),
+            );
         }
         enc.encode_bypass(u8::from(level < 0));
         if scan_pos < total - 1 {
@@ -1638,8 +1628,9 @@ mod tests {
         inputs
     }
 
-    fn decode_inputs(qp: i32) -> SliceDecodeInputs {
+    fn decode_inputs(qp: i32) -> SliceDecodeInputs<'static> {
         SliceDecodeInputs {
+            chroma_qp_table: None,
             slice_qp: qp,
             sps_iqt_flag: false,
             bit_depth_luma: 8,
@@ -1709,7 +1700,7 @@ mod tests {
     /// must (a) consume every bin cleanly and (b) reconstruct
     /// byte-exactly the encoder's recon, across a size × QP ×
     /// `sps_cm_init_flag` matrix that covers CTU-aligned, sub-CTU and
-    /// implicit-boundary-split shapes on both entropy shapes.
+    /// picture-edge splits on both entropy shapes.
     #[test]
     fn round_trip_recon_exact_size_qp_matrix() {
         for &cm_init in &[false, true] {
@@ -2048,26 +2039,23 @@ mod tests {
         );
     }
 
-    /// The `sps_cm_init_flag == 1` entropy shape must never lose to the
-    /// Baseline single-context collapse on the busy synthetic frame:
-    /// strictly fewer payload bytes at every QP (the per-element
-    /// context modelling is precisely the rate win the r429 README
-    /// promised). Since round 455 the RD decisions are costed against
-    /// each shape's own contexts, so the two reconstructions may
-    /// legitimately differ — only the rate ordering is pinned.
+    /// Both models adapt independently per syntax element, so either
+    /// model may win. Pin both sizes at each QP, including the reversal
+    /// on the sparsest residuals.
     #[test]
-    fn cm_init_shrinks_payload_at_every_qp() {
+    fn entropy_model_payload_sizes_across_qp() {
         let (w, h) = (128u32, 96u32);
         let src = synth_picture(w, h, 0xFEED_BEEF);
-        for &qp in &[4i32, 16, 28, 40, 51] {
+        for (qp, base_bytes, trained_bytes) in [
+            (4, 5707, 5545),
+            (16, 3413, 3102),
+            (28, 1301, 1256),
+            (40, 606, 581),
+            (51, 172, 193),
+        ] {
             let (p0, _, _) = encode_idr_slice_data_opts(&src, qp, false, false).unwrap();
             let (p1, _, _) = encode_idr_slice_data_opts(&src, qp, false, true).unwrap();
-            assert!(
-                p1.len() < p0.len(),
-                "qp {qp}: cm_init payload {} must beat baseline {}",
-                p1.len(),
-                p0.len()
-            );
+            assert_eq!((p0.len(), p1.len()), (base_bytes, trained_bytes), "qp {qp}");
         }
     }
 

@@ -176,7 +176,7 @@ pub fn parse(
     ctx: &SliceParseContext,
 ) -> Result<SliceHeader> {
     let mut br = BitReader::new(rbsp);
-    parse_from_bitreader(&mut br, nal_unit_type, ctx)
+    parse_from_bitreader(&mut br, nal_unit_type, ctx, ReferenceCoding::Published)
 }
 
 /// Parse the slice header off an existing [`BitReader`], leaving the
@@ -195,13 +195,67 @@ pub fn parse_consume(
     nal_unit_type: NalUnitType,
     ctx: &SliceParseContext,
 ) -> Result<SliceHeader> {
-    parse_from_bitreader(br, nal_unit_type, ctx)
+    parse_from_bitreader(br, nal_unit_type, ctx, ReferenceCoding::Published)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReferenceCoding {
+    Published,
+    Conformance,
+}
+
+/// Parse an inter header including its tile entry points. ISO/IEC 23094-4
+/// streams such as ADCC_B and CM_INIT_A use ue(v) for the SPS list index
+/// and one bit for the collocated reference. Sections 7.3.4 and 7.4.5
+/// describe a fixed-width list index and ue(v) for the collocated reference.
+/// The public syntax readers retain that published interpretation.
+///
+/// There is no in-band selector. Prefer the conformance coding when its
+/// indices, entry points and zero padding are valid, then retry the
+/// published coding from the start. Some headers can satisfy both.
+pub(crate) fn parse_non_idr<T>(
+    rbsp: &[u8],
+    ctx: &SliceParseContext,
+    default_active_minus1: [u32; 2],
+    read_tiles: impl Fn(&SliceHeader, &mut BitReader) -> Result<T>,
+) -> Result<(SliceHeader, T, usize)> {
+    let read = |coding| {
+        let mut br = BitReader::new(rbsp);
+        let header = parse_from_bitreader(&mut br, NalUnitType::NonIdr, ctx, coding)?;
+        let active_minus1 = if header.num_ref_idx_active_override_flag {
+            header.num_ref_idx_active_minus1
+        } else {
+            default_active_minus1
+        };
+        if header.col_pic_ref_idx > active_minus1[header.col_pic_list_idx as usize] {
+            return Err(Error::invalid(
+                "evc slice: collocated reference outside active list",
+            ));
+        }
+        let tiles = read_tiles(&header, &mut br)?;
+        if coding == ReferenceCoding::Conformance {
+            let padding = (8 - br.bit_position() % 8) % 8;
+            if br.u(padding as u32)? != 0 {
+                return Err(Error::invalid("evc slice: nonzero alignment padding"));
+            }
+        } else {
+            br.align_to_byte();
+        }
+        Ok((header, tiles, (br.bit_position() / 8) as usize))
+    };
+    if (ctx.sps_rpl_flag || ctx.sps_admvp_flag)
+        && let Ok(result) = read(ReferenceCoding::Conformance)
+    {
+        return Ok(result);
+    }
+    read(ReferenceCoding::Published)
 }
 
 fn parse_from_bitreader(
     br: &mut BitReader,
     nal_unit_type: NalUnitType,
     ctx: &SliceParseContext,
+    coding: ReferenceCoding,
 ) -> Result<SliceHeader> {
     let slice_pic_parameter_set_id = br.ue()?;
     if slice_pic_parameter_set_id > 63 {
@@ -358,8 +412,10 @@ fn parse_from_bitreader(
             if ref_pic_list_sps_flag[i] {
                 let signal_idx = n_in_sps > 1 && (i == 0 || ctx.rpl1_idx_present_flag);
                 if signal_idx {
-                    let bits = ceil_log2(n_in_sps);
-                    ref_pic_list_idx[i] = br.u(bits)?;
+                    ref_pic_list_idx[i] = match coding {
+                        ReferenceCoding::Published => br.u(ceil_log2(n_in_sps))?,
+                        ReferenceCoding::Conformance => br.ue()?,
+                    };
                     if ref_pic_list_idx[i] >= n_in_sps {
                         return Err(Error::invalid(format!(
                             "evc slice: ref_pic_list_idx[{i}] {} out of range (0..{n_in_sps})",
@@ -429,7 +485,10 @@ fn parse_from_bitreader(
                     col_pic_list_idx = br.u1()? as u8;
                     col_source_mvp_list_idx = br.u1()? as u8;
                 }
-                col_pic_ref_idx = br.ue()?;
+                col_pic_ref_idx = match coding {
+                    ReferenceCoding::Published => br.ue()?,
+                    ReferenceCoding::Conformance => br.u1()?,
+                };
             }
         }
     }
@@ -1236,6 +1295,70 @@ mod tests {
         assert_eq!(sh.slice_rpls_idx[1], 2);
         assert!(sh.slice_rpl[0].is_none());
         assert!(sh.slice_rpl[1].is_none());
+    }
+
+    #[test]
+    fn decoder_retries_published_reference_coding() {
+        let ctx = SliceParseContext {
+            single_tile_in_pic_flag: true,
+            sps_rpl_flag: true,
+            num_ref_pic_lists_in_sps_l0: 4,
+            num_ref_pic_lists_in_sps_l1: 4,
+            ..Default::default()
+        };
+        let mut e = BitEmitter::new();
+        e.ue(0); // PPS
+        e.ue(1); // P
+        e.u(1, 1); // use SPS list
+        e.u(2, 0); // fixed-width index. Reading ue(v) here exceeds the list.
+        e.u(1, 0); // default active counts
+        e.u(1, 0); // deblocking
+        e.u(6, 21);
+        e.se(0);
+        e.se(0);
+        e.finish_with_trailing_bits();
+        let (decoded, (), _) = parse_non_idr(&e.into_bytes(), &ctx, [0, 0], |_, _| Ok(())).unwrap();
+        assert_eq!(decoded.ref_pic_list_idx, [0, 0]);
+        assert_eq!(decoded.slice_qp, 21);
+    }
+
+    #[test]
+    fn inter_header_with_variable_list_index_and_one_bit_col_ref() {
+        let ctx = SliceParseContext {
+            single_tile_in_pic_flag: true,
+            sps_rpl_flag: true,
+            sps_admvp_flag: true,
+            num_ref_pic_lists_in_sps_l0: 20,
+            num_ref_pic_lists_in_sps_l1: 20,
+            ..Default::default()
+        };
+        for col in 0..=1 {
+            let mut e = BitEmitter::new();
+            e.ue(0); // PPS
+            e.ue(0); // B
+            e.u(1, 1); // use SPS list
+            e.ue(17);
+            e.u(1, 0); // default active reference counts
+            e.u(1, 1); // temporal MVP assigned
+            e.u(1, 1); // collocated list
+            e.u(1, 0); // source list
+            e.u(1, col);
+            e.u(1, 0); // deblocking
+            e.u(6, 35);
+            e.se(1);
+            e.se(-1);
+            let bytes = e.bit_position().div_ceil(8) as usize;
+            let mut rbsp = e.into_bytes();
+            rbsp.push(0xAB);
+            let (sh, (), start) = parse_non_idr(&rbsp, &ctx, [1, 1], |_, _| Ok(())).unwrap();
+            assert_eq!(sh.ref_pic_list_idx, [17, 17]);
+            assert_eq!(sh.col_pic_ref_idx, col);
+            assert_eq!(
+                (sh.slice_qp, sh.slice_cb_qp_offset, sh.slice_cr_qp_offset),
+                (35, 1, -1)
+            );
+            assert_eq!(start, bytes);
+        }
     }
 
     #[test]

@@ -1,79 +1,17 @@
 //! Pure-Rust **EVC** — MPEG-5 Essential Video Coding (ISO/IEC 23094-1).
 //!
-//! Round-10 status: a working **Baseline-profile IDR + P + B** decoder
-//! with residual coding (RLE + dequant + IDCT for nTbS up to 64),
-//! deblocking (§8.8.2 luma + chroma path), Main-profile CABAC init
-//! tables (Tables 40-90, §9.3.4.2 ctxInc helpers, eq. 1425/1426),
-//! full **reference-picture-list parsing** (§7.3.7 / §7.4.8) for
-//! non-IDR slices (`sps_rpl_flag = 1`), the **HMVP candidate list**
-//! (§8.5.2.7 / §8.5.2.4.4) wired through the inter pipeline, the
-//! round-9 **multi-ref DPB + POC reordering**, and the round-10
-//! **spatial-neighbour MV grid AMVP** (§8.5.2.4) +
-//! **LTRP RPL → DPB resolution** (§8.3.2 / §8.3.5) +
-//! **`flush()` drain** of the output queue.
+//! Use [`probe`] for stream metadata or [`register`] to install both
+//! codec factories. The encoder and decoder consume or produce
+//! length-prefixed NAL units.
 //!
-//! The crate decomposes into:
+//! The decoder is experimental. Some intra-only streams match the
+//! reference hashes. Other streams diverge during the first picture
+//! or in subsequent frames. The [ISO/IEC 23094-4 test results][iso]
+//! include instructions for reproducing both conformance runs.
 //!
-//! * [`bitreader`] — MSB-first bit reader (§9.2 helpers).
-//! * [`nal`] — 2-byte NAL header (§7.3.1.2) + length-prefixed framing.
-//! * [`sps`] / [`pps`] / [`aps`] — parameter-set parsers (§7.3.2.x).
-//! * [`slice_header`] — `slice_header()` parse (§7.3.4).
-//! * [`cabac`] — full CABAC parsing process (§9.3): arithmetic decoding
-//!   engine (regular + bypass + terminate) plus the FL / U / TR / EGk
-//!   binarization helpers. The Baseline `sps_cm_init_flag == 0` path uses
-//!   a single ctxTable=0 / ctxIdx=0 context.
-//! * [`cabac_init`] — Main-profile (`sps_cm_init_flag == 1`) initValue
-//!   tables (Tables 40-90 of §9.3.5) + the §9.3.2.2 init pipeline
-//!   ([`cabac_init::init_main_profile_contexts`]) + the §9.3.4.2 per-
-//!   syntax-element ctxInc helpers (`btt_split_flag`,
-//!   `last_sig_coeff_x/y_prefix`, `sig_coeff_flag`,
-//!   `coeff_abs_level_greaterA/B_flag`, etc.).
-//! * [`slice_data`] — `slice_data()` walker plus the round-3 IDR pixel
-//!   pipeline ([`slice_data::decode_baseline_idr_slice`]) **and** the
-//!   round-4 inter pipeline ([`slice_data::decode_baseline_inter_slice`]).
-//! * [`intra`] — intra prediction (§8.4.4) for the Baseline 5-mode set
-//!   (DC, HOR, VER, UL, UR; `sps_eipd_flag == 0` path).
-//! * [`inter`] — round-4 inter prediction (§8.5): MV resolution + 8-tap
-//!   luma + 4-tap chroma sub-pel interpolation (Tables 25 / 27 — Baseline
-//!   subset only) + AMVP candidate construction + default-weighted bipred.
-//! * [`transform`] — inverse DCT-II for nTbS ∈ {2, 4, 8, 16, 32, 64}
-//!   (eq. 1062-1076). The 64-point matrix is built from the closed-form
-//!   `M[m][n] = round(64·√2·cos(π·m·(2n+1)/128))` (m≥1, `M[0][n]`=64),
-//!   verified against every printed entry of eq. 1072 / 1074.
-//! * [`dequant`] — scaling + transform + final renorm (§8.7.2 / §8.7.3 /
-//!   §8.7.4) for the `sps_iqt_flag == 0` Baseline path.
-//! * [`picture`] — yuv420p 8-bit picture buffer + per-CU intra
-//!   reconstruct glue (§8.7.5).
-//! * [`decoder`] — registered decoder factory returning a working
-//!   `Decoder` for Baseline IDR + P/B bitstreams (8-bit 4:2:0, no
-//!   residuals, single reference).
-//! * [`rpl`] — round-8 `ref_pic_list_struct()` parser (§7.3.7 /
-//!   §7.4.8). Handles STRP + LTRP entries with the per-entry
-//!   `delta_poc_st` / `strp_entry_sign_flag` / `poc_lsb_lt` shape.
-//! * [`hmvp`] — round-8 history-based MV prediction (§8.5.2.7 LRU
-//!   update + §8.5.2.4.4 derive_default_mv walk). 23-entry list with
-//!   per-CTU-row reset.
+//! [iso]: https://github.com/OxideAV/oxideav-evc#isoiec-23094-4-conformance
 //!
-//! Round-8 deliberate omissions (pending follow-up rounds):
-//!
-//! * 10-bit support,
-//! * advanced deblocking (`sps_addb_flag = 1` — round-6 supports the
-//!   `sps_addb_flag = 0` baseline filter only, now for both luma and
-//!   chroma; addb is a Main-profile feature),
-//! * multi-reference DPB + reference list reordering (round 8 parses
-//!   the RPL and the slice-side `num_ref_idx_active_minus1[]`, but the
-//!   inter pipeline still keys off the previous picture only),
-//! * **Main-profile decode** — round 7 lands the CABAC infrastructure
-//!   (Tables 40-90 + ctxInc helpers); round 8 lands the RPL parse path
-//!   and the HMVP candidate list. The actual Main-profile syntax
-//!   decode (BTT / SUCO / ADMVP / EIPD / IBC / ATS / ADCC / ALF / DRA
-//!   / AMVR / MMVD / affine / DMVR) still bubbles up
-//!   `Error::Unsupported`.
-//!
-//! All section / clause numbers refer to **ISO/IEC 23094-1:2020(E)** at
-//! `docs/video/evc/ISO_IEC_23094-1-EVC-2020.pdf`. Every module is
-//! spec-only — clauses, equations, and table numbers cite the
-//! Recommendation directly.
+//! Clause, equation and table references refer to ISO/IEC 23094-1:2020(E).
 
 // Internal syntax/recon plumbing — kept `pub` so tests and fixture tooling
 // can drive each stage directly, but `#[doc(hidden)]` so the documented API
@@ -260,10 +198,7 @@ fn info_from_nal(nal_ref: &nal::NalRef<'_>) -> Option<EvcFileInfo> {
 /// across the rest of the RBSP. Returns the [`slice_data::SliceWalkStats`]
 /// once the engine terminates cleanly.
 ///
-/// **Round-2 scope**: Baseline-profile IDR slices only. Errors out on any
-/// SPS toolset combination not yet supported by the walker (see
-/// [`slice_data::walk_baseline_idr_slice`] for the constraint set).
-// Internal round-2 harness over hidden parser types — not a stable API.
+/// This syntax-only helper accepts a subset of Baseline IDR slices.
 #[doc(hidden)]
 pub fn walk_idr_slice(
     sps: &sps::Sps,
@@ -379,15 +314,8 @@ pub fn walk_idr_slice(
     slice_data::walk_baseline_idr_slice(slice_data_bytes, inputs)
 }
 
-/// **Round-3** end-to-end decode of a Baseline-profile IDR slice.
-///
-/// Mirrors [`walk_idr_slice`] but invokes the pixel-emission pipeline:
-/// returns a freshly-reconstructed [`picture::YuvPicture`] populated by
-/// per-CU intra prediction and the spec's picture-construction step
-/// (§8.7.5). Round-3 fixtures must use `cbf_luma == cbf_cb == cbf_cr ==
-/// 0` for every CU; non-zero CBFs trigger `Error::Unsupported` (round-4
-/// scope).
-// Internal round-3 harness over hidden parser types — not a stable API.
+/// Reconstruct one single-tile IDR slice and collect decoding statistics.
+/// Use [`decode_idr_slice_full`] for tiled pictures and filter metadata.
 #[doc(hidden)]
 pub fn decode_idr_slice(
     sps: &sps::Sps,
@@ -395,35 +323,6 @@ pub fn decode_idr_slice(
     slice_nal_rbsp: &[u8],
 ) -> oxideav_core::Result<(picture::YuvPicture, slice_data::SliceDecodeStats)> {
     use oxideav_core::Error;
-    // Round 384: sps_admvp_flag no longer gates the IDR path — the ADMVP
-    // toolset only alters inter coding-unit syntax (§7.3.8.4) and the
-    // slice-header temporal-MVP group (P/B only); an intra slice decodes
-    // identically under either value.
-    // Round 391: sps_btt_flag and sps_suco_flag are lifted — the pixel
-    // walker decodes the full §7.3.8.3 split_unit() syntax (BTT split
-    // group + split_unit_coding_order_flag) via the threaded
-    // `CodingTreeGates`.
-    // Round 397: sps_cm_init_flag is lifted — the walkers initialise the
-    // §9.3.2.2 Main-profile context tables at the slice QP and route
-    // every regular bin through the §9.3.4.2.1
-    // `ctxIdx = ctxIdxOffset + ctxInc` selection (`CtxSel`).
-    // Round 397: sps_dquant_flag is lifted — the walkers thread the
-    // §7.3.8.3 cuQpDeltaCode marks, the §7.3.8.5 code/latch presence
-    // gate and the §8.7.1 eq. 1042 QpY chain.
-    // Round 397: sps_eipd_flag is lifted — the coding_unit() walker
-    // decodes the §7.3.8.4 MPM/PIMS/rem-mode group + the chroma mode
-    // and reconstructs through the §8.4.4 EIPD kernels.
-    // Round 397: sps_adcc_flag is lifted — residual_coding() routes to
-    // the §7.3.8.8 residual_coding_adv() layer.
-    // Round 397: sps_addb_flag is lifted — deblocking dispatches to the
-    // §8.8.3 advanced filter.
-    // Round 404: sps_ats_flag is lifted on the IDR path — the intra
-    // `transform_unit()` reads the §7.3.8.5 `ats_cu_intra_flag` group and
-    // the §8.7.4.2 DST-VII / DCT-VIII kernels drive the luma inverse
-    // transform (an IDR slice has no inter CUs, so ATS-intra fully covers
-    // it). `CodingTreeGates::from_sps` carries `sps_ats_flag` to the walker.
-    // sps_alf_flag and sps_dra_flag are handled by the round-11 post-filter
-    // pipeline and no longer gate this function.
     if !pps.single_tile_in_pic_flag {
         return Err(Error::unsupported(
             "evc decode_idr_slice: round-3 requires single_tile_in_pic_flag == 1",
@@ -477,6 +376,7 @@ pub fn decode_idr_slice(
     let decode = slice_data::SliceDecodeInputs {
         slice_qp,
         sps_iqt_flag: sps.sps_iqt_flag,
+        chroma_qp_table: sps.chroma_qp_table.as_ref(),
         bit_depth_luma: sps.bit_depth_y(),
         bit_depth_chroma: sps.bit_depth_c(),
         enable_deblock: false, // round-3 fixtures keep deblock off
@@ -678,6 +578,7 @@ pub fn decode_idr_slice_full(
     let decode = slice_data::SliceDecodeInputs {
         slice_qp: header.slice_qp as i32,
         sps_iqt_flag: sps.sps_iqt_flag,
+        chroma_qp_table: sps.chroma_qp_table.as_ref(),
         bit_depth_luma: sps.bit_depth_y(),
         bit_depth_chroma: sps.bit_depth_c(),
         enable_deblock: header.slice_deblocking_filter_flag,
@@ -778,12 +679,10 @@ fn parse_slice_header_consume(
     Ok(())
 }
 
-/// Register the EVC implementation with a codec registry: the working
-/// Baseline/Main decoder plus the encoder (round 429 intra bootstrap;
-/// round 431 `sps_cm_init_flag` context modelling and low-delay P
-/// GOPs). The dual-API convention holds — [`decoder::make_decoder`]
-/// and [`encoder::make_encoder`] stay directly callable alongside the
-/// registry factories.
+/// Register the experimental EVC decoder and encoder.
+///
+/// The same factories are available directly as [`decoder::make_decoder`]
+/// and [`encoder::make_encoder`].
 pub fn register(reg: &mut CodecRegistry) {
     let caps = CodecCapabilities::video("evc_sw")
         .with_lossy(true)
@@ -1013,13 +912,13 @@ mod tests {
         //   4× (intra_pred_mode + cbf_cb + cbf_cr + cbf_luma)
         //   then terminate(true).
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // CTB split = 1
+        enc.encode_decision(41, 0, 1); // CTB split = 1
         for _ in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split = 0
-            enc.encode_decision(0, 0, 0); // intra_pred_mode
-            enc.encode_decision(0, 0, 0); // cbf_cb
-            enc.encode_decision(0, 0, 0); // cbf_cr
-            enc.encode_decision(0, 0, 0); // cbf_luma
+            enc.encode_decision(41, 0, 0); // child split = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode
+            enc.encode_decision(76, 0, 0); // cbf_cb
+            enc.encode_decision(77, 0, 0); // cbf_cr
+            enc.encode_decision(75, 0, 0); // cbf_luma
         }
         enc.encode_terminate(true);
         let slice_data_bytes = enc.finish();
@@ -1238,14 +1137,14 @@ mod tests {
         // leaf intra_pred_mode = 0 (one "0" bin), cbf_luma = cbf_cb =
         // cbf_cr = 0 (no residual_coding fires).
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // CTB split_cu_flag = 1
+        enc.encode_decision(41, 0, 1); // CTB split_cu_flag = 1
         for _ in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split_cu_flag = 0 (leaf)
+            enc.encode_decision(41, 0, 0); // child split_cu_flag = 0 (leaf)
             // one SINGLE_TREE CU per leaf (§7.3.8.3 lines 2788-2795)
-            enc.encode_decision(0, 0, 0); // intra_pred_mode_idx = 0 (one "0" bin)
-            enc.encode_decision(0, 0, 0); // cbf_cb = 0
-            enc.encode_decision(0, 0, 0); // cbf_cr = 0
-            enc.encode_decision(0, 0, 0); // cbf_luma = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode_idx = 0 (one "0" bin)
+            enc.encode_decision(76, 0, 0); // cbf_cb = 0
+            enc.encode_decision(77, 0, 0); // cbf_cr = 0
+            enc.encode_decision(75, 0, 0); // cbf_luma = 0
         }
         enc.encode_terminate(true);
         slice_rbsp.extend_from_slice(&enc.finish());
@@ -1318,20 +1217,20 @@ mod tests {
         }
         let mut slice_rbsp = hdr.into_bytes();
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 0); // split_cu_flag = 0 → unsplit 64×64 CB
+        enc.encode_decision(41, 0, 0); // split_cu_flag = 0 → unsplit 64×64 CB
         // one SINGLE_TREE CU: DC mode + one DC coefficient.
-        enc.encode_decision(0, 0, 0); // intra_pred_mode = 0 (DC)
-        enc.encode_decision(0, 0, 0); // cbf_cb = 0
-        enc.encode_decision(0, 0, 0); // cbf_cr = 0
-        enc.encode_decision(0, 0, 1); // cbf_luma = 1
-        enc.encode_decision(0, 0, 0); // coeff_zero_run = 0
-        enc.encode_decision(0, 0, 1); // coeff_abs_level_minus1 bin 0
+        enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
+        enc.encode_decision(76, 0, 0); // cbf_cb = 0
+        enc.encode_decision(77, 0, 0); // cbf_cr = 0
+        enc.encode_decision(75, 0, 1); // cbf_luma = 1
+        enc.encode_decision(84, 0, 0); // coeff_zero_run = 0
+        enc.encode_decision(85, 0, 1); // coeff_abs_level_minus1 bin 0
         for _ in 1..63 {
-            enc.encode_decision(0, 1, 1); // coeff_abs_level_minus1 = 63
+            enc.encode_decision(85, 1, 1); // coeff_abs_level_minus1 = 63
         }
-        enc.encode_decision(0, 1, 0); // U terminator → level 64
+        enc.encode_decision(85, 1, 0); // U terminator → level 64
         enc.encode_bypass(0); // sign = +
-        enc.encode_decision(0, 0, 1); // coeff_last_flag = 1
+        enc.encode_decision(86, 0, 1); // coeff_last_flag = 1
         enc.encode_terminate(true);
         slice_rbsp.extend_from_slice(&enc.finish());
 
@@ -1384,13 +1283,13 @@ mod tests {
         }
         let mut idr_rbsp = hdr.into_bytes();
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // CTB split = 1
+        enc.encode_decision(41, 0, 1); // CTB split = 1
         for _ in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split = 0
-            enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-            enc.encode_decision(0, 0, 0); // cbf_cb = 0
-            enc.encode_decision(0, 0, 0); // cbf_cr = 0
-            enc.encode_decision(0, 0, 0); // cbf_luma = 0
+            enc.encode_decision(41, 0, 0); // child split = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+            enc.encode_decision(76, 0, 0); // cbf_cb = 0
+            enc.encode_decision(77, 0, 0); // cbf_cr = 0
+            enc.encode_decision(75, 0, 0); // cbf_luma = 0
         }
         enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&enc.finish());
@@ -1432,6 +1331,14 @@ mod tests {
         assert_eq!(video.planes[2].data.len(), 32 * 32);
     }
 
+    // These fixtures contain a single 32×32 picture. Signal the split of
+    // its 64×64 root, then the unsplit top-left child. The other children
+    // fall outside the picture and consume no bins.
+    fn encode_32x32_leaf(enc: &mut crate::cabac::CabacEncoder, ctx: usize) {
+        enc.encode_decision(41, ctx, 1);
+        enc.encode_decision(41, ctx, 0);
+    }
+
     /// **Round-4 end-to-end fixture through `make_decoder`.** Push an
     /// SPS + PPS + IDR + P-slice sequence into the registered EVC
     /// decoder. The IDR is a uniform grey 32×32 picture; the P-slice is
@@ -1460,17 +1367,12 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        // 32x32 single leaf at log2 = 5 (no split needed since
-        // log2 == ctb_log2_size_y → no split_cu_flag emitted in walker
-        // path? Actually log2 > min so split is emitted).
-        // With ctb_log2 = 5 and min_cb_log2 = 4, the CTU is 32×32, and
-        // we want a single 32x32 leaf → split_cu_flag = 0.
-        idr_enc.encode_decision(0, 0, 0); // split_cu_flag = 0 at CTB
+        encode_32x32_leaf(&mut idr_enc, 0);
         // one SINGLE_TREE CU (32x32):
-        idr_enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-        idr_enc.encode_decision(0, 0, 0); // cbf_cb
-        idr_enc.encode_decision(0, 0, 0); // cbf_cr
-        idr_enc.encode_decision(0, 0, 0); // cbf_luma
+        idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+        idr_enc.encode_decision(76, 0, 0); // cbf_cb
+        idr_enc.encode_decision(77, 0, 0); // cbf_cr
+        idr_enc.encode_decision(75, 0, 0); // cbf_luma
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
 
@@ -1491,11 +1393,11 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0 at CTB
+        encode_32x32_leaf(&mut p_enc, 1);
         // Single-tree inter CU:
-        p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+        p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
-            p_enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx_l0 = 3 prefix (3 ones)
+            p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3 prefix (3 ones)
         }
         // round 431: skip CU — no residual syntax (§7.3.8.4).
         p_enc.encode_terminate(true);
@@ -1588,11 +1490,11 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(0, 0, 0); // split_cu_flag = 0
-        idr_enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-        idr_enc.encode_decision(0, 0, 0); // cbf_luma
-        idr_enc.encode_decision(0, 0, 0); // cbf_cb
-        idr_enc.encode_decision(0, 0, 0); // cbf_cr
+        encode_32x32_leaf(&mut idr_enc, 0);
+        idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+        idr_enc.encode_decision(76, 0, 0); // cbf_cb
+        idr_enc.encode_decision(77, 0, 0); // cbf_cr
+        idr_enc.encode_decision(75, 0, 0); // cbf_luma
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
 
@@ -1628,11 +1530,11 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0
+        encode_32x32_leaf(&mut p_enc, 1);
         // Single-tree inter CU:
-        p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+        p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
-            p_enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx_l0 = 3 prefix
+            p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3 prefix
         }
         // round 431: skip CU — no residual syntax (§7.3.8.4).
         p_enc.encode_terminate(true);
@@ -1712,11 +1614,11 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(0, 0, 0); // split_cu_flag = 0
-        idr_enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-        idr_enc.encode_decision(0, 0, 0); // cbf_luma
-        idr_enc.encode_decision(0, 0, 0); // cbf_cb
-        idr_enc.encode_decision(0, 0, 0); // cbf_cr
+        encode_32x32_leaf(&mut idr_enc, 0);
+        idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+        idr_enc.encode_decision(76, 0, 0); // cbf_cb
+        idr_enc.encode_decision(77, 0, 0); // cbf_cr
+        idr_enc.encode_decision(75, 0, 0); // cbf_luma
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
 
@@ -1745,10 +1647,10 @@ mod tests {
             }
             let mut p_rbsp = p_hdr.into_bytes();
             let mut p_enc = CabacEncoder::new();
-            p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0
-            p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+            encode_32x32_leaf(&mut p_enc, 1);
+            p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
             for b in 0..3usize {
-                p_enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx_l0 = 3
+                p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3
             }
             // round 431: skip CU — no residual syntax (§7.3.8.4).
             p_enc.encode_terminate(true);
@@ -1828,11 +1730,11 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(0, 0, 0);
-        idr_enc.encode_decision(0, 0, 0);
-        idr_enc.encode_decision(0, 0, 0);
-        idr_enc.encode_decision(0, 0, 0);
-        idr_enc.encode_decision(0, 0, 0);
+        encode_32x32_leaf(&mut idr_enc, 0);
+        idr_enc.encode_decision(62, 0, 0);
+        idr_enc.encode_decision(76, 0, 0);
+        idr_enc.encode_decision(77, 0, 0);
+        idr_enc.encode_decision(75, 0, 0);
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
         // P slice (POC 1).
@@ -1856,10 +1758,10 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0
-        p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+        encode_32x32_leaf(&mut p_enc, 1);
+        p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
-            p_enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx_l0 = 3
+            p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3
         }
         // round 431: skip CU — no residual syntax (§7.3.8.4).
         p_enc.encode_terminate(true);
@@ -1971,11 +1873,11 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(0, 0, 0); // split_cu_flag = 0
-        idr_enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-        idr_enc.encode_decision(0, 0, 0); // cbf_luma
-        idr_enc.encode_decision(0, 0, 0); // cbf_cb
-        idr_enc.encode_decision(0, 0, 0); // cbf_cr
+        encode_32x32_leaf(&mut idr_enc, 0);
+        idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+        idr_enc.encode_decision(76, 0, 0); // cbf_cb
+        idr_enc.encode_decision(77, 0, 0); // cbf_cr
+        idr_enc.encode_decision(75, 0, 0); // cbf_luma
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
 
@@ -2002,12 +1904,12 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0
-        p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+        encode_32x32_leaf(&mut p_enc, 1);
+        p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         // read_cu_skip_main: sps_mmvd off → no mmvd bin;
         // affine gate on (32×32) → affine_flag bin.
-        p_enc.encode_decision(0, 1, 0); // affine_flag = 0
-        p_enc.encode_decision(0, 5, 0); // merge_idx = 0
+        p_enc.encode_decision(55, 1, 0); // affine_flag = 0
+        p_enc.encode_decision(49, 5, 0); // merge_idx = 0
         // round 431: skip CU — no residual syntax (§7.3.8.4).
         p_enc.encode_terminate(true);
         p_rbsp.extend_from_slice(&p_enc.finish());
@@ -2106,23 +2008,23 @@ mod tests {
 
         let mut enc = CabacEncoder::new();
         let leaf = |enc: &mut CabacEncoder| {
-            enc.encode_decision(0, 0, 1); // intra_pred_mode ...
-            enc.encode_decision(0, 1, 1); //   = 2 (INTRA_VER)
-            enc.encode_decision(0, 1, 0); //   U terminator
-            enc.encode_decision(0, 0, 0); // cbf_luma = 0
+            enc.encode_decision(62, 0, 1); // intra_pred_mode ...
+            enc.encode_decision(62, 1, 1); //   = 2 (INTRA_VER)
+            enc.encode_decision(62, 1, 0); //   U terminator
+            enc.encode_decision(75, 0, 0); // cbf_luma = 0
         };
         // CTU 32x32 → BT_HOR; top 32x16 leaf; bottom 32x16 → TT_VER
         // with three leaves.
-        enc.encode_decision(0, 0, 1);
-        enc.encode_decision(0, 0, 0);
-        enc.encode_decision(0, 0, 0);
-        enc.encode_decision(0, 0, 0);
+        enc.encode_decision(42, 0, 1);
+        enc.encode_decision(43, 0, 0);
+        enc.encode_decision(44, 0, 0);
+        enc.encode_decision(42, 0, 0);
         leaf(&mut enc);
-        enc.encode_decision(0, 0, 1);
-        enc.encode_decision(0, 0, 1);
-        enc.encode_decision(0, 0, 1);
+        enc.encode_decision(42, 0, 1);
+        enc.encode_decision(43, 0, 1);
+        enc.encode_decision(44, 0, 1);
         for _ in 0..3 {
-            enc.encode_decision(0, 0, 0);
+            enc.encode_decision(42, 0, 0);
             leaf(&mut enc);
         }
         enc.encode_terminate(true);
@@ -2185,24 +2087,25 @@ mod tests {
         // leaves; the first CU carries a luma DC level of +30, the rest
         // are residual-free.
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // split_cu_flag = 1
+        enc.encode_decision(41, 0, 1); // 64×64 edge CTU → one 32×32 child
+        enc.encode_decision(41, 0, 1); // 32×32 → four 16×16 leaves
         for leaf_idx in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split_cu_flag = 0
-            enc.encode_decision(0, 0, 0); // intra_pred_mode = 0 (DC)
-            enc.encode_decision(0, 0, 0); // cbf_cb = 0
-            enc.encode_decision(0, 0, 0); // cbf_cr = 0
+            enc.encode_decision(41, 0, 0); // child split_cu_flag = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
+            enc.encode_decision(76, 0, 0); // cbf_cb = 0
+            enc.encode_decision(77, 0, 0); // cbf_cr = 0
             if leaf_idx == 0 {
-                enc.encode_decision(0, 0, 1); // cbf_luma = 1
-                enc.encode_decision(0, 0, 0); // coeff_zero_run = 0
-                enc.encode_decision(0, 0, 1); // coeff_abs_level_minus1 bin 0
+                enc.encode_decision(75, 0, 1); // cbf_luma = 1
+                enc.encode_decision(84, 0, 0); // coeff_zero_run = 0
+                enc.encode_decision(85, 0, 1); // coeff_abs_level_minus1 bin 0
                 for _ in 1..29 {
-                    enc.encode_decision(0, 1, 1); // coeff_abs_level_minus1 = 29
+                    enc.encode_decision(85, 1, 1); // coeff_abs_level_minus1 = 29
                 }
-                enc.encode_decision(0, 1, 0); // U terminator → level 30
+                enc.encode_decision(85, 1, 0); // U terminator → level 30
                 enc.encode_bypass(0); // sign = +
-                enc.encode_decision(0, 0, 1); // coeff_last_flag = 1
+                enc.encode_decision(86, 0, 1); // coeff_last_flag = 1
             } else {
-                enc.encode_decision(0, 0, 0); // cbf_luma = 0
+                enc.encode_decision(75, 0, 0); // cbf_luma = 0
             }
         }
         enc.encode_terminate(true);
@@ -2211,15 +2114,12 @@ mod tests {
         let (pic, stats) = decode_idr_slice(&sps, &pps, &slice_rbsp).unwrap();
         assert_eq!(pic.bit_depth, 10);
         assert_eq!(stats.coeff_runs, 1);
-        // First 16x16 leaf: DC 512 + non-negative residual (position-
-        // dependent magnitudes under the literal eq. 1062 basis; the
-        // smallest round to zero) — at least one sample must exceed the
-        // 8-bit-impossible 512 and none may drop below it.
+        // A DC coefficient adds the same positive offset over the first leaf.
         assert!(
             (0..16).any(|j| (0..16).any(|i| pic.y[j * 32 + i] > 512)),
             "10-bit residual leaf must lift samples above the mid-level"
         );
-        assert!((0..16).all(|j| (0..16).all(|i| pic.y[j * 32 + i] >= 512)));
+        assert!((0..16).all(|j| (0..16).all(|i| pic.y[j * 32 + i] == pic.y[0])));
         // The residual-free leaves DC-predict from their causal
         // neighbours (which include the first leaf's lifted samples at
         // the eq. 1050 Qp′Y = QpY + 12 scale), so they sit at or above
@@ -2262,18 +2162,18 @@ mod tests {
     fn encode_tile_ctu_subset(abs_minus1: u32) -> Vec<u8> {
         use crate::cabac::CabacEncoder;
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 0); // split_cu_flag = 0 (64×64 leaf)
-        enc.encode_decision(0, 0, 0); // intra_pred_mode = 0 (DC)
-        enc.encode_decision(0, 0, 0); // cbf_cb = 0
-        enc.encode_decision(0, 0, 0); // cbf_cr = 0
-        enc.encode_decision(0, 0, 1); // cbf_luma = 1
-        enc.encode_decision(0, 0, 0); // coeff_zero_run = 0
+        enc.encode_decision(41, 0, 0); // split_cu_flag = 0 (64×64 leaf)
+        enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
+        enc.encode_decision(76, 0, 0); // cbf_cb = 0
+        enc.encode_decision(77, 0, 0); // cbf_cr = 0
+        enc.encode_decision(75, 0, 1); // cbf_luma = 1
+        enc.encode_decision(84, 0, 0); // coeff_zero_run = 0
         for b in 0..abs_minus1 {
-            enc.encode_decision(0, (b as usize).min(1), 1);
+            enc.encode_decision(85, (b as usize).min(1), 1);
         }
-        enc.encode_decision(0, (abs_minus1 as usize).min(1), 0); // U terminator
+        enc.encode_decision(85, (abs_minus1 as usize).min(1), 0); // U terminator
         enc.encode_bypass(0); // sign +
-        enc.encode_decision(0, 0, 1); // coeff_last_flag
+        enc.encode_decision(86, 0, 1); // coeff_last_flag
         enc.encode_terminate(true); // end_of_tile_one_bit
         enc.finish()
     }
@@ -2287,8 +2187,8 @@ mod tests {
         let pps_rbsp = build_two_tile_pps_rbsp();
 
         // --- IDR slice: both tiles, distinct DC levels per tile. ---
-        let subset_a = encode_tile_ctu_subset(149);
-        let subset_b = encode_tile_ctu_subset(49);
+        let subset_a = encode_tile_ctu_subset(11);
+        let subset_b = encode_tile_ctu_subset(3);
         let mut idr_hdr = BitEmitter::new();
         idr_hdr.ue(0); // slice_pps_id
         idr_hdr.u(1, 0); // single_tile_in_slice_flag = 0
@@ -2312,10 +2212,10 @@ mod tests {
         // --- P slice: both tiles, one 64×64 zero-slot skip CU each. ---
         let encode_skip_tile = || -> Vec<u8> {
             let mut enc = CabacEncoder::new();
-            enc.encode_decision(0, 1, 0); // split_cu_flag = 0
-            enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+            enc.encode_decision(41, 1, 0); // split_cu_flag = 0
+            enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
             for b in 0..3usize {
-                enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx = 3 (zero slot)
+                enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx = 3 (zero slot)
             }
             // round 431: skip CU — no residual syntax (§7.3.8.4).
             enc.encode_terminate(true);
@@ -2506,13 +2406,14 @@ mod tests {
         let mut idr_rbsp = hdr.into_bytes();
         // One 32x32 CTU: quad split into four residual-free DC leaves.
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // split_cu_flag = 1
+        enc.encode_decision(41, 0, 1); // 64×64 edge CTU → one 32×32 child
+        enc.encode_decision(41, 0, 1); // 32×32 → four 16×16 leaves
         for _ in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split = 0
-            enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-            enc.encode_decision(0, 0, 0); // cbf_luma = 0
-            enc.encode_decision(0, 0, 0); // cbf_cb = 0
-            enc.encode_decision(0, 0, 0); // cbf_cr = 0
+            enc.encode_decision(41, 0, 0); // child split = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+            enc.encode_decision(76, 0, 0); // cbf_cb = 0
+            enc.encode_decision(77, 0, 0); // cbf_cr = 0
+            enc.encode_decision(75, 0, 0); // cbf_luma = 0
         }
         enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&enc.finish());

@@ -15,7 +15,7 @@
 //!   └─ 0: intra_luma_pred_pims_flag   bypass
 //!         ├─ 1: intra_luma_pred_pims_idx  FL cMax 7, 3 bypass bins
 //!         └─ 0: intra_luma_pred_rem_mode  TB cMax 22, bypass
-//!   intra_chroma_pred_mode        Table 93: 1 / 00 / 010 / 0110 / 0111
+//!   intra_chroma_pred_mode        DM flag followed by a unary suffix for explicit modes
 //!                                 (bin 0 Table 65 ctxInc 0, rest bypass)
 //! ```
 //!
@@ -171,7 +171,7 @@ pub fn emit_tb_bypass<S: BinSink>(enc: &mut S, value: u32, c_max: u32) {
     }
 }
 
-/// Write `intra_chroma_pred_mode` (Table 93).
+/// Encode the chroma mode read by [`crate::eipd_syntax::read_intra_chroma_pred_mode`].
 pub fn emit_chroma_pred_mode<S: BinSink>(enc: &mut S, sel: CtxSel, raw: i32) {
     let (t, i) = sel.ctx(MainCtxTable::IntraChromaPredMode, 0);
     if raw == 0 {
@@ -179,23 +179,11 @@ pub fn emit_chroma_pred_mode<S: BinSink>(enc: &mut S, sel: CtxSel, raw: i32) {
         return;
     }
     enc.encode_decision(t, i, 0);
-    match raw {
-        1 => enc.encode_bypass(0),
-        2 => {
-            enc.encode_bypass(1);
-            enc.encode_bypass(0);
-        }
-        3 => {
-            enc.encode_bypass(1);
-            enc.encode_bypass(1);
-            enc.encode_bypass(0);
-        }
-        _ => {
-            enc.encode_bypass(1);
-            enc.encode_bypass(1);
-            enc.encode_bypass(1);
-        }
+    debug_assert!((1..=4).contains(&raw));
+    for _ in 1..raw {
+        enc.encode_bypass(1);
     }
+    enc.encode_bypass(0);
 }
 
 /// The EIPD prediction of component `c_idx` of the CU at luma

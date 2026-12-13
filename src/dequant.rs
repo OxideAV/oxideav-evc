@@ -18,6 +18,13 @@ pub const LEVEL_SCALE_BASELINE: [i32; 6] = [40, 45, 51, 57, 64, 71];
 /// quantization swaps the trailing 71 for 72).
 pub const LEVEL_SCALE_IQT: [i32; 6] = [40, 45, 51, 57, 64, 72];
 
+/// With the 64-normalized transforms, §8.7.3 requires four more
+/// fractional bits than the printed eq. 1059 supplies. Without this
+/// factor even a DC-only block is sixteen times too faint. This gives
+/// the effective shift BitDepth + log2(size) - 9 for square blocks and
+/// keeps the unsigned rounding shift positive for 2×2 at 8 bits.
+pub(crate) const COEFFICIENT_SCALE: i32 = 16;
+
 /// §8.7.1 eq. 1043 — `Qp′Y = QpY + QpBdOffsetY` with
 /// `QpBdOffsetY = 6 * (BitDepthY − 8)`: the luma quantization parameter
 /// the §8.7.2 scaling consumes (eq. 1050).
@@ -36,9 +43,21 @@ pub fn qp_prime_c(
     bit_depth_chroma: u32,
     sps_iqt_flag: bool,
 ) -> i32 {
+    qp_prime_c_with_table(qp_y, chroma_qp_offset, bit_depth_chroma, sps_iqt_flag, None)
+}
+
+pub(crate) fn qp_prime_c_with_table(
+    qp_y: i32,
+    chroma_qp_offset: i32,
+    bit_depth_chroma: u32,
+    sps_iqt_flag: bool,
+    table: Option<&crate::dra::ChromaQpTableEntry>,
+) -> i32 {
     let qp_bd_offset_c = 6 * (bit_depth_chroma as i32 - 8);
     let qpi = (qp_y + chroma_qp_offset).clamp(-qp_bd_offset_c, 57);
-    let qp_c = if sps_iqt_flag {
+    let qp_c = if let Some(t) = table {
+        t.lookup(qpi)
+    } else if sps_iqt_flag {
         crate::dra::table6_qp_c(qpi)
     } else {
         crate::dra::table5_qp_c(qpi)
@@ -170,6 +189,7 @@ fn scale_and_inverse_transform_typed(
     } else {
         LEVEL_SCALE_BASELINE[(qp % 6) as usize]
     };
+    let level_scale = level_scale * COEFFICIENT_SCALE;
     let level_shift = qp / 6;
     let one_shl = 1i32 << (bd_shift - 1);
     let mut scaled = vec![0i32; n_tb_w * n_tb_h];
@@ -206,7 +226,7 @@ fn scale_and_inverse_transform_typed(
     };
     let one_shl_post = 1i32 << (bd_shift_post - 1);
     for (out, &v) in dst.iter_mut().zip(scaled.iter()) {
-        *out = (v + one_shl_post) >> bd_shift_post;
+        *out = ((i64::from(v) + i64::from(one_shl_post)) >> bd_shift_post) as i32;
     }
     Ok(())
 }
@@ -215,7 +235,37 @@ fn scale_and_inverse_transform_typed(
 mod tests {
     use super::*;
 
-    /// Zero levels produce zero residuals at any QP.
+    #[test]
+    fn baseline_chroma_steps_match_conformance_quantizers() {
+        for (luma, chroma) in [
+            (29, 29),
+            (31, 29),
+            (32, 30),
+            (34, 32),
+            (36, 33),
+            (39, 34),
+            (41, 35),
+        ] {
+            assert_eq!(qp_prime_c(luma, 0, 10, false), chroma + 12);
+        }
+        assert_eq!(qp_prime_c(34, 0, 10, true), 45);
+    }
+
+    #[test]
+    fn dc_coefficient_reconstructs_flat_residual() {
+        // QP 24 gives a step of 10. One 4×4 DC basis sample is 1/4,
+        // so four levels must add 10 at every sample position.
+        for iqt in [false, true] {
+            for (depth, qp, value) in [(8, 24, 10), (10, 36, 40)] {
+                let mut levels = [0; 16];
+                levels[0] = 4;
+                let mut residual = [0; 16];
+                scale_and_inverse_transform(&levels, &mut residual, 4, 4, qp, depth, iqt).unwrap();
+                assert_eq!(residual, [value; 16]);
+            }
+        }
+    }
+
     #[test]
     fn zero_levels_produce_zero_residuals() {
         let levels = vec![0i32; 16];

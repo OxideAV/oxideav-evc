@@ -26,8 +26,7 @@
 //! * `direct_mode_flag` — FL cMax=1, ctxInc 0 (Table 68); the
 //!   `sps_admvp_flag == 0` B-slice direct-mode gate.
 //!
-//! Under `sps_cm_init_flag == 0` every regular bin collapses to `(0, 0)`,
-//! matching `eipd_syntax` / `ats` / `affine_syntax` / `mmvd_syntax`.
+//! Both initialization modes use the same per-bin increments.
 //!
 //! All clause / equation / table numbers cite ISO/IEC 23094-1:2020(E).
 
@@ -144,10 +143,8 @@ pub fn read_merge_idx(
 /// §7.3.8.4 + §9.3.3 + Table 69 — read `inter_pred_idc` (TR `cMax =
 /// ( !sps_admvp_flag || nCbW + nCbH > 12 ) ? 2 : 1`; per-bin ctxInc 0,1).
 ///
-/// Resolves the B-slice prediction direction: 0 = PRED_L0, 1 = PRED_L1,
-/// 2 = PRED_BI (Table 8). Present only when `slice_type == B` (spec line
-/// 2913); the caller applies that gate. The dimensions are in luma
-/// samples so the §9.3.3 area-dependent `cMax` matches.
+/// Returns the Table 12 prediction direction for a B slice. A small
+/// ADMVP block can use only one list. Dimensions are in luma samples.
 pub fn read_inter_pred_idc(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
@@ -165,7 +162,7 @@ pub fn read_inter_pred_idc(
         off + inter_pred_idc_ctx_inc(bin_idx).unwrap_or(0)
     })?;
     stats.inter_pred_idc_bins += bins;
-    Ok(v)
+    Ok(crate::inter::inter_pred_direction(v, c_max))
 }
 
 /// §7.3.8.4 + §9.3.3 + Table 71 — read `bi_pred_idx` (TR cMax = 2;
@@ -197,9 +194,7 @@ mod tests {
     use super::*;
     use crate::cabac::CabacEncoder;
 
-    /// Encode `bins` on ctxTable 0 with a per-bin ctxIdx rule mirroring
-    /// the element's Table-95 `sps_cm_init_flag == 0` row (I-slice
-    /// offset 0 on the shared table).
+    /// Encode a single syntax element with the per-bin Table 95 indices.
     fn regular_bins_ctx(bins: &[(usize, u8)]) -> Vec<u8> {
         let mut enc = CabacEncoder::new();
         for &(idx, b) in bins {
@@ -209,7 +204,7 @@ mod tests {
         enc.finish()
     }
 
-    /// Encode a TR-cMax-4 value as the ctxTable-0 bin string the
+    /// Encode a TR-cMax-4 value as the bin string the
     /// cm_init=false decoder reads (per-bin ctxIdx = binIdx), padded with
     /// trailing 0s so the range coder has enough renormalisation headroom
     /// for the final prefix bin.
@@ -287,7 +282,7 @@ mod tests {
         assert_eq!(stats2.direct_mode_flag_bins, 1);
     }
 
-    /// Encode a TR value as the ctxTable-0 bin string the cm_init=false
+    /// Encode a TR value as the bin string the cm_init=false
     /// decoder reads (per-bin ctxIdx capped at `idx_cap`), padded with
     /// trailing 0s for renormalisation headroom.
     fn tr_bins_capped(value: u32, c_max: u32, idx_cap: usize) -> Vec<u8> {
@@ -346,28 +341,25 @@ mod tests {
         assert_eq!(stats.merge_idx_bins, 3);
     }
 
-    /// inter_pred_idc value 2 (PRED_BI) on a large admvp block (cMax 2):
-    /// "1 1" with no terminator → value 2 in two bins.
     #[test]
-    fn inter_pred_idc_bi_large_block() {
-        let bs = tr_bins_capped(2, 2, 1);
-        let mut eng = CabacEngine::new(&bs).unwrap();
-        let mut stats = InterModeGateStats::default();
-        let v = read_inter_pred_idc(&mut eng, EipdCtx::new(false), true, 8, 8, &mut stats).unwrap();
-        assert_eq!(v, crate::inter::PRED_BI);
-        assert_eq!(stats.inter_pred_idc_bins, 2);
-    }
-
-    /// inter_pred_idc on a small admvp block saturates at cMax 1: a single
-    /// "1" bin (no terminator) reads PRED_L1.
-    #[test]
-    fn inter_pred_idc_small_block_caps_unipred() {
-        let bs = tr_bins_capped(1, 1, 1);
-        let mut eng = CabacEngine::new(&bs).unwrap();
-        let mut stats = InterModeGateStats::default();
-        let v = read_inter_pred_idc(&mut eng, EipdCtx::new(false), true, 4, 4, &mut stats).unwrap();
-        assert_eq!(v, crate::inter::PRED_L1);
-        assert_eq!(stats.inter_pred_idc_bins, 1);
+    fn inter_pred_idc_uses_the_table_12_alphabet() {
+        use crate::inter::{PRED_BI, PRED_L0, PRED_L1};
+        for (admvp, width, c_max, directions) in [
+            (false, 4, 2, &[PRED_BI, PRED_L0, PRED_L1][..]),
+            (true, 4, 1, &[PRED_L0, PRED_L1][..]),
+            (true, 8, 2, &[PRED_BI, PRED_L0, PRED_L1][..]),
+        ] {
+            for (index, &expected) in directions.iter().enumerate() {
+                let bs = tr_bins_capped(index as u32, c_max, 1);
+                let mut eng = CabacEngine::new(&bs).unwrap();
+                let mut stats = InterModeGateStats::default();
+                let direction =
+                    read_inter_pred_idc(&mut eng, EipdCtx::new(false), admvp, width, 8, &mut stats)
+                        .unwrap();
+                assert_eq!(direction, expected);
+                assert_eq!(stats.inter_pred_idc_bins, (index as u32 + 1).min(c_max));
+            }
+        }
     }
 
     /// bi_pred_idx value 0 (both MVDs present): single leading-0 bin.
@@ -392,8 +384,7 @@ mod tests {
         assert_eq!(stats.bi_pred_idx_bins, 2);
     }
 
-    /// Main-profile context routing: under cm_init each flag lands on its
-    /// own table at ctxIdx 0; Baseline collapses to (0, 0).
+    /// Merge mode uses its own table in both context modes.
     #[test]
     fn ctx_routing() {
         assert_eq!(
@@ -402,7 +393,7 @@ mod tests {
         );
         assert_eq!(
             ctx1(EipdCtx::new(false), MainCtxTable::MergeModeFlag, 0),
-            (0, 0)
+            (MainCtxTable::MergeModeFlag.as_usize(), 0)
         );
     }
 }

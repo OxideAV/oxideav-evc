@@ -238,10 +238,7 @@ fn read_merge_branch(
     }
 
     if affine_flag_present_in_merge(gates.sps_affine_flag, log2_cb_width, log2_cb_height) {
-        // affine_flag (FL cMax=1) — under the merge gate, ctxInc 0 (the
-        // §9.3.4.2.4 neighbour term applies; here we leave it to the
-        // single-context collapse like the sibling readers in the merge
-        // path). Read it, then branch on its value.
+        // This helper uses default (unavailable) neighbours for affine_flag.
         let mut affine_stats = AffineSyntaxStats::default();
         let affine_flag = crate::affine_syntax::read_affine_flag(
             eng,
@@ -351,8 +348,7 @@ pub fn read_cu_skip_main(
         Ok(CuSkipDecision::Merge { merge_idx })
     } else {
         // Baseline mvp_idx pair (spec lines 2825-2828). TR cMax = 3,
-        // ctxInc 0,1,2 (Table 48); collapses to (0,0) under Baseline
-        // sps_cm_init_flag == 0.
+        // ctxInc 0,1,2 (Table 48).
         let l0 = read_mvp_idx(eng, ctx, stats)?;
         let l1 = if slice_is_b {
             Some(read_mvp_idx(eng, ctx, stats)?)
@@ -364,8 +360,7 @@ pub fn read_cu_skip_main(
 }
 
 /// §7.3.8.4 + §9.3.3 + Table 48 — read `mvp_idx_lX` (TR cMax = 3,
-/// ctxInc 0,1,2). The skip-path Baseline predictor selector; under the
-/// Baseline `sps_cm_init_flag == 0` collapse all bins are `(0,0)`.
+/// ctxInc 0,1,2), the skip-path Baseline predictor selector.
 fn read_mvp_idx(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
@@ -437,7 +432,7 @@ impl ExplicitAffineDecision {
 /// on the `sps_admvp_flag == 1` path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExplicitAmvpDecision {
-    /// `inter_pred_idc` — PRED_L0 / PRED_L1 / PRED_BI (Table 8). For a
+    /// `inter_pred_idc` — PRED_L0 / PRED_L1 / PRED_BI (Table 12). For a
     /// P slice this is forced PRED_L0 (the element is absent).
     pub inter_pred_idc: u32,
     /// `bi_pred_idx` — the per-list MVD-present selector (0 when not
@@ -468,17 +463,15 @@ pub struct ExplicitAmvpStats {
     pub affine: AffineSyntaxStats,
 }
 
-/// §7.3.8.4 — read one `abs_mvd` (EG0; Table 95 codes bin 0 regular with
-/// ctxInc 0 under both entropy shapes, the rest bypass) + optional
-/// `mvd_sign_flag` (bypass) component, returning the signed value (spec
-/// lines 2918-2925).
+/// §7.3.8.4 motion difference magnitude followed by a bypass sign
+/// when nonzero. See `CabacEngine::decode_abs_mvd` for prefix coding.
 fn read_signed_mvd_component(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
     stats: &mut ExplicitAmvpStats,
 ) -> Result<i32> {
     let (t, i) = ctx.resolve_same(MainCtxTable::AbsMvd, 0);
-    let abs = eng.decode_eg0_first_regular(t, i)?;
+    let abs = eng.decode_abs_mvd(t, i)?;
     stats.abs_mvd_bins += 1;
     if abs == 0 {
         return Ok(0);
@@ -493,7 +486,7 @@ fn read_signed_mvd_component(
 ///
 /// * `ref_idx_lX` is present iff `num_ref_idx_active_minus1 > 0 &&
 ///   bi_pred_idx == 0` (TR cMax = num_ref_idx_active_minus1; ctxInc 0,1
-///   then bypass — collapsed to `(0,0)` under Baseline).
+///   then bypass under both entropy shapes).
 /// * the MVD pair is present iff `bi_pred_idx != mvd_absent_value` (1 for
 ///   L0, 2 for L1).
 fn read_explicit_list(
@@ -568,7 +561,7 @@ fn read_explicit_affine_list(
 }
 
 /// Read `ref_idx_lX` (TR `cMax = num_ref_idx_active_minus1`, ctxInc 0,1
-/// then bypass; collapsed to `(0, 0)` under Baseline). Zero bins when the
+/// then bypass in either initialization mode). Zero bins when the
 /// list holds a single active reference.
 fn read_ref_idx(
     eng: &mut CabacEngine,
@@ -754,21 +747,7 @@ pub fn read_explicit_amvp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cabac::CabacEncoder;
-
-    /// Encode an explicit list of regular bins (all on ctx (0,0), matching
-    /// the Baseline `sps_cm_init_flag == 0` collapse) and flush, padding
-    /// the tail so the range coder has renormalisation headroom.
-    fn bins(seq: &[u8]) -> Vec<u8> {
-        let mut enc = CabacEncoder::new();
-        for &b in seq {
-            enc.encode_decision(0, 0, b);
-        }
-        enc.encode_terminate(true);
-        let mut out = enc.finish();
-        out.extend_from_slice(&[0xFF; 4]);
-        out
-    }
+    use crate::cabac::regular_bins;
 
     fn gates_all() -> InterToolGates {
         InterToolGates {
@@ -779,31 +758,6 @@ mod tests {
             mmvd_group_enable_flag: false,
             sps_dmvr_flag: false,
         }
-    }
-
-    /// A bin token: regular `(0,0)`-ctx decision or a bypass bin.
-    enum Tok {
-        Reg(u8),
-        /// Regular bin at an explicit shared-table-0 ctxIdx (the
-        /// baseline §9.3.4.2.1 mapping for multi-context elements).
-        RegAt(usize, u8),
-        Byp(u8),
-    }
-
-    /// Encode a mixed regular/bypass token stream and flush.
-    fn mixed(toks: &[Tok]) -> Vec<u8> {
-        let mut enc = CabacEncoder::new();
-        for t in toks {
-            match t {
-                Tok::Reg(b) => enc.encode_decision(0, 0, *b),
-                Tok::RegAt(i, b) => enc.encode_decision(0, *i, *b),
-                Tok::Byp(b) => enc.encode_bypass(*b),
-            }
-        }
-        enc.encode_terminate(true);
-        let mut out = enc.finish();
-        out.extend_from_slice(&[0xFF; 4]);
-        out
     }
 
     /// affine_flag size gate: needs sps_affine_flag and both dims ≥ 3.
@@ -821,7 +775,7 @@ mod tests {
     /// Bin string: amvr "0", merge_mode "1", mmvd "0", merge_idx "0".
     #[test]
     fn merge_branch_regular_small_block() {
-        let bs = bins(&[0, 1, 0, 0]);
+        let bs = regular_bins(&[(67, 0, 0), (70, 0, 1), (50, 0, 0), (49, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         // 4×4 block (log2 2,2) → affine gate off → regular merge.
@@ -839,13 +793,18 @@ mod tests {
     /// mmvd_flag == 1 → MMVD branch. Bin string: amvr "0", merge_mode "1",
     /// mmvd_flag "1", then the MMVD index group (merge_idx "0",
     /// distance_idx "0", direction_idx 2 FL bins "1 0"). mmvd_group_idx
-    /// absent (block 8×8 but mmvd_group_enable_flag off here). The
-    /// direction value is left unasserted-exact, matching the sibling
-    /// `mmvd_syntax` tests — the trailing FL bins ride the range coder's
-    /// flush, so only `<= 3` is contractual.
+    /// absent (the group enable flag is off).
     #[test]
     fn merge_branch_mmvd() {
-        let bs = bins(&[0, 1, 1, 0, 0, 1, 0]);
+        let bs = regular_bins(&[
+            (67, 0, 0),
+            (70, 0, 1),
+            (50, 0, 1),
+            (52, 0, 0),
+            (53, 0, 0),
+            (54, 0, 1),
+            (54, 1, 0),
+        ]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let d = read_inter_cu_mode(&mut eng, EipdCtx::new(false), gates_all(), 3, 3, &mut stats)
@@ -857,7 +816,7 @@ mod tests {
                 assert!(m.flag);
                 assert_eq!(m.merge_idx, 0);
                 assert_eq!(m.distance_idx, 0);
-                assert!(m.direction_idx <= 3);
+                assert_eq!(m.direction_idx, 2);
             }
             other => panic!("expected MMVD branch, got {other:?}"),
         }
@@ -871,7 +830,7 @@ mod tests {
     /// Bin string: amvr "1 0" (value 1) only.
     #[test]
     fn amvr_nonzero_infers_merge_mode_zero() {
-        let bs = mixed(&[Tok::RegAt(0, 1), Tok::RegAt(1, 0)]);
+        let bs = regular_bins(&[(67, 0, 1), (67, 1, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let d = read_inter_cu_mode(&mut eng, EipdCtx::new(false), gates_all(), 2, 2, &mut stats)
@@ -889,7 +848,7 @@ mod tests {
     /// merge: None and consumes no merge-branch bins.
     #[test]
     fn merge_mode_zero_defers_to_amvp() {
-        let bs = bins(&[0, 0]); // amvr "0", merge_mode "0".
+        let bs = regular_bins(&[(67, 0, 0), (70, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let d = read_inter_cu_mode(&mut eng, EipdCtx::new(false), gates_all(), 3, 3, &mut stats)
@@ -903,7 +862,7 @@ mod tests {
     /// affine_merge_idx 0.
     #[test]
     fn merge_branch_affine() {
-        let bs = bins(&[0, 1, 0, 1, 0]); // amvr 0, merge 1, mmvd 0, affine 1, aff_merge_idx 0
+        let bs = regular_bins(&[(67, 0, 0), (70, 0, 1), (50, 0, 0), (55, 0, 1), (56, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let d = read_inter_cu_mode(&mut eng, EipdCtx::new(false), gates_all(), 3, 3, &mut stats)
@@ -922,7 +881,7 @@ mod tests {
     /// first bin is merge_mode_flag.
     #[test]
     fn amvr_off_infers_zero() {
-        let bs = bins(&[1, 0, 0]); // merge_mode 1, mmvd 0, merge_idx 0 (affine off)
+        let bs = regular_bins(&[(70, 0, 1), (50, 0, 0), (49, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let gates = InterToolGates {
@@ -937,13 +896,10 @@ mod tests {
 
     /// Explicit-AMVP P-slice uni-pred: PRED_L0 forced (no inter_pred_idc
     /// bin), num_ref_idx=0 so no ref_idx → L0 present, L1 absent. The MVD
-    /// is read as two EG0 bypass components; the test-only encoder's
-    /// bypass-tail defer (documented in `cabac`) makes the trailing values
-    /// non-contractual, so we assert the structural decisions + the L1
-    /// absence + that exactly two abs_mvd components were consumed.
+    /// has two zero components, each coded as a single regular EG0 bin.
     #[test]
     fn explicit_amvp_p_unipred_structure() {
-        let bs = mixed(&[Tok::Byp(0), Tok::Byp(0)]);
+        let bs = regular_bins(&[(73, 0, 1), (73, 0, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = ExplicitAmvpStats::default();
         let d = read_explicit_amvp(
@@ -960,8 +916,7 @@ mod tests {
         .unwrap();
         assert_eq!(d.inter_pred_idc, PRED_L0);
         assert_eq!(d.bi_pred_idx, 0);
-        assert!(d.l0.is_some());
-        assert_eq!(d.l0.unwrap().ref_idx, 0); // num_ref_idx=0 → no ref_idx bin
+        assert_eq!(d.l0, Some(ExplicitListMv::default()));
         assert_eq!(d.l1, None);
         // inter_pred_idc absent for P → no bin.
         assert_eq!(stats.gate.inter_pred_idc_bins, 0);
@@ -969,22 +924,21 @@ mod tests {
         assert_eq!(stats.abs_mvd_bins, 2);
     }
 
-    /// Explicit-AMVP B-slice bi-pred: inter_pred_idc PRED_BI ("1 1",
+    /// Explicit-AMVP B-slice bi-pred: inter_pred_idc PRED_BI ("0",
     /// cMax 2 large block) then bi_pred_idx "0" (both lists' MVD present).
     /// These are regular-coded so decode exactly; the L0/L1 presence +
     /// the inter_pred_idc / bi_pred_idx bin counts are contractual.
     #[test]
     fn explicit_amvp_b_bipred_both_lists() {
         let toks = [
-            Tok::RegAt(0, 1), // inter_pred_idc bin 0
-            Tok::RegAt(1, 1), // inter_pred_idc bin 1 → value 2 = PRED_BI
-            Tok::Reg(0),      // bi_pred_idx "0" → 0 (both lists' MVD present)
-            Tok::Reg(0),      // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
-            Tok::Reg(0),      // L0 mvd_y abs
-            Tok::Reg(0),      // L1 mvd_x abs
-            Tok::Reg(0),      // L1 mvd_y abs
+            (69, 0, 0), // inter_pred_idc = 0 (PRED_BI)
+            (71, 0, 0), // bi_pred_idx "0" → 0 (both lists' MVD present)
+            (73, 0, 1), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
+            (73, 0, 1), // L0 mvd_y abs
+            (73, 0, 1), // L1 mvd_x abs
+            (73, 0, 1), // L1 mvd_y abs
         ];
-        let bs = mixed(&toks);
+        let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = ExplicitAmvpStats::default();
         let d = read_explicit_amvp(
@@ -1003,28 +957,27 @@ mod tests {
         assert_eq!(d.bi_pred_idx, 0);
         assert!(d.l0.is_some());
         assert!(d.l1.is_some());
-        assert_eq!(stats.gate.inter_pred_idc_bins, 2);
+        assert_eq!(stats.gate.inter_pred_idc_bins, 1);
         assert_eq!(stats.gate.bi_pred_idx_bins, 1);
         // four abs_mvd EG0 components (two per list).
         assert_eq!(stats.abs_mvd_bins, 4);
     }
 
     /// bi_pred_idx == 1 suppresses the L1 MVD (Table 71): only the L0 MVD
-    /// pair is read after the regular-coded "1 1 1 0" prefix
+    /// pair is read after the regular-coded "0 1 0" prefix
     /// (inter_pred_idc PRED_BI, bi_pred_idx 1). The bin budget proves the
     /// suppression — exactly two abs_mvd components, not four.
     #[test]
     fn explicit_amvp_bi_pred_idx_one_suppresses_l1_mvd() {
         let toks = [
-            Tok::RegAt(0, 1), // inter_pred_idc bin 0
-            Tok::RegAt(1, 1), // bin 1 → PRED_BI
-            Tok::RegAt(0, 1), // bi_pred_idx bin 0
-            Tok::RegAt(1, 0), // bi_pred_idx bin 1 → value 1
-            Tok::Reg(0),      // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
-            Tok::Reg(0),      // L0 mvd_y abs
-                              // L1 MVD suppressed (bi_pred_idx == 1).
+            (69, 0, 0), // inter_pred_idc = 0 (PRED_BI)
+            (71, 0, 1), // bi_pred_idx bin 0
+            (71, 1, 0), // bi_pred_idx bin 1 → value 1
+            (73, 0, 1), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
+            (73, 0, 1), // L0 mvd_y abs
+                        // L1 MVD suppressed (bi_pred_idx == 1).
         ];
-        let bs = mixed(&toks);
+        let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = ExplicitAmvpStats::default();
         let d = read_explicit_amvp(
@@ -1054,11 +1007,11 @@ mod tests {
     #[test]
     fn explicit_amvp_ref_idx_present() {
         let toks = [
-            Tok::Reg(1), // ref_idx_l0 "1" → 1 (cMax 1 saturates)
-            Tok::Byp(0), // mvd_x abs
-            Tok::Byp(0), // mvd_y abs
+            (72, 0, 1), // ref_idx_l0 "1" → 1 (cMax 1 saturates)
+            (73, 0, 1), // mvd_x abs
+            (73, 0, 1), // mvd_y abs
         ];
-        let bs = mixed(&toks);
+        let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = ExplicitAmvpStats::default();
         let d = read_explicit_amvp(
@@ -1081,7 +1034,7 @@ mod tests {
     /// merge_idx 0.
     #[test]
     fn cu_skip_admvp_regular_merge() {
-        let bs = bins(&[0, 0]); // mmvd_flag 0, merge_idx 0 (affine off)
+        let bs = regular_bins(&[(50, 0, 0), (49, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let d = read_cu_skip_main(
@@ -1103,7 +1056,7 @@ mod tests {
     /// (small block), mvp_idx_l0 0 only (P → no mvp_idx_l1).
     #[test]
     fn cu_skip_baseline_p_mvp_idx() {
-        let bs = bins(&[0, 0]); // mmvd 0, mvp_idx_l0 0
+        let bs = regular_bins(&[(50, 0, 0), (48, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let gates = InterToolGates {
@@ -1127,7 +1080,7 @@ mod tests {
     /// cu_skip Baseline B-slice reads both mvp_idx_l0 and mvp_idx_l1.
     #[test]
     fn cu_skip_baseline_b_mvp_idx_pair() {
-        let bs = bins(&[0, 0, 0]); // mmvd 0, mvp_idx_l0 0, mvp_idx_l1 0
+        let bs = regular_bins(&[(50, 0, 0), (48, 0, 0), (48, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let gates = InterToolGates {
@@ -1151,7 +1104,7 @@ mod tests {
     /// cu_skip affine merge: mmvd 0, affine_flag 1 (≥8×8), affine_merge_idx 0.
     #[test]
     fn cu_skip_affine_merge() {
-        let bs = bins(&[0, 1, 0]); // mmvd 0, affine 1, aff_merge_idx 0
+        let bs = regular_bins(&[(50, 0, 0), (55, 0, 1), (56, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let d = read_cu_skip_main(
@@ -1176,7 +1129,7 @@ mod tests {
     /// cu_skip MMVD: mmvd_flag 1 → MMVD branch (group absent, indices 0).
     #[test]
     fn cu_skip_mmvd() {
-        let bs = bins(&[1, 0, 0, 1, 0]); // mmvd 1, merge 0, distance 0, direction "1 0"
+        let bs = regular_bins(&[(50, 0, 1), (52, 0, 0), (53, 0, 0), (54, 0, 1), (54, 1, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = InterCuSyntaxStats::default();
         let d = read_cu_skip_main(
@@ -1190,7 +1143,10 @@ mod tests {
         )
         .unwrap();
         match d {
-            CuSkipDecision::Mmvd(m) => assert!(m.flag),
+            CuSkipDecision::Mmvd(m) => {
+                assert!(m.flag);
+                assert_eq!(m.direction_idx, 2);
+            }
             other => panic!("expected MMVD skip, got {other:?}"),
         }
         assert_eq!(stats.mmvd.flag_bins, 1);
@@ -1199,20 +1155,20 @@ mod tests {
     /// Round 384: the explicit-affine sub-tree on a P slice — gate passes
     /// (16×16, amvr 0, sps_affine on), affine_flag 1, affine_mode_flag 0
     /// (4-param, vertexNum 2), no ref_idx (single active), affine_mvp 0,
-    /// affine_mvd_flag 1 → two per-vertex MVD pairs (EG0 bypass).
+    /// affine_mvd_flag 1 → two per-vertex MVD pairs (EG0 first bin regular).
     #[test]
     fn round384_explicit_affine_p_slice_group() {
         let toks = [
-            Tok::Reg(1), // affine_flag
-            Tok::Reg(0), // affine_mode_flag → 4-param
-            Tok::Reg(0), // affine_mvp_flag_l0
-            Tok::Reg(1), // affine_mvd_flag_l0
-            Tok::Byp(0), // v0 mvd_x abs = 0
-            Tok::Byp(0), // v0 mvd_y abs = 0
-            Tok::Byp(0), // v1 mvd_x abs = 0
-            Tok::Byp(0), // v1 mvd_y abs = 0
+            (55, 0, 1), // affine_flag
+            (57, 0, 0), // affine_mode_flag → 4-param
+            (58, 0, 0), // affine_mvp_flag_l0
+            (59, 0, 1), // affine_mvd_flag_l0
+            (73, 0, 1), // v0 mvd_x abs = 0
+            (73, 0, 1), // v0 mvd_y abs = 0
+            (73, 0, 1), // v1 mvd_x abs = 0
+            (73, 0, 1), // v1 mvd_y abs = 0
         ];
-        let bs = mixed(&toks);
+        let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = ExplicitAmvpStats::default();
         let gates = InterToolGates {
@@ -1256,12 +1212,12 @@ mod tests {
     #[test]
     fn round384_explicit_affine_mvd_flag_zero_suppresses_mvds() {
         let toks = [
-            Tok::Reg(1), // affine_flag
-            Tok::Reg(1), // affine_mode_flag → 6-param
-            Tok::Reg(1), // affine_mvp_flag_l0 = 1
-            Tok::Reg(0), // affine_mvd_flag_l0 = 0 → no MVDs
+            (55, 0, 1), // affine_flag
+            (57, 0, 1), // affine_mode_flag → 6-param
+            (58, 0, 1), // affine_mvp_flag_l0 = 1
+            (59, 0, 0), // affine_mvd_flag_l0 = 0 → no MVDs
         ];
-        let bs = mixed(&toks);
+        let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = ExplicitAmvpStats::default();
         let gates = InterToolGates {
@@ -1304,8 +1260,8 @@ mod tests {
 
         // Gate off (8×8) → the first bin is bi_pred-body territory; on a
         // P slice with no ref_idx the two MVD pairs read immediately.
-        let toks = [Tok::Byp(0), Tok::Byp(0)];
-        let bs = mixed(&toks);
+        let toks = [(73, 0, 1), (73, 0, 1)];
+        let bs = regular_bins(&toks);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = ExplicitAmvpStats::default();
         let gates = InterToolGates {

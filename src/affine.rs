@@ -287,10 +287,17 @@ pub fn affine_subblock_mvs(
     sub_height_c: i32,
 ) -> AffineMvField {
     let params = affine_model_params(cb_width, cb_height, num_cp_mv, cp_mv);
-    // Single-list geometry: the caller invokes once per active list, so
-    // only this list's params drive the size derivation.
     let geom = affine_subblock_size(cb_width, cb_height, [true, false], [params, params]);
+    field_for_geometry(params, geom, sub_width_c, sub_height_c)
+}
 
+/// Sample this list's motion at the centres of the CU's shared subblocks.
+pub(crate) fn field_for_geometry(
+    params: AffineModelParams,
+    geom: AffineSubblockGeometry,
+    sub_width_c: i32,
+    sub_height_c: i32,
+) -> AffineMvField {
     let d_x = params.d_x;
     let d_y = params.d_y;
     let base = params.mv_base_scaled;

@@ -1,27 +1,21 @@
-//! Registry glue + minimal decode pipeline for the EVC crate.
+//! Decode length-prefixed EVC packets with [`make_decoder`].
 //!
-//! Round-9 status: a working decoder for **Baseline-profile** bitstreams
-//! that satisfy:
+//! Send the sequence and picture parameter sets before the first IDR.
+//! They can share a packet with that picture. After each packet, call
+//! `receive_frame` until it returns `Error::NeedMore`. At end of input,
+//! call `flush` and drain again to receive delayed pictures in display
+//! order. A change in size, chroma format or bit depth produces a
+//! `Frame::StreamParams` event before the first frame of the new format.
 //!
-//! * 8-bit luma + chroma,
-//! * `slice_deblocking_filter_flag = 0`,
-//! * every CU has `cbf_luma == cbf_cb == cbf_cr == 0` (pure intra/inter
-//!   prediction with no residual; round-5 wires real residual decoding),
-//! * Inter MVs land on the Baseline 1/4-pel grid (sub-pel phases 4, 8, 12
-//!   for luma; 4, 8, 12, 16, 20, 24, 28 for chroma).
+//! # Interoperability
 //!
-//! Round-9 lifts the round-4 single-reference constraint: an in-memory
-//! DPB keeps every previously-decoded short-term reference picture
-//! indexed by POC, and at each non-IDR slice the decoder builds the
-//! L0 / L1 lists by walking the slice's `ref_pic_list_struct()` deltas
-//! (relative to `slice_pic_order_cnt_lsb`). Each inter CU's
-//! `RefIdxL0` / `RefIdxL1` then resolves to the right DPB entry.
-//! Output ordering follows POC, not coding order.
-//!
-//! Anything else (non-Baseline, 10-bit, deblocked, residuals present,
-//! sub-pel outside Baseline grid) bubbles up as `Error::Unsupported`.
-//! The decoder consumes length-prefixed NAL units (Annex B raw
-//! bitstream framing) per ISO/IEC 23094-1.
+//! Some reference-list and collocated-picture indices in ISO/IEC 23094-4
+//! streams use different binarizations from those described in ISO/IEC
+//! 23094-1:2020 §7.3.4. The decoder tries the reference-stream layout
+//! first, checking indices, tile entry points and alignment padding.
+//! If those checks fail it retries the published layout. No flag
+//! distinguishes the two, so a header valid under both interpretations
+//! can select the wrong reference or shift the start of slice data.
 
 use std::collections::VecDeque;
 
@@ -150,7 +144,8 @@ struct NonIdrDecodeResult {
     tile_layout: crate::tiles::PicTileLayout,
 }
 
-/// Build the round-3 decoder for the registry.
+/// Create an experimental EVC decoder with an empty picture buffer.
+/// The active stream parameters come from the in-band parameter sets.
 pub fn make_decoder(_params: &CodecParameters) -> Result<Box<dyn Decoder>> {
     Ok(Box::new(EvcDecoder::new()))
 }
@@ -832,7 +827,12 @@ impl EvcDecoder {
             long_term_ref_pics_flag: sps.long_term_ref_pics_flag,
             additional_lt_poc_lsb_len: pps.additional_lt_poc_lsb_len,
         };
-        let header = crate::slice_header::parse(slice_nal_rbsp, NalUnitType::NonIdr, &ctx)?;
+        let (header, plumbing, consumed_bytes) = crate::slice_header::parse_non_idr(
+            slice_nal_rbsp,
+            &ctx,
+            pps.num_ref_idx_default_active_minus1,
+            |header, br| crate::resolve_slice_tiles(sps, pps, header, br),
+        )?;
         let slice_is_b = match header.slice_type {
             crate::slice_header::SliceType::B => true,
             crate::slice_header::SliceType::P => false,
@@ -940,19 +940,6 @@ impl EvcDecoder {
             (l0, l1)
         };
 
-        // Re-run the parse on a counting BitReader to discover where the
-        // slice header ends so slice_data can pick up at the next byte.
-        // Round 416: the §7.4.5 tile plumbing resolves in between —
-        // the entry-point loop sits before the byte alignment.
-        let mut br = crate::bitreader::BitReader::new(slice_nal_rbsp);
-        crate::slice_header::parse_consume(&mut br, NalUnitType::NonIdr, &ctx)?;
-        let plumbing = crate::resolve_slice_tiles(sps, pps, &header, &mut br)?;
-        br.align_to_byte();
-        let consumed_bits = br.bit_position();
-        if !consumed_bits.is_multiple_of(8) {
-            return Err(Error::invalid("evc decoder: slice header not byte-aligned"));
-        }
-        let consumed_bytes = (consumed_bits / 8) as usize;
         if consumed_bytes >= slice_nal_rbsp.len() {
             return Err(Error::invalid(
                 "evc decoder: no slice_data bytes after NonIDR header",
@@ -996,6 +983,7 @@ impl EvcDecoder {
         let decode = SliceDecodeInputs {
             slice_qp: slice_qp as i32,
             sps_iqt_flag: sps.sps_iqt_flag,
+            chroma_qp_table: sps.chroma_qp_table.as_ref(),
             bit_depth_luma: sps.bit_depth_y(),
             bit_depth_chroma: sps.bit_depth_c(),
             enable_deblock: slice_deblocking_filter_flag,

@@ -87,7 +87,7 @@ fn run_lvl_ctx(
     } else {
         let chroma = if c_idx == 0 { 0 } else { 2 };
         (
-            0,
+            table.as_usize(),
             table.cm0_ctx_idx_offset(sel.init_type) + chroma + (bin_idx.min(1) as usize),
         )
     }

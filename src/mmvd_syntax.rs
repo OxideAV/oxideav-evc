@@ -32,9 +32,7 @@
 //! | `mmvd_distance_idx`  | TR, cMax = 7        | 0..6 (Table 53)|
 //! | `mmvd_direction_idx` | FL, cMax = 3        | 0, 1 (Table 54)|
 //!
-//! Under `sps_cm_init_flag == 0` every regular bin collapses to `(0, 0)`
-//! (the Baseline-style context collapse shared by `eipd_syntax` / `ats` /
-//! `affine_syntax`); the per-bin ctxInc still applies under `== 1`.
+//! Both initialization modes use the same per-bin increments.
 //!
 //! All clause / equation / table numbers cite ISO/IEC 23094-1:2020(E).
 
@@ -187,27 +185,7 @@ fn ctx1(ctx: EipdCtx, table: MainCtxTable, ctx_inc: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cabac::CabacEncoder;
-
-    /// Encode `(ctxIdx, bin)` pairs on the shared ctxTable 0 (the
-    /// baseline §9.3.4.2.1 mapping), terminate, and return the RBSP.
-    fn regular_bins_ctx(bins: &[(usize, u8)]) -> Vec<u8> {
-        let mut enc = CabacEncoder::new();
-        for &(idx, b) in bins {
-            enc.encode_decision(0, idx, b);
-        }
-        enc.encode_terminate(true);
-        enc.finish()
-    }
-
-    fn regular_bins(bins: &[u8]) -> Vec<u8> {
-        let mut enc = CabacEncoder::new();
-        for &b in bins {
-            enc.encode_decision(0, 0, b);
-        }
-        enc.encode_terminate(true);
-        enc.finish()
-    }
+    use crate::cabac::regular_bins;
 
     /// mmvd_group_idx presence: needs the enable flag AND log2 sum > 5.
     #[test]
@@ -220,7 +198,7 @@ mod tests {
     /// mmvd_flag == 0 → MMVD not used, only one bin consumed, defaults.
     #[test]
     fn flag_zero_no_mmvd() {
-        let bs = regular_bins(&[0]);
+        let bs = regular_bins(&[(50, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = MmvdSyntaxStats::default();
         let d = read_mmvd_group(&mut eng, EipdCtx::new(false), true, 4, 4, &mut stats).unwrap();
@@ -237,7 +215,14 @@ mod tests {
     fn full_group_with_group_idx() {
         // flag=1, group=0 (TR "0"), merge=0 (TR "0"), distance=0 (TR "0"),
         // direction 2 FL bins = e.g. "1 0".
-        let bs = regular_bins(&[1, 0, 0, 0, 1, 0]);
+        let bs = regular_bins(&[
+            (50, 0, 1),
+            (51, 0, 0),
+            (52, 0, 0),
+            (53, 0, 0),
+            (54, 0, 1),
+            (54, 1, 0),
+        ]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = MmvdSyntaxStats::default();
         let d = read_mmvd_group(&mut eng, EipdCtx::new(false), true, 3, 3, &mut stats).unwrap();
@@ -249,14 +234,14 @@ mod tests {
         assert!(stats.distance_idx_bins >= 1);
         assert_eq!(stats.direction_idx_bins, 2);
         // direction_idx is a 2-bit FL value.
-        assert!(d.direction_idx <= 3);
+        assert_eq!(d.direction_idx, 2);
     }
 
     /// group_idx absent (CB 4×4, log2 sum 4 ≤ 5): no group_idx bins read;
     /// group_idx stays 0.
     #[test]
     fn group_idx_absent_small_cb() {
-        let bs = regular_bins(&[1, 0, 0, 0, 0]);
+        let bs = regular_bins(&[(50, 0, 1), (52, 0, 0), (53, 0, 0), (54, 0, 0), (54, 1, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = MmvdSyntaxStats::default();
         let d = read_mmvd_group(&mut eng, EipdCtx::new(false), true, 2, 2, &mut stats).unwrap();
@@ -272,18 +257,18 @@ mod tests {
         // flag=1, group absent (small CB), merge=0 ("0"),
         // distance: seven 1s → 7, direction 2 bins.
         // flag(0), merge bin0(0), distance binIdx 0..6, direction bins 0,1
-        let bs = regular_bins_ctx(&[
-            (0, 1),
-            (0, 0),
-            (0, 1),
-            (1, 1),
-            (2, 1),
-            (3, 1),
-            (4, 1),
-            (5, 1),
-            (6, 1),
-            (0, 0),
-            (1, 0),
+        let bs = regular_bins(&[
+            (50, 0, 1),
+            (52, 0, 0),
+            (53, 0, 1),
+            (53, 1, 1),
+            (53, 2, 1),
+            (53, 3, 1),
+            (53, 4, 1),
+            (53, 5, 1),
+            (53, 6, 1),
+            (54, 0, 0),
+            (54, 1, 0),
         ]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = MmvdSyntaxStats::default();

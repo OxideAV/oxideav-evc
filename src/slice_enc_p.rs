@@ -2269,7 +2269,7 @@ fn decide_leaf_at(
 
 /// `cu_skip_flag` / `pred_mode_flag` context — the decoder's Table 47 /
 /// Table 61 §9.3.4.2.4 neighbour ctxIncs over the emit-order grid
-/// (Baseline collapse: `(0, 0)`).
+/// (default initialization uses ctxInc 0).
 fn skip_flag_ctx(
     ctx: &PCtx<'_>,
     sel: CtxSel,
@@ -2315,11 +2315,7 @@ fn pred_mode_flag_ctx(
 fn emit_mvp_idx<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32) {
     // Table 95: per-bin ctxInc 0,1,2 under both entropy shapes.
     let table = MainCtxTable::MvpIdx;
-    let (t, off) = if sel.cm_init {
-        (table.as_usize(), table.ctx_idx_offset(sel.init_type))
-    } else {
-        (0, table.cm0_ctx_idx_offset(sel.init_type))
-    };
+    let (t, off) = sel.ctx(table, 0);
     let idx = |b: u32| -> usize { off + (b as usize).min(2) };
     for b in 0..v {
         enc.encode_decision(t, idx(b), 1);
@@ -2333,11 +2329,7 @@ fn emit_mvp_idx<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32) {
 /// `decode_tr_regular(2, 0, …)` over Table 69 (per-bin ctxInc 0, 1).
 fn emit_inter_pred_idc<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32) {
     let table = MainCtxTable::InterPredIdc;
-    let (t, off) = if sel.cm_init {
-        (table.as_usize(), table.ctx_idx_offset(sel.init_type))
-    } else {
-        (0, table.cm0_ctx_idx_offset(sel.init_type))
-    };
+    let (t, off) = sel.ctx(table, 0);
     let idx = |b: u32| -> usize { off + (b as usize).min(1) };
     for b in 0..v {
         enc.encode_decision(t, idx(b), 1);
@@ -2348,11 +2340,9 @@ fn emit_inter_pred_idc<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32) {
 }
 
 /// TR (`cMax = num_ref_idx_active_minus1`) write for `ref_idx_lX` —
-/// the dual of the decoder's `decode_ref_idx_tr`: under
-/// `sps_cm_init_flag == 1` bins 0/1 regular on Table 72 (ctxInc 0, 1),
-/// later bins bypass; under the Baseline collapse every bin is the
-/// `(0, 0)` regular context. Writes nothing when the list holds one
-/// picture (the element is absent).
+/// the dual of the decoder's `decode_ref_idx_tr`. Bins 0 and 1 are
+/// regular (Table 72), remaining bins bypass (Table 95). The element
+/// is absent when the list holds one picture.
 fn emit_ref_idx<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32, n_refs: u32) {
     if n_refs <= 1 {
         return;
@@ -2361,28 +2351,20 @@ fn emit_ref_idx<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32, n_refs: u32) {
     let n_bins = v + u32::from(v < c_max);
     for b in 0..n_bins {
         let bin = u8::from(b < v);
-        if !sel.cm_init {
-            enc.encode_decision(0, 0, bin);
-        } else if b < 2 {
-            let table = MainCtxTable::RefIdx;
-            let off = table.ctx_idx_offset(InitType::Pb);
-            enc.encode_decision(table.as_usize(), off + b as usize, bin);
+        if b < 2 {
+            let (t, i) = sel.ctx(MainCtxTable::RefIdx, b as usize);
+            enc.encode_decision(t, i, bin);
         } else {
             enc.encode_bypass(bin);
         }
     }
 }
 
-/// Signed `abs_mvd` + `mvd_sign_flag` write — the dual of the decoder's
-/// `decode_signed_mvd` (EG0 bin0 regular on Table 73 under cm_init,
-/// all-bypass otherwise; sign bypass when non-zero).
+/// Motion difference with a separate bypass sign for nonzero values.
 fn emit_signed_mvd<S: BinSink>(enc: &mut S, sel: CtxSel, v: i32) {
     let abs = v.unsigned_abs();
-    // Table 95: bin0 regular under both entropy shapes, rest bypass.
-    {
-        let (t, i) = sel.ctx(MainCtxTable::AbsMvd, 0);
-        enc.encode_eg0_first_regular(t, i, abs);
-    }
+    let (t, i) = sel.ctx(MainCtxTable::AbsMvd, 0);
+    crate::cabac::encode_abs_mvd(enc, t, i, abs);
     if abs != 0 {
         enc.encode_bypass(u8::from(v < 0));
     }
@@ -2487,7 +2469,10 @@ fn emit_intra_head<S: BinSink>(
     let (t, i) = pred_mode_flag_ctx(ctx, sel, grid, x0, y0, log2_w, log2_h);
     enc.encode_decision(t, i, 1); // pred_mode_flag = 1 (MODE_INTRA)
     match intra {
-        IntraSel::Baseline(mode_idx) => emit_intra_pred_mode(enc, sel, mode_idx),
+        IntraSel::Baseline(mode_idx) => {
+            let ranks = crate::intra::baseline_ranks(grid, x0, y0);
+            emit_intra_pred_mode(enc, sel, ranks[mode_idx]);
+        }
         IntraSel::Eipd { mode_y, .. } => {
             let lists = intra_enc::mode_lists(grid, ctx.pic_w, ctx.pic_h, x0, y0, log2_w);
             intra_enc::emit_luma_selector(enc, sel, intra_enc::selector_for(&lists, mode_y));
@@ -2540,10 +2525,12 @@ fn emit_leaf_bins<S: BinSink>(
             if is_b {
                 let (t, i) = sel.ctx(MainCtxTable::DirectModeFlag, 0);
                 enc.encode_decision(t, i, 0); // direct_mode_flag = 0
+                // Table 12, first column. Baseline always permits both lists.
                 let idc = match (l0.is_some(), l1.is_some()) {
-                    (true, false) => 0,
-                    (false, true) => 1,
-                    _ => 2,
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => unreachable!("explicit inter CU needs a reference"),
                 };
                 emit_inter_pred_idc(enc, sel, idc);
             }
@@ -2919,9 +2906,8 @@ mod tests {
         assert!(dec_stats.cu_skip_flag_bins > 0);
     }
 
-    /// Deblock-on P frames: the §8.8.2 pass is pixel-effective on inter
-    /// edges (unlike the r429 all-intra no-op), and the filtered output
-    /// still round-trips byte-exactly.
+    /// The §8.8.2 pass changes inter edges on this P picture and the
+    /// filtered output still round-trips byte-exactly.
     #[test]
     fn p_deblock_is_live_and_exact() {
         let (w, h) = (64u32, 64u32);
@@ -3058,7 +3044,7 @@ mod tests {
     #[test]
     fn p_gop_qcif_characterization() {
         let (w, h) = (176u32, 144u32);
-        let qp = 30;
+        let qp = 6; // same quantizer step after coefficient normalization
         let pixels = (w * h) as f64;
         let f0 = synth_moving(w, h, 0, 8);
         let (idr_payload, mut refr, _s) =
@@ -3494,8 +3480,8 @@ mod tests {
         assert_eq!(st.direct_cus, out.stats.direct_cus);
         assert_eq!(
             st.inter_pred_idc_bins,
-            out.stats.inter_cus - out.stats.direct_cus,
-            "inter_pred_idc on every explicit CU"
+            2 * (out.stats.inter_cus - out.stats.direct_cus) - out.stats.bi_cus,
+            "inter_pred_idc has one bin for bi-prediction and two for uni-prediction"
         );
         assert_eq!(
             st.bi_pred_cus,

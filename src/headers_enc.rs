@@ -816,10 +816,10 @@ mod tests {
                 );
             }
         }
-        // Table 5: QpC(32) = 29, QpC(50) = 38; Table 6 reaches 29 at
-        // qPi 30 and 38 at qPi 40.
-        assert_eq!(iqt_chroma_qp_offset(32, true), -2);
-        assert_eq!(iqt_chroma_qp_offset(50, true), -10);
+        // Table 5 gives QpC(32) = 30 and QpC(50) = 39. Table 6 reaches 30 at
+        // qPi 31 and 39 at qPi 41.
+        assert_eq!(iqt_chroma_qp_offset(32, true), -1);
+        assert_eq!(iqt_chroma_qp_offset(50, true), -9);
         let hdr = write_idr_slice_header_with(30, false, -3, -5).unwrap();
         let cfg = EncSequenceConfig {
             width: 64,

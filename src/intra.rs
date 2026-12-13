@@ -19,6 +19,8 @@
 //! `sps_eipd_flag = 1` path (Main profile, §8.4.4.10) and is **not**
 //! included in round 3.
 
+use crate::deblock::{CuPredMode, SideInfoGrid};
+
 /// Baseline-profile intra prediction modes (§7.4.6.4 / Table 13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntraMode {
@@ -35,7 +37,7 @@ pub enum IntraMode {
 }
 
 impl IntraMode {
-    /// Map the syntax-element value (`IntraPredModeY` ∈ 0..=4 for
+    /// Map the resolved Table 13 mode (`IntraPredModeY` ∈ 0..=4 for
     /// `sps_eipd_flag = 0`) to the enum.
     pub fn from_baseline_idx(idx: u32) -> Option<Self> {
         match idx {
@@ -47,6 +49,47 @@ impl IntraMode {
             _ => None,
         }
     }
+}
+
+/// §8.4.2 Table 14 in coding order. The first two dimensions index
+/// the left and above modes respectively (0 for unavailable, otherwise
+/// one plus the Table 13 mode). Each entry gives the *rank* to signal
+/// for DC, HOR, VER, UL and UR in that order. For example, with no
+/// neighbours the unary value 1 selects UL, whose rank is 1.
+#[rustfmt::skip]
+const BASELINE_RANKS: [[[usize; 5]; 6]; 6] = [
+    [[0,2,3,1,4], [0,2,1,3,4], [0,2,1,3,4], [1,2,0,3,4], [0,2,1,3,4], [0,1,2,3,4]],
+    [[1,0,2,3,4], [0,1,2,3,4], [0,1,2,3,4], [1,2,0,3,4], [0,1,3,2,4], [0,2,1,4,3]],
+    [[1,0,2,3,4], [1,0,2,3,4], [1,0,2,3,4], [2,0,1,3,4], [1,0,3,2,4], [0,1,2,4,3]],
+    [[1,0,2,3,4], [0,2,1,3,4], [1,0,2,3,4], [1,2,0,3,4], [0,1,2,3,4], [0,2,1,4,3]],
+    [[0,1,2,3,4], [0,3,2,1,4], [1,0,2,3,4], [1,2,0,3,4], [1,2,3,0,4], [0,2,1,4,3]],
+    [[0,1,2,3,4], [0,1,2,4,3], [0,1,2,4,3], [0,2,1,4,3], [0,1,2,3,4], [0,1,2,4,3]],
+];
+
+pub(crate) fn baseline_ranks(grid: &SideInfoGrid, x: u32, y: u32) -> &'static [usize; 5] {
+    let neighbour = |x: i64, y: i64| {
+        if x < 0 || y < 0 || grid.neighbour_in_other_tile(x, y) {
+            return 0;
+        }
+        let (cx, cy) = (x as usize >> 2, y as usize >> 2);
+        if cx >= grid.w_cells || cy >= grid.h_cells {
+            return 0;
+        }
+        let cell = grid.at(cx, cy);
+        if cell.cu_log2_w == 0 || cell.pred_mode != CuPredMode::Intra || cell.intra_luma_mode > 4 {
+            return 0;
+        }
+        usize::from(cell.intra_luma_mode) + 1
+    };
+    let (x, y) = (i64::from(x), i64::from(y));
+    &BASELINE_RANKS[neighbour(x - 1, y)][neighbour(x, y - 1)]
+}
+
+pub(crate) fn baseline_mode(grid: &SideInfoGrid, x: u32, y: u32, rank: u32) -> Option<IntraMode> {
+    let mode = baseline_ranks(grid, x, y)
+        .iter()
+        .position(|&n| n == rank as usize)?;
+    IntraMode::from_baseline_idx(mode as u32)
 }
 
 /// Reference samples around a coding block for intra prediction.
@@ -118,11 +161,11 @@ fn predict_dc(refs: &RefSamples, n_cb_w: usize, n_cb_h: usize, dst: &mut [i32], 
     // Constraint: nCbW must be a power of two (Baseline tree always is).
     let log2_w = (n_cb_w as u32).trailing_zeros();
     let mut sum: i32 = 0;
-    for x in 0..n_cb_w {
-        sum += refs.top[x];
+    for &sample in &refs.top[..n_cb_w] {
+        sum += sample;
     }
-    for y in 0..n_cb_h {
-        sum += refs.left[y];
+    for &sample in &refs.left[..n_cb_h] {
+        sum += sample;
     }
     let dc = (sum + n_cb_w as i32) >> (log2_w + 1);
     for v in dst.iter_mut() {
@@ -274,6 +317,34 @@ mod tests {
                 assert_eq!(dst[y * 4 + x], refs.left[y]);
             }
         }
+    }
+
+    #[test]
+    fn baseline_ranks_are_permutations() {
+        for by_above in BASELINE_RANKS {
+            for mut ranks in by_above {
+                ranks.sort_unstable();
+                assert_eq!(ranks, [0, 1, 2, 3, 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn baseline_rank_resolves_with_decoded_neighbours() {
+        let mut grid = SideInfoGrid::new(8, 8);
+        assert_eq!(baseline_mode(&grid, 0, 0, 1), Some(IntraMode::Ul));
+        assert_eq!(baseline_mode(&grid, 4, 4, 1), Some(IntraMode::Ul));
+        let left = grid.at_mut(0, 1);
+        left.cu_log2_w = 2;
+        left.pred_mode = CuPredMode::Intra;
+        left.intra_luma_mode = IntraMode::Hor as u8;
+        assert_eq!(baseline_mode(&grid, 4, 4, 0), Some(IntraMode::Hor));
+        let above = grid.at_mut(1, 0);
+        above.cu_log2_w = 2;
+        above.pred_mode = CuPredMode::Intra;
+        above.intra_luma_mode = IntraMode::Ver as u8;
+        assert_eq!(baseline_mode(&grid, 4, 4, 1), Some(IntraMode::Ver));
+        assert_eq!(baseline_mode(&grid, 4, 4, 5), None);
     }
 
     /// `from_baseline_idx` accepts 0..=4 and rejects everything else.

@@ -1,119 +1,50 @@
-//! Registry glue for the EVC **encoder** (round 429 intra bootstrap,
-//! round 431 context modelling + low-delay P): the
-//! [`oxideav_core::Encoder`]-trait wrapper over the intra
-//! (`headers_enc` + `slice_enc`) and P (`slice_enc_p`) pipelines.
+//! Registered EVC encoder for 4:2:0 pictures.
 //!
-//! Every GOP opens with a self-contained key access unit —
-//! `[SPS][PPS][IDR slice]` in the Annex B length-prefixed framing — so
-//! that packet decodes standalone through
-//! [`crate::decoder::make_decoder`]; with `gop > 1` the following
-//! frames are single-NAL low-delay P access units, each referencing
-//! the previous reconstruction (decode order == display order).
+//! A GOP starts with a length-prefixed access unit containing the SPS,
+//! PPS and IDR slice. The encoder can also emit adaptation parameter
+//! sets for filtering. It uses a decoded-picture buffer to select
+//! references for P and B pictures.
 //!
-//! ## Validation posture
+//! Generated streams are checked by parsing the headers and comparing
+//! the decoder's output to the encoder's reconstruction. These tests
+//! establish consistency within this crate. Independent validation
+//! remains open, and decoder conformance is partial.
 //!
-//! No external EVC validator binary is staged in `docs/video/evc/`, so
-//! the encoder's correctness gates are (a) re-parse-exactness through
-//! this crate's own §7.3 parsers and (b) byte-exact
-//! encode→decode == encoder-reconstruction round trips against this
-//! crate's decoder — which is itself the conformance-validated side of
-//! the crate. Cross-implementation decode remains an open follow-up
-//! until a validator lands in docs.
+//! ## Options
 //!
-//! Options (via [`CodecParameters::options`]):
+//! Set options in [`CodecParameters::options`]. For Main profile use
+//! 10-bit input. The encoder also accepts 8- and 12-bit input, which
+//! falls outside Annex A.3.3 when Main tools are enabled.
 //!
-//! * `qp` — slice QP, `0..=51` (default 30).
-//! * `deblock` — `1`/`true` signals `slice_deblocking_filter_flag = 1`
-//!   and the decoder runs the §8.8.2 filter; the encoder tracks the
-//!   filtered reconstruction so output stays byte-exact (default off).
-//! * `cm_init` — `sps_cm_init_flag` context modelling (§9.3.2.2 /
-//!   §9.3.4.2), default **on**: per-syntax-element CABAC contexts, the
-//!   round-431 rate win at identical reconstruction. The SPS then
-//!   signals `profile_idc = 1` (Main) because Annex A.3.2 pins
-//!   `sps_cm_init_flag == 0` in the Baseline profile. `cm_init=0`
-//!   restores the Baseline-profile single-context stream.
-//! * `gop` — GOP length (default 1 = the historical all-intra shape):
-//!   frame indices `0, gop, 2·gop, …` are IDR access units, the rest
-//!   low-delay P pictures (skip / explicit-MV inter / intra mode
-//!   ladder per CU against the previous reconstruction).
-//! * `refs` — reference depth `1..=5` (default 1): the SPS
-//!   `max_num_tid0_ref_pics`, i.e. how many past reconstructions the
-//!   §8.3.3.2 marking keeps and the §8.3.2.2 lists expose to
-//!   `ref_idx_lX` (round 452).
-//! * `b` — `1`/`true` codes the non-key pictures as **low-delay B**
-//!   slices (both lists the §8.3.2.2 descending past; bi-prediction,
-//!   direct mode and the two-slot skip join the ladder) instead of P
-//!   (round 452).
-//!
-//! * `btt` — the **binary / ternary coding tree** (round 458), default
-//!   **on**: `sps_btt_flag = 1` with the [`crate::tree_enc`] geometry
-//!   (64×64 CTU, 4×4 minimum CB, ternary splits from 16 to 64) and the
-//!   lookahead RD search over rectangular leaves. `btt=0` restores the
-//!   quad tree.
-//! * `sub_gop` — **hierarchical B sub-GOPs** (round 458): `log2` of the
-//!   sub-GOP length (`0` = the low-delay shape, default; `1..=3` = 2 /
-//!   4 / 8 pictures). The SPS declares `log2_sub_gop_length`; each
-//!   sub-GOP codes its last picture first as the TemporalId-0 anchor,
-//!   then the dyadic middles breadth-first with rising TemporalId (the
-//!   §8.3.1 `DocOffset` order the decoder derives POC from), every
-//!   non-anchor a B slice with the past in list 0 and the future in
-//!   list 1 (§8.3.2.2), QP raised by the TemporalId. Requires `b=1`.
-//!   Packets leave in decode order with `pts` of their picture and no
-//!   `dts`; a source tail shorter than a sub-GOP is coded as anchors.
-//! * `alf` — the **adaptive loop filter** (round 458), default **on**:
-//!   `sps_alf_flag = 1`; every picture designs its §8.8.4 luma
-//!   (per-class Wiener, merged) and chroma filters on the deblocked
-//!   reconstruction, elects CTBs, and ships them in an ALF APS ahead of
-//!   the slice when they pay for themselves.
-//! * `adcc` — **advanced residual coding** (round 458), default
-//!   **off**: `sps_adcc_flag = 1`, the §7.3.8.8 last-position /
-//!   significance / greater-flag / escape syntax with its group-trellis
-//!   RDOQ (round 483) instead of the §7.3.8.7 run-length coding.
-//!   Requires `cm_init`; `adcc=1 cm_init=0` is refused. Off by default
-//!   because on the crate's corpora it still costs more bits than the
-//!   run-length syntax at the same quality (+0.5 … +1.7 % Y BD-rate,
-//!   see the CHANGELOG round-458 / round-483 entries).
-//! * `aq` — **adaptive quantisation** (round 483), default **off**:
-//!   the strength `s` (0..=4, QP per doubling of the local variance)
-//!   of the per-CU QP map of [`crate::aq`], signalled through
-//!   `cu_qp_delta` (`cu_qp_delta_enabled_flag = 1`). Trades PSNR for
-//!   SSIM (at `aq=1`: −0.8 … −2.4 % SSIM BD-rate, +2.9 … +4.9 % PSNR).
-//! * `ats` — **adaptive transform selection** (round 458), default
-//!   **on**: `sps_ats_flag = 1` — every intra luma TB up to 32×32 also
-//!   trials the four DST-VII / DCT-VIII kernel pairs, every inter
-//!   residual the sub-block transforms. Requires `iqt`.
-//! * `iqt` — `sps_iqt_flag` (round 458), the §8.7 improved
-//!   quantization / transform chain; default follows `ats`.
-//! * `eipd` — **EIPD** intra prediction (round 455), default **on**:
-//!   every intra CU runs the 33-mode §8.4.4 search with the §7.3.8.4
-//!   MPM / PIMS / rem-mode luma syntax and `intra_chroma_pred_mode`;
-//!   the SPS signals `sps_eipd_flag = 1` (Main profile, Table A.6
-//!   binIdx 8). `eipd=0` (with `cm_init=0`) restores the
-//!   Baseline-profile five-mode stream.
-//! * `bitrate` — target bit rate in bits/s (round 452): enables
-//!   frame-level rate control. Each frame's slice QP is chosen from a
-//!   per-class (IDR vs inter) `bits ≈ X · 2^(−qp/6)` complexity model,
-//!   fed back from the actual sizes, with a leaky bit-reservoir pulling
-//!   the running average toward `bitrate / fps`. The `qp` option
-//!   becomes the starting point.
-//! * `fps` — frames per second for the rate-control budget (default
-//!   30; only meaningful with `bitrate`).
-//! * `pass` + `stats` — **two-pass** rate control (round 455).
-//!   `pass=1 stats=<path>` runs the one-pass shape (constant `qp`, or
-//!   the one-pass controller with `bitrate`) and writes every frame's
-//!   `idr qp bits` record to `<path>` (rewritten after each frame and
-//!   at `flush`). `pass=2 stats=<path> bitrate=…` reads them back and
-//!   follows the [`crate::rate_plan`] plan: one sequence-wide base QP
-//!   (dithered per frame) that meets `bitrate · frames / fps` under a
-//!   leaky-bucket buffer of `vbv` bits (default one second, i.e.
-//!   `bitrate`), corrected frame by frame so first-pass model errors are
-//!   paid off over the remaining frames. Frames beyond the first pass's
-//!   count continue at the last planned QP.
-//!
-//! The encoder keeps a mirror DPB and runs the very same
-//! [`crate::ref_lists`] POC / marking / list-construction functions the
-//! decoder runs, so every `ref_idx` it writes addresses the picture the
-//! decoder resolves.
+//! * `qp` sets the quantizer from 0 to 51, default 30.
+//! * `gop` sets the IDR interval. With the default of 1 each picture
+//!   is independently coded. Larger intervals add low-delay P pictures,
+//!   or B pictures with `b=1`. Set `refs` to 1 through 5 to control
+//!   reference depth.
+//! * `sub_gop=1`, `2` or `3` with `b=1` enables hierarchical groups of
+//!   2, 4 or 8 pictures. Each group starts in coding order with its
+//!   last picture as the anchor. A short tail uses anchors. Packets
+//!   carry presentation timestamps and leave in decoding order without
+//!   decoding timestamps.
+//! * `cm_init` selects QP-dependent CABAC initialization by default.
+//!   With `cm_init=0` the models start from a common initial state.
+//!   Each syntax element retains its own adaptive contexts in both
+//!   modes. Advanced coefficient coding (`adcc=1`) requires `cm_init=1`.
+//! * `btt`, `eipd` and `alf` enable binary and ternary splits, extended
+//!   intra modes and the adaptive loop filter by default. Use
+//!   `deblock=1` to apply deblocking before loop filtering.
+//! * `ats` and `iqt` control adaptive transform selection and improved
+//!   quantization. Both default to on. Turning off `ats` also turns
+//!   off `iqt` unless explicitly set. `ats=1` requires `iqt=1`.
+//! * `aq` controls per-CU adaptive quantization from 0 to 4, default 0.
+//! * `bitrate` sets the target bits per second. Rate control starts at
+//!   `qp` and budgets using `fps` frames per second, default 30.
+//! * For two passes, use `pass=1 stats=<path>` to record frame sizes and
+//!   QPs. The encoder rewrites the statistics file after each frame and
+//!   on flush. Use `pass=2` with the same `stats` path and a `bitrate`
+//!   to plan QPs for the second pass. The optional `vbv` capacity is
+//!   measured in bits and defaults to one second of the target rate.
+//!   Extra frames use the last planned QP.
 
 use std::collections::VecDeque;
 
@@ -172,14 +103,9 @@ pub fn encode_idr_access_unit_with(
     encode_idr_access_unit_opts(src, slice_qp, deblock, false)
 }
 
-/// [`encode_idr_access_unit_with`] plus the round-431 `sps_cm_init_flag`
-/// entropy selection: with `cm_init` the slice payload runs the
-/// §9.3.2.2 per-syntax-element context modelling and the SPS signals
-/// `profile_idc = 1` (Main) with the Table A.6 cm_init toolset bit —
-/// Annex A.3.2 bars the tool from the Baseline profile. The registered
-/// encoder defaults this ON (it is a pure rate win at identical
-/// reconstruction); `cm_init = false` keeps the historical
-/// Baseline-profile single-context stream.
+/// Like [`encode_idr_access_unit_with`], with a choice of CABAC
+/// initialization. QP-dependent initialization requires Main profile
+/// and sets the corresponding SPS toolset bit.
 pub fn encode_idr_access_unit_opts(
     src: &YuvPicture,
     slice_qp: i32,
@@ -433,13 +359,11 @@ pub fn make_evc_encoder(params: &CodecParameters) -> Result<EvcEncoder> {
     let deblock = parse_bool("deblock", false)?;
     // Round 431: `sps_cm_init_flag` context modelling — default ON (the
     // rate win; identical reconstruction). `cm_init=0` selects the
-    // historical Baseline-profile single-context stream.
+    // default-initialized per-element models.
     let cm_init = parse_bool("cm_init", true)?;
     // Round 452: low-delay B pictures for the non-key frames.
     let b_pictures = parse_bool("b", false)?;
-    // Round 455: EIPD intra (33 modes + MPM syntax; Main profile) —
-    // default ON (−10 % intra BD-rate on the corpus). `eipd=0` with
-    // `cm_init=0` restores the pure Baseline-profile stream.
+    // EIPD enables the 33 intra modes and MPM syntax.
     let eipd = parse_bool("eipd", true)?;
     // Round 458: the binary / ternary coding tree — default ON.
     let btt = parse_bool("btt", true)?;
@@ -1636,17 +1560,8 @@ mod tests {
         );
     }
 
-    /// Deblocking-on encode: with the `deblock` option the slice signals
-    /// `slice_deblocking_filter_flag = 1` and the decoder runs the
-    /// §8.8.2 post-pass. On an **all-intra** picture that pass is
-    /// normatively a no-op: §8.8.2.3 step 2 sets `bS = 0` whenever p0
-    /// or q0 lies in an intra-coded CU, and Table 33 defines `sT` only
-    /// for `bS ∈ {1, 2, 3}` (step 5 filters only when `sT′ > 0`) — the
-    /// Baseline filter touches inter/IBC/cbf edges exclusively. So the
-    /// pin is: flag round-trips, the decoder's filtered output still
-    /// equals the encoder recon byte-exactly, and that recon equals the
-    /// unfiltered encode (the intra no-op made explicit). The plumbing
-    /// becomes load-bearing the moment the P encoder lands.
+    /// On a textured IDR the filter changes pixels at intra boundaries.
+    /// Encoder and decoder must still reconstruct identical samples.
     #[test]
     fn deblock_on_round_trip_exact() {
         let (w, h) = (64u32, 64u32);
@@ -1655,10 +1570,7 @@ mod tests {
         let qp = 45;
         let (stream_db, recon_db, _) = encode_idr_access_unit_opts(&src, qp, true, true).unwrap();
         let (stream_no, recon_no, _) = encode_idr_access_unit_opts(&src, qp, false, true).unwrap();
-        assert_eq!(
-            recon_db.y, recon_no.y,
-            "§8.8.2.3: intra edges are bS 0 — the pass must be a no-op on I pictures"
-        );
+        assert_ne!(recon_db.y, recon_no.y, "intra edges must be filtered");
         assert_ne!(stream_db, stream_no, "the header flag bit must differ");
         assert_eq!(stream_db.len(), stream_no.len());
 
@@ -2176,7 +2088,7 @@ mod tests {
                 let mut p = params(w, h);
                 p.options.insert("gop", "4");
                 p.options.insert("refs", "2");
-                p.options.insert("qp", "38");
+                p.options.insert("qp", "14"); // same quantizer step after coefficient normalization
                 p.options.insert("btt", "1");
                 p.options.insert("eipd", "1");
                 p.options.insert("alf", "1");
@@ -2490,7 +2402,7 @@ mod tests {
             let mut p = params(w, h);
             p.options.insert("gop", "8");
             p.options.insert("refs", "2");
-            p.options.insert("qp", "34");
+            p.options.insert("qp", "18"); // leave headroom for both half and double rate
             for (k, v) in extra {
                 p.options.insert(*k, *v);
             }
@@ -2524,7 +2436,7 @@ mod tests {
             crate::rate_plan::parse_stats(&std::fs::read_to_string(&stats).unwrap()).unwrap();
         assert_eq!(recorded.len(), frames);
         assert!(recorded[0].idr && !recorded[1].idr && recorded[8].idr);
-        assert!(recorded.iter().all(|s| s.qp == 34));
+        assert!(recorded.iter().all(|s| s.qp == 18));
         assert_eq!(
             recorded.iter().map(|s| s.bits as usize).sum::<usize>(),
             first * 8
@@ -2807,11 +2719,8 @@ mod tests {
     /// QCIF-class rate/PSNR characterization across the QP grid, on
     /// **both** entropy shapes: every point must round-trip recon-exact
     /// through the registered decoder, PSNR must be monotone
-    /// non-increasing and rate monotone non-increasing in QP, the
-    /// reconstruction must be identical across shapes (the entropy
-    /// layer is lossless), and the round-431 `cm_init` shape must
-    /// out-compress the Baseline collapse at every QP. Run with
-    /// `--nocapture` to read the measured curves + the rate movement.
+    /// non-increasing and rate monotone non-increasing in QP. Each
+    /// entropy model adapts independently, so pin its full rate curve.
     #[test]
     fn rate_psnr_curve_qcif() {
         let (w, h) = (176u32, 144u32);
@@ -2829,7 +2738,17 @@ mod tests {
         for &cm_init in &[false, true] {
             let mut prev_psnr = f64::INFINITY;
             let mut prev_len = usize::MAX;
-            for &qp in &[4i32, 10, 16, 22, 28, 34, 40, 46, 51] {
+            for (qp, base_bytes, trained_bytes) in [
+                (4, 15676, 15263),
+                (10, 13309, 13078),
+                (16, 10505, 10235),
+                (22, 8689, 8480),
+                (28, 6509, 6217),
+                (34, 4584, 4458),
+                (40, 2945, 2848),
+                (46, 1318, 1402),
+                (51, 649, 631),
+            ] {
                 let (stream, recon, _stats) =
                     encode_idr_access_unit_opts(&src, qp, false, cm_init).unwrap();
                 // Recon-exactness through the registered decoder.
@@ -2846,26 +2765,11 @@ mod tests {
                     vf.planes[0].data, y8,
                     "qp {qp} cm{cm_init}: decode != recon"
                 );
-                // The other entropy shape (its RD decisions are costed
-                // against its own contexts, so the reconstructions may
-                // differ — the rate ordering is what is pinned).
-                let (other_stream, _other_recon, _) =
-                    encode_idr_access_unit_opts(&src, qp, false, !cm_init).unwrap();
-                if cm_init {
-                    let saved = 100.0 * (1.0 - stream.len() as f64 / other_stream.len() as f64);
-                    assert!(
-                        stream.len() < other_stream.len(),
-                        "qp {qp}: cm_init {} must beat baseline {}",
-                        stream.len(),
-                        other_stream.len()
-                    );
-                    eprintln!(
-                        "qcif qp {qp:2}: cm_init saves {saved:5.1}% \
-                         ({} vs {} bytes)",
-                        stream.len(),
-                        other_stream.len()
-                    );
-                }
+                assert_eq!(
+                    stream.len(),
+                    if cm_init { trained_bytes } else { base_bytes },
+                    "qp {qp} cm_init {cm_init}"
+                );
                 // Curve shape.
                 let mse: f64 = src
                     .y
@@ -2902,7 +2806,7 @@ mod tests {
                 if qp == 51 {
                     // The §8.7.1 ChromaQpTable mapping caps the chroma
                     // quantizer below the luma QP at the top of the
-                    // range (Table 5: qPi 51 → 44), so the floor rate
+                    // range (Table 5 maps qPi 51 to 39), so the floor rate
                     // sits a little above the pre-mapping pin.
                     assert!(bpp <= 4.5, "qp 51 bpp {bpp:.3}");
                 }

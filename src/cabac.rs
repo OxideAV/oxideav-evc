@@ -1,11 +1,9 @@
 //! EVC CABAC parsing process (ISO/IEC 23094-1 §9.3).
 //!
 //! This module implements the binary arithmetic decoding engine and the
-//! binarization helpers used by `slice_data()` (§7.3.8). The Baseline
-//! `sps_cm_init_flag == 0` path uses a single ctxTable=0 / ctxIdx=0
-//! context per Annex A.3.2; the Main-profile `sps_cm_init_flag == 1`
-//! per-syntax-element initValue tables (Tables 40-90) live in
-//! [`crate::cabac_init`] alongside the §9.3.4.2 ctxInc helpers.
+//! binarization helpers used by `slice_data()` (§7.3.8). The context
+//! selector and the optional QP-dependent initialization tables live in
+//! [`crate::cabac_init`].
 //!
 //! ## Engine state (§9.3.4.3)
 //!
@@ -50,12 +48,8 @@ use crate::bitreader::BitReader;
 /// initType union, so 96 is a comfortable bound.
 pub const MAX_CTX_PER_TABLE: usize = 96;
 
-/// Maximum number of distinct `ctxTable` values referenced by the
-/// `sps_cm_init_flag == 1` path. The Main-profile tables 40 through 90
-/// of §9.3.5 are addressed by their spec table number, so we need
-/// indices 0..=90 — bumped to 91 here. With `sps_cm_init_flag == 0`
-/// every syntax element shares ctxTable 0, so the lower indices remain
-/// untouched in the Baseline path.
+/// The syntax-element tables are addressed by their ISO table
+/// numbers (40 through 90) in both initialization modes.
 pub const MAX_CTX_TABLES: usize = 91;
 
 /// One CABAC context variable (§9.3.2.2 outputs).
@@ -91,11 +85,7 @@ pub struct CabacEngine<'a> {
     br: BitReader<'a>,
     ivl_curr_range: u32,
     ivl_offset: u32,
-    /// `[ctxTable][ctxIdx]` — context variables. With `sps_cm_init_flag == 0`
-    /// only `[0][0]` is used (every regular bin lands on a single context).
-    /// The Main-profile path
-    /// ([`crate::cabac_init::init_main_profile_contexts`]) populates
-    /// `[40..=90][·]` from the §9.3.5 init tables.
+    /// Contexts indexed by syntax-element table and context index.
     ctx: Vec<Vec<ContextVar>>,
 }
 
@@ -212,22 +202,22 @@ impl<'a> CabacEngine<'a> {
 
     /// Decode an equiprobable (bypass) bin (§9.3.4.3.4).
     pub fn decode_bypass(&mut self) -> Result<u8> {
-        // The spec has an oddity where ivlCurrRange is left-shifted, the
-        // comparison is made, then ivlCurrRange is right-shifted back.
-        // Equivalently, double ivlOffset, append a single fresh bit, and
-        // compare to ivlCurrRange — see §9.3.4.3.4. We use the equivalent
-        // formulation that keeps ivlCurrRange unchanged.
-        self.ivl_offset = self.ivl_offset.wrapping_shl(1);
-        let bit = self.br.u1()?;
-        self.ivl_offset |= bit;
-        let bin_val: u8;
-        if self.ivl_offset >= self.ivl_curr_range {
-            bin_val = 1;
-            self.ivl_offset = self.ivl_offset.wrapping_sub(self.ivl_curr_range);
-        } else {
-            bin_val = 0;
+        // §9.3.4.3.4 splits the interval into two equal integer halves
+        // before the one-bit refill. The shifts on range are reversed
+        // in the 2020 text: doubling the range before comparing would
+        // always select 0. For an odd range the low bit is discarded,
+        // as required by the ISO/IEC 23094-4 CM_INIT streams.
+        let half = self.ivl_curr_range >> 1;
+        let bin = u8::from(self.ivl_offset >= half);
+        if bin != 0 {
+            self.ivl_offset -= half;
         }
-        Ok(bin_val)
+        self.ivl_curr_range = half << 1;
+        self.ivl_offset = (self.ivl_offset << 1) | self.br.u1()?;
+        if self.ivl_offset >= self.ivl_curr_range {
+            return Err(Error::invalid("evc cabac: bypass offset outside range"));
+        }
+        Ok(bin)
     }
 
     /// Decode the "before termination" bin (§9.3.4.3.5). Returns `true`
@@ -413,13 +403,34 @@ impl<'a> CabacEngine<'a> {
         }
     }
 
-    /// Decode an EG0 value (§9.3.3.4) whose **first bin is
-    /// regular-coded** and every later bin is bypass — the Table 95
-    /// shape of `abs_mvd_l0` / `abs_mvd_l1` under `sps_cm_init_flag ==
-    /// 1` (bin0 on Table 73 at the initType ctxIdxOffset, the rest of
-    /// the prefix and every suffix bit bypass). The historical
-    /// all-bypass read ([`Self::decode_egk_bypass`] with k = 0) remains
-    /// the `sps_cm_init_flag == 0` path.
+    /// Decode the unsigned magnitude of a motion-vector difference.
+    ///
+    /// Table 95 and §9.3.3.4 suggest a one-first EG0 with one regular
+    /// bin. ISO/IEC 23094-4 IBC_B and IBC_C require a zero-run prefix
+    /// ending in one. The first two prefix bins, when present, both use
+    /// Table 73. The remaining prefix, suffix and separate sign bypass
+    /// the context model. The same coding occurs in ADMVP_K inter CUs.
+    pub(crate) fn decode_abs_mvd(&mut self, table: usize, idx: usize) -> Result<u32> {
+        for zeros in 0..32 {
+            let end = if zeros < 2 {
+                self.decode_decision(table, idx)?
+            } else {
+                self.decode_bypass()?
+            };
+            if end != 0 {
+                let base = (1u32 << zeros) - 1;
+                let value = base + self.decode_fl_bypass(base)?;
+                if value > i32::MAX as u32 {
+                    break;
+                }
+                return Ok(value);
+            }
+        }
+        Err(Error::invalid("evc: motion-vector difference out of range"))
+    }
+
+    /// Decode an EG0 value (§9.3.3.4) with a regular first bin and
+    /// bypass-coded remaining bins. Uses the generic one-run prefix.
     pub fn decode_eg0_first_regular(&mut self, ctx_table: usize, ctx_idx: usize) -> Result<u32> {
         let mut k = 0u32;
         let mut abs_v: u32 = 0;
@@ -630,9 +641,9 @@ impl CabacEncoder {
     }
 
     pub fn encode_bypass(&mut self, bin: u8) {
-        // Decoder bypass: offset <<= 1 | bit, compare against range,
-        // subtract on 1. Dual: double the window, add `range` for a 1,
-        // then commit exactly one bit (the decoder consumed exactly one).
+        // Match the decoder's two floor(range / 2) subintervals.
+        // After the one-bit refill their combined span is even.
+        self.range &= !1;
         self.low <<= 1;
         if bin != 0 {
             self.low += self.range;
@@ -767,7 +778,7 @@ pub trait BinSink {
 
     /// Encode an EG0 value (§9.3.3.4, k = 0) with every bin bypass —
     /// the write dual of [`CabacEngine::decode_egk_bypass`] with
-    /// `k_in = 0` (the `sps_cm_init_flag == 0` `abs_mvd` shape). The
+    /// `k_in = 0`. The
     /// prefix is `p` 1-bins (where `2^p − 1 <= value`), a 0-bin, then
     /// `p` suffix bits of `value − (2^p − 1)`, MSB first.
     fn encode_eg0_bypass(&mut self, value: u32) {
@@ -785,10 +796,8 @@ pub trait BinSink {
         }
     }
 
-    /// Encode an EG0 value whose **first bin is regular-coded** — the
-    /// write dual of [`CabacEngine::decode_eg0_first_regular`] (the
-    /// Table 95 `abs_mvd` shape under `sps_cm_init_flag == 1`: bin0 on
-    /// Table 73, the rest of the prefix and every suffix bit bypass).
+    /// Encode the generic EG0 code with one regular bin, the write
+    /// dual of [`CabacEngine::decode_eg0_first_regular`].
     fn encode_eg0_first_regular(&mut self, ctx_table: usize, ctx_idx: usize, value: u32) {
         let mut p = 0u32;
         while (1u64 << (p + 1)) - 1 <= value as u64 {
@@ -810,6 +819,24 @@ pub trait BinSink {
         for i in (0..p).rev() {
             self.encode_bypass(((suffix >> i) & 1) as u8);
         }
+    }
+}
+
+/// Write the motion-vector magnitude read by `decode_abs_mvd`.
+/// The payload after the leading zeros is the binary value of `abs + 1`.
+pub(crate) fn encode_abs_mvd<S: BinSink>(enc: &mut S, table: usize, idx: usize, abs: u32) {
+    let code = u64::from(abs) + 1;
+    let zeros = code.ilog2();
+    for i in 0..=zeros {
+        let bin = u8::from(i == zeros);
+        if i < 2 {
+            enc.encode_decision(table, idx, bin);
+        } else {
+            enc.encode_bypass(bin);
+        }
+    }
+    for i in (0..zeros).rev() {
+        enc.encode_bypass(((code >> i) & 1) as u8);
     }
 }
 
@@ -856,6 +883,17 @@ pub fn init_contexts_from_init_value(init_value: u16, slice_qp: i32) -> ContextV
         (512 - pre) as u16
     };
     ContextVar { val_state, val_mps }
+}
+
+/// Encode a test sequence of (ISO table, context index, bin) triples.
+#[cfg(test)]
+pub(crate) fn regular_bins(bins: &[(usize, usize, u8)]) -> Vec<u8> {
+    let mut enc = CabacEncoder::new();
+    for &(table, idx, bin) in bins {
+        enc.encode_decision(table, idx, bin);
+    }
+    enc.encode_terminate(true);
+    enc.finish()
 }
 
 #[cfg(test)]
@@ -915,6 +953,27 @@ mod tests {
         let eng = CabacEngine::new(&buf).unwrap();
         assert_eq!(eng.ivl_curr_range, 16384);
         assert_eq!(eng.ivl_offset, 0x3FFF);
+    }
+
+    #[test]
+    fn odd_bypass_range_splits_before_the_refill() {
+        // The low bit of the 14-bit input is at bit 2 of byte 1.
+        // For range 8193, offset 4096 selects the upper half even
+        // when the following input bit is zero.
+        let mut decoder = CabacEngine::new(&[0x40, 0]).unwrap();
+        decoder.ivl_curr_range = 8193;
+        assert_eq!(decoder.decode_bypass().unwrap(), 1);
+        assert_eq!((decoder.ivl_curr_range, decoder.ivl_offset), (8192, 0));
+
+        let mut encoder = CabacEncoder::new();
+        encoder.range = 8193;
+        encoder.encode_bypass(1);
+        assert_eq!((encoder.range, encoder.low), (8192, 8192));
+
+        // The discarded unit cannot represent either half.
+        let mut invalid = CabacEngine::new(&[0x80, 0]).unwrap();
+        invalid.ivl_curr_range = 8193;
+        assert!(invalid.decode_bypass().is_err());
     }
 
     #[test]
@@ -1234,12 +1293,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn motion_differences_use_two_regular_prefix_bins_and_a_bypass_suffix() {
+        // Magnitude, Table 73 bins, then bypass bins. Magnitudes 1 and
+        // 2 have a regular stop bit. Larger values stop in bypass.
+        let cases: &[(u32, &[u8], &[u8])] = &[
+            (0, &[1], &[]),
+            (1, &[0, 1], &[0]),
+            (2, &[0, 1], &[1]),
+            (3, &[0, 0], &[1, 0, 0]),
+            (4, &[0, 0], &[1, 0, 1]),
+            (7, &[0, 0], &[0, 1, 0, 0, 0]),
+            (32, &[0, 0], &[0, 0, 0, 1, 0, 0, 0, 0, 1]),
+        ];
+        let mut expected = CabacEncoder::new();
+        let mut writer = CabacEncoder::new();
+        for &(abs, regular, bypass) in cases {
+            for &bin in regular {
+                expected.encode_decision(73, 1, bin);
+            }
+            for &bin in bypass {
+                expected.encode_bypass(bin);
+            }
+            encode_abs_mvd(&mut writer, 73, 1, abs);
+        }
+        expected.encode_terminate(true);
+        writer.encode_terminate(true);
+        let rbsp = expected.finish();
+        assert_eq!(writer.finish(), rbsp);
+        let mut eng = CabacEngine::new(&rbsp).unwrap();
+        for &(abs, _, _) in cases {
+            assert_eq!(eng.decode_abs_mvd(73, 1).unwrap(), abs);
+        }
+        assert!(eng.decode_terminate().unwrap());
+    }
+
+    #[test]
+    fn motion_difference_rejects_an_unbounded_prefix() {
+        let mut eng = CabacEngine::new(&[0; 16]).unwrap();
+        assert!(eng.decode_abs_mvd(73, 1).is_err());
+    }
+
     /// Round 431 — the two EG0 writers are exact duals of their
     /// readers across the value range, in both entropy shapes.
     #[test]
     fn eg0_writers_round_trip() {
         let values: Vec<u32> = (0..40).chain([63, 64, 100, 500, 4095]).collect();
-        // All-bypass shape (sps_cm_init_flag == 0 abs_mvd).
+        // All-bypass generic EG0.
         let mut enc = CabacEncoder::new();
         for &v in &values {
             enc.encode_eg0_bypass(v);
@@ -1251,7 +1351,7 @@ mod tests {
             assert_eq!(eng.decode_egk_bypass(0).unwrap(), v, "bypass EG0 {v}");
         }
         assert!(eng.decode_terminate().unwrap());
-        // First-bin-regular shape (Table 95 abs_mvd under cm_init) —
+        // Generic first-bin-regular shape —
         // contexts must track on both sides.
         let mut enc = CabacEncoder::new();
         enc.init_main_profile(InitType::Pb, 30);

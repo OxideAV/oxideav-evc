@@ -7,14 +7,14 @@
 //! The decoder computes (Baseline, `sps_iqt_flag == 0`, trType 0):
 //!
 //! ```text
-//! scaled[·]  = round( level · levelScale[qp%6] · 2^(qp/6) · rectNorm / 2^bdShift )   (eq. 1059)
-//! R          = A · scaled · Bᵀ            A = transMatrix(nTbH), B = transMatrix(nTbW)  (eq. 1062)
+//! scaled[·]  = round( level · 16 · levelScale[qp%6] · 2^(qp/6) · rectNorm / 2^bdShift )   (eq. 1059)
+//! R          = Aᵀ · scaled · B            A = transMatrix(nTbH), B = transMatrix(nTbW)  (eq. 1062)
 //! residual   = round( R / 2^bdShiftPost ) with bdShiftPost = (20 − bitDepth) + 7        (eq. 1055)
 //! ```
 //!
-//! so the encoder needs `scaled* = A⁻¹ · (S · 2^bdShiftPost) · B⁻ᵀ` for a
+//! so the encoder needs `scaled* = A⁻ᵀ · (S · 2^bdShiftPost) · B⁻¹` for a
 //! target residual `S`, then `level = round(scaled* · 2^bdShift /
-//! (levelScale·2^(qp/6)·rectNorm))`. The integer DCT-II family has
+//! (16·levelScale·2^(qp/6)·rectNorm))`. The integer DCT-II family has
 //! (near-)orthogonal **rows** — `M·Mᵀ = D` with `D` diagonal exactly for
 //! nTbS ∈ {2, 4} and diagonally dominant for the larger kernels — so
 //! `M⁻¹ ≈ Mᵀ·D⁻¹` with per-row norms `D[m][m] = Σₙ M[m][n]²`. The
@@ -63,7 +63,7 @@ impl TransformSpec {
         } else {
             &LEVEL_SCALE_BASELINE
         };
-        f64::from(table[(qp % 6) as usize])
+        f64::from(crate::dequant::COEFFICIENT_SCALE * table[(qp % 6) as usize])
     }
 
     fn inverse(
@@ -135,26 +135,11 @@ pub fn forward_quantize_typed(
             levels.len()
         )));
     }
-    forward_quantize_pass(residual, levels, n_tb_w, n_tb_h, qp, bit_depth, spec)?;
-
-    // One refinement iteration against the *exact* decode chain: the
-    // Mᵀ·D⁻¹ inversion is approximate for nTbS ≥ 8 (rows of the integer
-    // kernels are not perfectly orthogonal), so re-quantize the decoded
-    // error and fold the correction in. This squares the approximation
-    // error away, leaving only the irreducible quantization rounding.
-    let mut back = vec![0i32; n];
-    spec.inverse(levels, &mut back, n_tb_w, n_tb_h, qp, bit_depth)?;
-    let err: Vec<i32> = residual
-        .iter()
-        .zip(back.iter())
-        .map(|(&want, &got)| want - got)
-        .collect();
-    if err.iter().any(|&e| e != 0) {
-        let mut delta = vec![0i32; n];
-        forward_quantize_pass(&err, &mut delta, n_tb_w, n_tb_h, qp, bit_depth, spec)?;
-        for (lvl, d) in levels.iter_mut().zip(delta.iter()) {
-            *lvl = (*lvl + *d).clamp(-32768, 32767);
-        }
+    // Round the refined level once. Rounding the correction separately
+    // disagrees at half steps when it has the opposite sign to the level.
+    let frac = forward_transform_fractional_typed(residual, n_tb_w, n_tb_h, qp, bit_depth, spec)?;
+    for (level, f) in levels.iter_mut().zip(frac) {
+        *level = f.round().clamp(-32768.0, 32767.0) as i32;
     }
     Ok(levels.iter().any(|&v| v != 0))
 }
@@ -268,28 +253,6 @@ pub fn level_unit_sse_weights_typed(
     out
 }
 
-/// One linear-inversion pass (no refinement) — see [`forward_quantize`].
-fn forward_quantize_pass(
-    residual: &[i32],
-    levels: &mut [i32],
-    n_tb_w: usize,
-    n_tb_h: usize,
-    qp: i32,
-    bit_depth: u32,
-    spec: TransformSpec,
-) -> Result<bool> {
-    let n = n_tb_w * n_tb_h;
-    debug_assert_eq!(levels.len(), n);
-    let mut frac = vec![0f64; n];
-    forward_pass_fractional(residual, &mut frac, n_tb_w, n_tb_h, qp, bit_depth, spec)?;
-    let mut any = false;
-    for (lvl, f) in levels.iter_mut().zip(frac.iter()) {
-        *lvl = f.round().clamp(-32768.0, 32767.0) as i32;
-        any |= *lvl != 0;
-    }
-    Ok(any)
-}
-
 /// The linear inversion proper: `frac` receives the unrounded level
 /// values (`scaled* · gain`, see the module doc).
 fn forward_pass_fractional(
@@ -320,15 +283,15 @@ fn forward_pass_fractional(
     let d_a = row_norms(a, n_tb_h);
     let d_b = row_norms(b, n_tb_w);
 
-    // scaled* = Aᵀ·D_A⁻¹ · S · D_B⁻¹·B, i.e.
-    // scaled*[i][j] = Σ_{k,l} A[k][i]·S[k][l]·B[l][j] / (d_A[k]·d_B[l]).
-    // Two 1-D passes; `t` holds (Aᵀ·D_A⁻¹·S), an H×W array.
+    // Invert Aᵀ · scaled · B in two separable passes. Each input
+    // frequency is a row of the printed transform, so project the
+    // residual onto that row and divide by that row's squared norm.
     let mut t = vec![0f64; n];
     for i in 0..n_tb_h {
         for l in 0..n_tb_w {
             let mut acc = 0f64;
             for k in 0..n_tb_h {
-                acc += (a[k * n_tb_h + i] as f64) * (residual[k * n_tb_w + l] as f64) / d_a[k];
+                acc += (a[i * n_tb_h + k] as f64) * (residual[k * n_tb_w + l] as f64) / d_a[i];
             }
             t[i * n_tb_w + l] = acc;
         }
@@ -336,7 +299,7 @@ fn forward_pass_fractional(
 
     // Undo the decoder's shifts: multiply by 2^bdShiftPost (eq. 1055;
     // under sps_iqt_flag the eq. 1060 `>> 7` and the eq. 1054 shift
-    // total the same) and 2^bdShift / (levelScale·2^(qp/6)·rectNorm)
+    // total the same) and 2^bdShift / (16·levelScale·2^(qp/6)·rectNorm)
     // (eq. 1059).
     let bd_shift_post = (20 - bit_depth) + 7;
     let bd_shift = scaling_bd_shift(n_tb_w, n_tb_h, bit_depth);
@@ -348,7 +311,7 @@ fn forward_pass_fractional(
         for j in 0..n_tb_w {
             let mut acc = 0f64;
             for l in 0..n_tb_w {
-                acc += t[i * n_tb_w + l] * (b[l * n_tb_w + j] as f64) / d_b[l];
+                acc += t[i * n_tb_w + l] * (b[j * n_tb_w + l] as f64) / d_b[j];
             }
             frac[i * n_tb_w + j] = acc * gain;
         }
@@ -397,7 +360,7 @@ mod tests {
         assert!(levels.iter().all(|&v| v == 0));
     }
 
-    /// At QP 0 the quantizer step in the scaled domain is ≈ 1.25, so a
+    /// At QP 0 the residual-domain step is 0.625, so a
     /// full-range residual must survive the decode chain near-losslessly
     /// across every square TB size.
     #[test]
@@ -468,7 +431,8 @@ mod tests {
             let weights = level_unit_sse_weights(w, h, 45, 8);
             for pos in [0usize, 1, w, w * h / 2 + 1, w * h - 1] {
                 // A large level keeps the eq. 1055 rounding negligible.
-                let lvl = 64i32;
+                // Keep the scaled impulse below the signed 16-bit clip.
+                let lvl = w.min(h) as i32;
                 let mut levels = vec![0i32; w * h];
                 levels[pos] = lvl;
                 let mut back = vec![0i32; w * h];
@@ -543,11 +507,11 @@ mod tests {
                         let weights = level_unit_sse_weights_typed(w, h, 45, 8, spec);
                         for pos in [0usize, 1, w * h / 2 + 1, w * h - 1] {
                             let mut lv = vec![0i32; w * h];
-                            lv[pos] = 64;
+                            lv[pos] = w.min(h) as i32;
                             let mut back = vec![0i32; w * h];
                             spec.inverse(&lv, &mut back, w, h, 45, 8).unwrap();
                             let sse: f64 = back.iter().map(|&v| (v as f64) * (v as f64)).sum();
-                            let want = weights[pos] * 64.0 * 64.0;
+                            let want = weights[pos] * f64::from(lv[pos]).powi(2);
                             let rel = (sse - want).abs() / want;
                             assert!(rel < 0.03, "{w}x{h} {spec:?} pos {pos}: {sse} vs {want}");
                         }
