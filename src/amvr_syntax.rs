@@ -139,11 +139,11 @@ pub fn read_merge_idx(
     Ok(v)
 }
 
-/// §7.3.8.4 + §9.3.3 + Table 69 — read `inter_pred_idc` (TR `cMax =
-/// ( !sps_admvp_flag || nCbW + nCbH > 12 ) ? 2 : 1`; per-bin ctxInc 0,1).
+/// Read the Table 12 prediction direction for a B slice.
 ///
-/// Returns the Table 12 prediction direction for a B slice. A small
-/// ADMVP block can use only one list. Dimensions are in luma samples.
+/// Table 69 has a context for the bi-prediction decision and one for
+/// list selection. Small ADMVP blocks (width + height ≤ 12 luma samples)
+/// skip the first decision and retain the list context, as in AFF_D.
 pub fn read_inter_pred_idc(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
@@ -155,10 +155,11 @@ pub fn read_inter_pred_idc(
     let table = ctx.table(MainCtxTable::InterPredIdc);
     let off = ctx.offset(MainCtxTable::InterPredIdc);
     let c_max = inter_pred_idc_c_max(sps_admvp_flag, n_cb_w, n_cb_h);
+    let first_ctx = u32::from(c_max == 1);
     let mut bins = 0u32;
     let v = eng.decode_tr_regular(c_max, 0, table, |bin_idx| {
         bins += 1;
-        off + inter_pred_idc_ctx_inc(bin_idx).unwrap_or(0)
+        off + inter_pred_idc_ctx_inc(first_ctx + bin_idx).unwrap_or(0)
     })?;
     stats.inter_pred_idc_bins += bins;
     Ok(crate::inter::inter_pred_direction(v, c_max))
@@ -363,6 +364,40 @@ mod tests {
                 assert_eq!(direction, expected);
                 assert_eq!(stats.inter_pred_idc_bins, (index as u32 + 1).min(c_max));
             }
+        }
+    }
+
+    #[test]
+    fn small_admvp_blocks_only_update_the_list_context() {
+        use crate::cabac::{InitType, next_state};
+        use crate::inter::{PRED_L0, PRED_L1};
+
+        for cm_init in [false, true] {
+            let mut enc = CabacEncoder::new();
+            let ctx = EipdCtx::for_slice(cm_init, InitType::Pb);
+            if cm_init {
+                enc.init_main_profile(InitType::Pb, 33);
+            }
+            enc.encode_decision(69, 3, 0);
+            enc.encode_decision(69, 3, 1);
+            enc.encode_terminate(true);
+            let bs = enc.finish();
+            let mut eng = CabacEngine::new(&bs).unwrap();
+            if cm_init {
+                crate::cabac_init::init_main_profile_contexts(&mut eng, InitType::Pb, 33).unwrap();
+            }
+            let state = |c: crate::cabac::ContextVar| (c.val_state, c.val_mps);
+            let bi_ctx = eng.context(69, 2);
+            let mut stats = InterModeGateStats::default();
+            for (w, h, bit, expected) in [(4, 8, 0, PRED_L0), (8, 4, 1, PRED_L1)] {
+                let list_ctx = eng.context(69, 3);
+                let idc = read_inter_pred_idc(&mut eng, ctx, true, w, h, &mut stats).unwrap();
+                assert_eq!(idc, expected);
+                assert_eq!(state(eng.context(69, 2)), state(bi_ctx));
+                assert_eq!(state(eng.context(69, 3)), state(next_state(list_ctx, bit)));
+            }
+            assert_eq!(stats.inter_pred_idc_bins, 2);
+            assert!(eng.decode_terminate().unwrap());
         }
     }
 
