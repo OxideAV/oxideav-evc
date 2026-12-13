@@ -340,10 +340,10 @@ pub struct AtsInterStats {
 /// * `ats_cu_inter_flag` — present iff `allow.any()`; ctxInc 0 under
 ///   `sps_cm_init_flag == 0`, else eq. 1472 `(log2W + log2H) >= 8 ? 0 : 1`
 ///   (Table 80).
-/// * `ats_cu_inter_quad_flag` — present iff [`AllowAtsInter::quad_flag_present`];
+/// * `ats_cu_inter_quad_flag` — present iff `AllowAtsInter::quad_flag_present`;
 ///   ctxInc 0 (Table 81). Absent ⇒ inferred 0 (line 6134).
 /// * `ats_cu_inter_horizontal_flag` — present iff
-///   [`AllowAtsInter::horizontal_flag_present`]; ctxInc 0 under
+///   `AllowAtsInter::horizontal_flag_present`; ctxInc 0 under
 ///   `sps_cm_init_flag == 0`, else eq. 1473 `(W==H)?0:(W<H?1:2)` (Table
 ///   82). Absent ⇒ inferred per line 6144 (= quad_flag).
 /// * `ats_cu_inter_pos_flag` — present whenever the flag is used; ctxInc 0

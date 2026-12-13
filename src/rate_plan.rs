@@ -9,7 +9,7 @@
 //! the second pass predicts `bits_i( q ) = bits_i · 2^( −s · ( q − qp_i ) )`
 //! for any `q`, with one sequence-wide **slope** `s` (bits halve every
 //! `1 / s` QP steps). The classic law has `s = 1/6`; on this crate's
-//! 24-QP-finer quantizer scale ([`crate::slice_enc::rd_lambda`]) the
+//! 24-QP-finer quantizer scale (`crate::slice_enc::rd_lambda`) the
 //! corpus measures `s ≈ 0.07` at the 40-55 dB operating points
 //! ([`DEFAULT_SLOPE`]), and the second pass **refines `s` online**:
 //! every frame it codes at a QP different from the first pass's is a

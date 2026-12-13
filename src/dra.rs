@@ -1037,7 +1037,7 @@ pub fn apply_luma_inverse_mapping_u8(plane: &mut [u16], derived: &DraDerived) {
 ///
 /// For 8-bit pictures the §8.9.3 process is a pure function of the
 /// 8-bit sample value, so the per-sample apply degenerates to a LUT
-/// lookup. Each entry is computed by running [`map_one_luma_sample`]
+/// lookup. Each entry is computed by running `map_one_luma_sample`
 /// against `derived`'s `out_ranges_l` / `inv_luma_scales` /
 /// `dra_offsets` and clipping to `[0, 255]`.
 ///
@@ -1164,10 +1164,10 @@ pub const DRA_MAX_RANGES_C: usize = DRA_MAX_RANGES_V2 + 2;
 ///     `OutRangesC[0] = OutRangesL[0]` per the line above eq. 1387.
 ///     The fact that `OutOffsetsC[0] = invChromaScales[0]` is also a
 ///     valid reading: spec page 306 line above eq. 1387 says
-///     "Variables OutScalesC[cIdx][0], OutOffsetsC[cIdx][0] and
-///     OutRangesC[0] are set equal to 0, invChromaScales[cIdx][0] and
-///     OutRangesL[0], respectively." — i.e. `OutOffsetsC[0] =
-///     invChromaScales[0]`, not 0. The "respectively" pattern makes
+///     "Variables `OutScalesC[cIdx][0]`, `OutOffsetsC[cIdx][0]` and
+///     `OutRangesC[0]` are set equal to 0, `invChromaScales[cIdx][0]` and
+///     `OutRangesL[0]`, respectively." — i.e.
+///     `OutOffsetsC[0] = invChromaScales[0]`, not 0. The "respectively" pattern makes
 ///     the spec text ambiguous at first reading; round 187 follows
 ///     the parallel structure of the sentence (three left-hand
 ///     variables matched to three right-hand values position-wise),
@@ -1246,7 +1246,7 @@ impl DraChromaDerived {
 /// `true` (the `dra_table_idx != 58` joined path; eq. 1395-1419 — needs
 /// the SPS's `ChromaQpTable` which round 187 does not thread through).
 ///
-/// Returns an [`Error::Invalid`] when:
+/// Returns an [`Error::Invalid`](oxideav_core::Error) when:
 ///
 /// * `dra_cb_scale_value == 0` (cIdx = Cb path); a zero divides
 ///   eq. 1386's `(1 << 18) / chromaScales[0]`.
@@ -2234,7 +2234,7 @@ pub fn chroma_scale_joined(
 ///
 /// Returns [`Error::Unsupported`] when `derived.joined_scale_flag` is
 /// `false` (the caller should use [`derive_dra_chroma_state`] instead).
-/// Returns [`Error::Invalid`] when `dra_cb_scale_value == 0` (Cb path)
+/// Returns [`Error::Invalid`](oxideav_core::Error) when `dra_cb_scale_value == 0` (Cb path)
 /// or `dra_cr_scale_value == 0` (Cr path) or any luma
 /// `dra_scale_value[i] == 0` — all forbidden by §7.4.7.
 pub fn derive_dra_chroma_state_joined(

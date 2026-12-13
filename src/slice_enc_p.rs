@@ -9,7 +9,7 @@
 //! * **skip** — `cu_skip_flag = 1` + `mvp_idx_l0` (TR cMax 3; on a B
 //!   slice also `mvp_idx_l1`): the MVs come straight from the §8.5.2.4
 //!   AMVP candidate lists (the same
-//!   [`crate::slice_data::baseline_amvp_select_with_grid_and_hmvp`]
+//!   `crate::slice_data::baseline_amvp_select_with_grid_and_hmvp`
 //!   the decoder runs, over the encoder's decode-order side-info grid
 //!   + §8.5.2.7 HMVP list) at `refIdx = 0` (§8.5.2.2 eqs. 445/448), a
 //!   B skip being the eq. 988 bi-average, no MVD, **no residual
@@ -17,7 +17,7 @@
 //!   branch);
 //! * **direct** (B only) — `direct_mode_flag = 1`: the §8.5.2.5
 //!   temporal derivation (the decoder's own
-//!   [`crate::slice_data::derive_direct_mode_mvs`] over the retained
+//!   `crate::slice_data::derive_direct_mode_mvs` over the retained
 //!   `RefPicList1[ 0 ]` motion field), bi-predicted per errata #313,
 //!   then the `cbf_all`-gated residual;
 //! * **explicit inter** — `cu_skip_flag = 0`, `pred_mode_flag = 0`

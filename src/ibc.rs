@@ -111,7 +111,7 @@ pub fn derive_ibc_chroma_mv(mv_l: MotionVector, chroma_format_idc: u32) -> Motio
 ///   * `ctb_log2_size_y` — `CtbLog2SizeY` (5..=7 in EVC).
 ///
 /// Returns `Err(Error::Invalid)` if the BV violates any of:
-///   * "at least one of mvL[0]+nCbW ≤ 0, mvL[1]+nCbH ≤ 0" — i.e. the
+///   * "at least one of `mvL[0]`+nCbW ≤ 0, `mvL[1]`+nCbH ≤ 0" — i.e. the
 ///     reference block lies strictly above-or-left of the current CB.
 ///     IBC cannot reference samples that have not yet been
 ///     reconstructed.

@@ -5,7 +5,7 @@
 //! every transform block uses the DCT-II family with kernel size
 //! `nTbS ∈ {2, 4, 8, 16, 32, 64}`. The 64-point matrix is built from the
 //! closed-form `M[m][n] = round(64·√2·cos(π·m·(2n+1)/128))` for m≥1
-//! (M[0][n] = 64), which we verified against every printed entry in
+//! (`M[0][n]` = 64), which we verified against every printed entry in
 //! eq. 1072 / 1074 of the spec — the printed `transMatrixCol0to15`
 //! (rows 0..63 × cols 0..15) and `transMatrixCol16to31` (rows 0..63 ×
 //! cols 16..31) both match the formula. The remaining cols 32..63 fall

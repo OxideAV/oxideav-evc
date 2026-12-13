@@ -719,7 +719,7 @@ fn encode_group<S: BinSink>(
 /// magnitude below 0.6 dropped; and the rounding with its last one,
 /// two or three non-zero coefficients (scan order) dropped. Each is
 /// costed as `Σ w · ( c − level )² + λ · R` with `R` the exact
-/// adaptive cost ([`AdaptiveProbe`]) of the [`encode_residual_coding_adv`]
+/// adaptive cost (`AdaptiveProbe`) of the [`encode_residual_coding_adv`]
 /// bin string at the model's context state plus the `cbf` bin; the all-zero block competes under its
 /// `cbf = 0` cost. Returns `(levels, cbf, cost)` like
 /// [`crate::rdoq::rdoq_rle`].
@@ -959,7 +959,7 @@ fn level_candidates(c: f64) -> [i32; 3] {
 /// captures. The optimiser therefore works group by group in coding
 /// order with the **exact** cost: the context states (the model's,
 /// advanced bin for bin through the last position and every group
-/// already decided, the [`AdaptiveProbe`] overlay), the decoder's
+/// already decided, the `AdaptiveProbe` overlay), the decoder's
 /// progressive `TransCoeffLevel` view of the decided groups, and the
 /// group's own complete bin string. Within a group every coefficient,
 /// in coding order, tries `{ 0, ⌊|c|⌋, ⌈|c|⌉ }` (the last position

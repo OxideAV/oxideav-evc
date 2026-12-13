@@ -526,8 +526,7 @@ pub fn compute_row_heights(
 ///
 /// Returns the running prefix-sum of the per-tile-column widths, in
 /// units of CTBs, giving the CTB-column index of each tile-column
-/// boundary. The list runs `i` from `0` to `num_tile_columns_minus1
-/// + 1`, inclusive, so the output length is
+/// boundary. The list runs `i` from `0` to `num_tile_columns_minus1 + 1`, inclusive, so the output length is
 /// `col_widths.len() + 1`: `ColBd[ 0 ] = 0`, and the final entry is
 /// the total picture width in CTBs (the running sum of every
 /// `ColWidth[ ]`).

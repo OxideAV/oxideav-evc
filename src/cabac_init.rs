@@ -614,7 +614,7 @@ impl MainCtxTable {
 ///
 /// # Errors
 ///
-/// Returns [`oxideav_core::Error::Invalid`] if any (table, ctx_idx) pair
+/// Returns `oxideav_core::Error::Invalid` if any (table, ctx_idx) pair
 /// is out of range — which only happens if the engine was created with
 /// `MAX_CTX_TABLES < 91` or `MAX_CTX_PER_TABLE < 94`. In a freshly
 /// constructed engine this never fails.

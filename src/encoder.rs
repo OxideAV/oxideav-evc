@@ -356,7 +356,7 @@ fn pad_to_coded(src: &YuvPicture, coded_w: u32, coded_h: u32) -> Result<YuvPictu
 /// holds it in the DPB (post-§8.8.2 when `deblock` is on). The SPS/PPS
 /// travel with the GOP's opening IDR access unit; the decoder's
 /// `sps_pocs_flag == 0` fallback derives POC as coding order and its
-/// implicit-RPL fallback resolves L0[0] to the highest-POC DPB entry —
+/// implicit-RPL fallback resolves `L0[0]` to the highest-POC DPB entry —
 /// i.e. this picture's `ref_pic`. Returns the bitstream, the
 /// reconstruction the decoder reproduces byte-exactly (the caller's
 /// next reference), and the P-slice statistics.

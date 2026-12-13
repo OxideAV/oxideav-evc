@@ -478,7 +478,7 @@ where
 /// §8.5.2.3.4 `colPocDiffLX` (eq. 502) needs the *POC* of the picture that
 /// reference index resolved to inside `ColPic`'s own reference list —
 /// information the decoder's DPB knows but a bare `refIdx` does not. This
-/// type pairs the motion with those resolved POCs so [`PocContext::derive`]
+/// type pairs the motion with those resolved POCs so `PocContext::derive`
 /// can compute `colPocDiff` per cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct CollocatedCell {

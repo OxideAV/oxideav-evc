@@ -825,7 +825,7 @@ pub struct AmvpCandidate(pub MotionVector);
 /// size `n_cb_w × n_cb_h`. Spatial neighbours come from a caller-
 /// supplied lookup `mv_at(xN, yN) → Option<MotionVector>` that returns
 /// `Some` iff the neighbour is in-picture and was coded as inter with
-/// the same reference index. `temporal_zero` parametrises mvpList[3];
+/// the same reference index. `temporal_zero` parametrises `mvpList[3]`;
 /// round-4 simplifies it to `MotionVector::default()` (zero MV).
 pub fn build_amvp_list_baseline<F>(
     x_cb: i32,

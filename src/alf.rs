@@ -18,7 +18,7 @@
 //! * **Luma** — 7×7 diamond with 13 unique tap positions (the filter matrix
 //!   has 25 positions but the diamond pattern reduces to 13 symmetric pairs
 //!   and a centre coefficient; the spec lists 13 coefficients per luma filter
-//!   set: `c[0]..c[12]`, with c[12] as the DC offset — eq. 1263-1264).
+//!   set: `c[0]..c[12]`, with `c[12]` as the DC offset — eq. 1263-1264).
 //! * **Chroma** — 5×5 diamond with 7 unique tap positions (7 coefficients per
 //!   chroma filter; eq. 1290-1292).
 //!
@@ -70,7 +70,7 @@
 //!   `alf_luma_coeff_delta_abs[ ][ ]` (uek(v) with order picked by eq.
 //!   golombOrderIdxY) + `alf_luma_coeff_delta_sign_flag[ ][ ]`. Chroma path
 //!   mirrors the luma uek(v) signalling per §7.3.5 second half.
-//!   [`derive_alf_coeff_l`] then assembles the 25 per-class
+//!   `derive_alf_coeff_l` then assembles the 25 per-class
 //!   `AlfCoeffL[ filtIdx ][ 0..12 ]` arrays per eq. 96-104: starts from the
 //!   fixed-filter row [`crate::alf_tables::ALF_FIX_FILT_COEFF`] (selected via
 //!   [`crate::alf_tables::ALF_CLASS_TO_FILT_MAP`] when
@@ -120,7 +120,7 @@ pub const ALF_MAX_CHROMA_ALTS: usize = 4;
 /// Index mapping to the 7×7 diamond follows §8.9.4.1 eq. 1265.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlfLumaFilter {
-    /// c[0]..c[12]; c[12] is the DC offset term (eq. 1264).
+    /// `c[0]`..`c[12]`; `c[12]` is the DC offset term (eq. 1264).
     pub coef: [i16; ALF_LUMA_NUM_COEF],
 }
 
@@ -136,7 +136,7 @@ impl Default for AlfLumaFilter {
 /// One parsed chroma filter (7 coefficients).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlfChromaFilter {
-    /// c[0]..c[6]; c[6] is the derived DC offset (eq. 1292).
+    /// `c[0]`..`c[6]`; `c[6]` is the derived DC offset (eq. 1292).
     pub coef: [i16; ALF_CHROMA_NUM_COEF],
 }
 
@@ -154,7 +154,7 @@ impl Default for AlfChromaFilter {
 /// fields) and the §8.9.4 derived per-class luma filters (`luma_filters`)
 /// so callers can either consult `luma_filters[filtIdx]` directly (the
 /// post-derivation form ready for §8.9.4.1 eq. 1263) or re-run
-/// [`derive_alf_coeff_l`] with a different APS pool when needed.
+/// `derive_alf_coeff_l` with a different APS pool when needed.
 #[derive(Clone, Debug)]
 pub struct AlfData {
     /// Whether luma filters were signalled in this APS.
@@ -911,7 +911,7 @@ pub fn apply_alf_luma_masked(
 ///
 /// Equation 1321 reads coefficients in geometric order — `coef[0]` is the
 /// outer vertical pair, `coef[6]` the centre DC — matching the
-/// [`CHROMA_TAPS`] / [`CHROMA_TAPS_SYM`] layout corrected in round 145.
+/// `CHROMA_TAPS` / `CHROMA_TAPS_SYM` layout corrected in round 145.
 pub fn apply_alf_chroma_masked(
     pic: &mut YuvPicture,
     filter: &AlfChromaFilter,

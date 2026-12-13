@@ -38,7 +38,7 @@
 //!   subset only) + AMVP candidate construction + default-weighted bipred.
 //! * [`transform`] — inverse DCT-II for nTbS ∈ {2, 4, 8, 16, 32, 64}
 //!   (eq. 1062-1076). The 64-point matrix is built from the closed-form
-//!   `M[m][n] = round(64·√2·cos(π·m·(2n+1)/128))` (m≥1, M[0][n]=64),
+//!   `M[m][n] = round(64·√2·cos(π·m·(2n+1)/128))` (m≥1, `M[0][n]`=64),
 //!   verified against every printed entry of eq. 1072 / 1074.
 //! * [`dequant`] — scaling + transform + final renorm (§8.7.2 / §8.7.3 /
 //!   §8.7.4) for the `sps_iqt_flag == 0` Baseline path.
