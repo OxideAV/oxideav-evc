@@ -546,25 +546,19 @@ chain (ALF / DRA / HTDF) run at every supported bit depth (8..=16,
 
 ### Conformance (ISO/IEC 23094-4)
 
-The official 219-stream corpus gate (`tests/conformance.rs`,
-docs-staged, skip-if-absent) is **red**: every stream still diverges
-inside the first IDR. Round 441 hand-anchored the framing, SPS/PPS
-and slice-header layouts, the `slice_data()` offset and the §9.3
-engine mechanics bit-exactly against the raw stream bytes, localizing
-the remaining divergence to the leaf-level `coding_unit()` element
-modelling of the very first CTUs. Round 444 landed the identified
-§7.3.8.3/§8.4.3 re-reading as one decoder + encoder + fixture
-lockstep: I-slice leaves are **SINGLE_TREE** `coding_unit()`s (chroma
-cbfs + residuals in the same `transform_unit()`; the line-2791
-in-leaf INTRA_IBC reassignment binds only the CU-internal presence
-gates and creates no `DUAL_TREE_CHROMA` partner) and chroma predicts
-at the §8.4.3 **DM** (`IntraPredModeC = IntraPredModeY` via the
-inferred-0 `intra_chroma_pred_mode`), not INTRA_DC. The remaining
-first-IDR divergence sits on the still-open entropy-layer questions
-— the filed Table-91 U-at-cMax truncation and §9.3.4.3.4
-bypass-formulation asks, and the in-repo #213 (c)
-`sps_cm_init_flag == 0` context-topology entry (corpus-adjudicable
-per its own text) — see the CHANGELOG round-441/444 entries.
+Run `cargo test --test conformance -- --ignored` with the separate
+`docs/video/evc/conformance` checkout or point `EVC_CONFORMANCE_DIR` at
+an equivalent directory. Explicit runs require both stream sets and
+their per-picture reference hashes. For a single stream, set
+`EVC_CONF_FILTER` to a name substring and select `conformance_ed1`
+or `conformance_amd1` after `--ignored`.
+
+**The decoder fails the external conformance checks.** The staged
+first-edition set passed 0 of 99 streams and the amendment set passed
+0 of 124. Round-trip tests with this crate's encoder cannot establish
+interoperability. The decoder encounters entropy decoding errors inside
+the first IDR picture. See the round 441 and 444 changelog entries for
+the checks on slice framing and the open coding-unit questions.
 
 ## Encoder (round 429 intra; 431 low-delay P; 452 B / multi-ref / RC / cropping; 455 exact-bit RD, RDOQ, EIPD, two-pass; 458 BTT, IQT/ATS)
 

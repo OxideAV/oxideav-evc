@@ -5,12 +5,10 @@
 //! private docs repo) and checks every decoded picture, per plane,
 //! against the published `.opl` MD5 lists.
 //!
-//! The corpus is **data, not source** — it lives outside this repo and
-//! the test is gated on its presence: when the staging directory is
-//! absent (e.g. on CI, where only this crate is checked out) the test
-//! prints a skip note and passes. Point `EVC_CONFORMANCE_DIR` at a
-//! `conformance/` staging root to override the default
-//! `../../docs/video/evc/conformance` (relative to the crate).
+//! Run with `cargo test --test conformance -- --ignored`. Both sets require
+//! the separate reference checkout. An absent or incomplete corpus fails
+//! an explicit run. Point `EVC_CONFORMANCE_DIR` at a staging root to
+//! override the default `../../docs/video/evc/conformance`.
 //!
 //! `EVC_CONF_FILTER=<substring>[,<substring>…]` restricts the run to
 //! matching stream names — the local triage loop.
@@ -29,7 +27,7 @@ mod md5;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use oxideav_core::{Decoder, Packet, TimeBase};
+use oxideav_core::{Decoder, Error, Frame, Packet, TimeBase};
 use oxideav_evc::decoder::EvcDecoder;
 use oxideav_evc::nal::{NalUnitType, iter_length_prefixed};
 
@@ -73,6 +71,9 @@ fn parse_opl(path: &Path) -> Result<Vec<OplRow>, String> {
             ],
         });
     }
+    if rows.is_empty() {
+        return Err(format!("{path:?}: no reference pictures"));
+    }
     Ok(rows)
 }
 
@@ -97,7 +98,7 @@ fn decode_stream(bytes: &[u8]) -> Result<Vec<OutPic>, String> {
     for nal in &nals {
         if nal.header.nal_unit_type == NalUnitType::Idr && any_vcl {
             dec.flush().map_err(|e| format!("flush: {e}"))?;
-            drain(&mut dec, &mut out);
+            drain(&mut dec, &mut out)?;
         }
         if nal.header.nal_unit_type.is_vcl() {
             any_vcl = true;
@@ -110,16 +111,22 @@ fn decode_stream(bytes: &[u8]) -> Result<Vec<OutPic>, String> {
             .map_err(|e| format!("send_packet ({:?}): {e}", nal.header.nal_unit_type))?;
     }
     dec.flush().map_err(|e| format!("flush: {e}"))?;
-    drain(&mut dec, &mut out);
+    drain(&mut dec, &mut out)?;
     Ok(out)
 }
 
-fn drain(dec: &mut EvcDecoder, out: &mut Vec<OutPic>) {
-    while let Ok(oxideav_core::Frame::Video(v)) = dec.receive_frame() {
-        out.push(OutPic {
-            strides: v.planes.iter().map(|p| p.stride).collect(),
-            planes: v.planes.into_iter().map(|p| p.data).collect(),
-        });
+fn drain(dec: &mut EvcDecoder, out: &mut Vec<OutPic>) -> Result<(), String> {
+    loop {
+        match dec.receive_frame() {
+            Ok(Frame::Video(v)) => out.push(OutPic {
+                strides: v.planes.iter().map(|p| p.stride).collect(),
+                planes: v.planes.into_iter().map(|p| p.data).collect(),
+            }),
+            Ok(Frame::StreamParams(_)) => continue,
+            Ok(_) => return Err("unexpected non-video output".into()),
+            Err(Error::NeedMore) => return Ok(()),
+            Err(e) => return Err(format!("receive_frame: {e}")),
+        }
     }
 }
 
@@ -247,39 +254,34 @@ fn check_stream(dir: &Path, name: &str) -> StreamResult {
     }
 }
 
-fn conformance_root() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("EVC_CONFORMANCE_DIR") {
-        let p = PathBuf::from(dir);
-        return p.is_dir().then_some(p);
-    }
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/video/evc/conformance");
-    p.is_dir().then_some(p)
-}
-
-fn run_set(subdir: &str) {
-    let Some(root) = conformance_root() else {
-        eprintln!("conformance: staging dir absent; skipping (docs-gated test)");
-        return;
-    };
+fn run_set(subdir: &str, minimum_streams: usize) {
+    let root = std::env::var_os("EVC_CONFORMANCE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/video/evc/conformance")
+        });
     let dir = root.join(subdir);
-    if !dir.is_dir() {
-        eprintln!("conformance: {dir:?} absent; skipping");
-        return;
-    }
     let filter: Vec<String> = std::env::var("EVC_CONF_FILTER")
         .map(|f| f.split(',').map(|s| s.trim().to_string()).collect())
         .unwrap_or_default();
     let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
+        .unwrap_or_else(|e| panic!("cannot open {dir:?}: {e}"))
         .filter_map(|e| {
-            let p = e.ok()?.path();
+            let p = e.expect("read conformance directory entry").path();
             (p.extension()? == "bit").then(|| p.file_stem().unwrap().to_string_lossy().into_owned())
         })
         .collect();
     names.sort();
-    if !filter.is_empty() {
+    if filter.is_empty() {
+        assert!(
+            names.len() >= minimum_streams,
+            "{dir:?}: expected at least {minimum_streams} streams, found {}",
+            names.len()
+        );
+    } else {
         names.retain(|n| filter.iter().any(|f| n.contains(f.as_str())));
     }
+    assert!(!names.is_empty(), "{dir:?}: no streams matched {filter:?}");
     let mut failed = Vec::new();
     for name in &names {
         let r = check_stream(&dir, name);
@@ -306,12 +308,14 @@ fn run_set(subdir: &str) {
 
 /// ISO/IEC 23094-4 1st-edition set (ETM 7.3-generated).
 #[test]
+#[ignore = "requires the separate docs/video/evc/conformance checkout"]
 fn conformance_ed1() {
-    run_set("streams");
+    run_set("streams", 99);
 }
 
 /// ISO/IEC 23094-4 Amd 1 set (ETM 8.0-generated).
 #[test]
+#[ignore = "requires the separate docs/video/evc/conformance checkout"]
 fn conformance_amd1() {
-    run_set("streams-amd1");
+    run_set("streams-amd1", 124);
 }
