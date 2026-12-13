@@ -65,7 +65,8 @@ use crate::rate_plan::{
     plan_two_pass, pow2_qp_over6,
 };
 use crate::ref_lists::{
-    RefPicInfo, construct_ref_pic_lists_rpl_flag0, derive_poc_pocs_flag0, mark_references_rpl_flag0,
+    RefPicInfo, construct_ref_pic_lists_rpl_flag0, derive_poc_with_anchor,
+    mark_references_rpl_flag0,
 };
 use crate::slice_enc::{EncStats, IntraToolset};
 use crate::slice_enc_p::{
@@ -565,7 +566,7 @@ pub fn make_evc_encoder(params: &CodecParameters) -> Result<EvcEncoder> {
         two_pass,
         frame_idx: 0,
         dpb: Vec::new(),
-        prev_tid0_poc: 0,
+        poc_anchor: 0,
         prev_doc_offset: -1,
         queue: VecDeque::new(),
     })
@@ -788,8 +789,8 @@ pub struct EvcEncoder {
     /// The mirror DPB: every reconstruction still marked "used for
     /// reference" by the §8.3.3.2 walk, exactly as the decoder's.
     dpb: Vec<EncDpbPic>,
-    /// §8.3.1 `sps_pocs_flag == 0` trackers (all pictures TemporalId 0).
-    prev_tid0_poc: i32,
+    /// §8.3.1 implicit POC state, including any inferred anchor.
+    poc_anchor: i32,
     prev_doc_offset: i32,
     queue: VecDeque<Packet>,
 }
@@ -892,7 +893,7 @@ impl EvcEncoder {
                 temporal_id: 0,
                 ref_pocs_l0: Vec::new(),
             });
-            self.prev_tid0_poc = 0;
+            self.poc_anchor = 0;
             self.prev_doc_offset = -1;
             data
         } else {
@@ -935,8 +936,8 @@ impl EvcEncoder {
         temporal_id: u8,
     ) -> Result<Vec<u8>> {
         let sub_gop_len = 1i32 << self.sub_gop_log2;
-        let (poc, doc_offset) = derive_poc_pocs_flag0(
-            self.prev_tid0_poc,
+        let (poc, doc_offset, next_anchor) = derive_poc_with_anchor(
+            self.poc_anchor,
             self.prev_doc_offset,
             temporal_id,
             sub_gop_len,
@@ -1060,9 +1061,7 @@ impl EvcEncoder {
             temporal_id,
             ref_pocs_l0: pocs_l0,
         });
-        if temporal_id == 0 {
-            self.prev_tid0_poc = poc;
-        }
+        self.poc_anchor = next_anchor;
         self.prev_doc_offset = doc_offset;
         Ok(data)
     }

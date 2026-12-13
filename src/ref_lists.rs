@@ -20,8 +20,8 @@ pub struct RefPicInfo {
 /// §8.3.1, `sps_pocs_flag == 0` (eqs. 155-163): derive
 /// `(PicOrderCntVal, DocOffset)` for a non-IDR picture.
 ///
-/// * `prev_tid0_poc` — `PicOrderCntVal` of `prevTid0Pic` (the previous
-///   `TemporalId == 0` picture in decoding order);
+/// * `prev_tid0_poc` — POC of the previous temporal-layer-zero picture
+///   or its inferred value if that picture was omitted (eq. 160);
 /// * `prev_doc_offset` — `DocOffset` of the previous picture in decoding
 ///   order (an IDR sets it to −1, eq. 156);
 /// * `temporal_id` — the current picture's `TemporalId`;
@@ -34,10 +34,26 @@ pub fn derive_poc_pocs_flag0(
     temporal_id: u8,
     sub_gop_length: i32,
 ) -> (i32, i32) {
+    let (poc, offset, _) =
+        derive_poc_with_anchor(prev_tid0_poc, prev_doc_offset, temporal_id, sub_gop_length);
+    (poc, offset)
+}
+
+/// Return the updated `prevPicOrderCntVal` as well as POC and DocOffset.
+/// A short sub-GOP may start above temporal layer zero. In that case
+/// eq. 160 advances the anchor even though no picture has that POC.
+/// Subsequent pictures in the group must use this inferred anchor.
+pub(crate) fn derive_poc_with_anchor(
+    prev_tid0_poc: i32,
+    prev_doc_offset: i32,
+    temporal_id: u8,
+    sub_gop_length: i32,
+) -> (i32, i32, i32) {
     let sub_gop_length = sub_gop_length.max(1);
     if temporal_id == 0 {
         // eqs. 157/158.
-        return (prev_tid0_poc + sub_gop_length, 0);
+        let anchor = prev_tid0_poc + sub_gop_length;
+        return (anchor, 0, anchor);
     }
     // eq. 159.
     let mut doc_offset = (prev_doc_offset + 1) % sub_gop_length;
@@ -66,7 +82,8 @@ pub fn derive_poc_pocs_flag0(
             // A TemporalId the sub-GOP shape never produces: the
             // bitstream is non-conforming; fall back to the tid-0 rule
             // rather than spin.
-            return (prev_tid0_poc + sub_gop_length, 0);
+            let anchor = prev_tid0_poc + sub_gop_length;
+            return (anchor, 0, anchor);
         }
     }
     // PocOffset = SubGopLength * ( ( 2 * DocOffset + 1 ) / 2^TemporalId − 2 ).
@@ -78,7 +95,7 @@ pub fn derive_poc_pocs_flag0(
     // picture of a 4-picture sub-GOP to the anchor − 4 instead of the
     // anchor − 2, so the multiplication is applied first.
     let poc_offset = ((sub_gop_length * (2 * doc_offset + 1)) >> tid) - 2 * sub_gop_length;
-    (prev_poc + poc_offset, doc_offset)
+    (prev_poc + poc_offset, doc_offset, prev_poc)
 }
 
 fn floor_log2(v: u32) -> u32 {
@@ -224,6 +241,22 @@ mod tests {
     fn poc_low_delay_counts_up() {
         assert_eq!(derive_poc_pocs_flag0(0, -1, 0, 1), (1, 0));
         assert_eq!(derive_poc_pocs_flag0(7, 0, 0, 1), (8, 0));
+    }
+
+    #[test]
+    fn shortened_sub_gop_retains_implicit_anchor() {
+        // After an IDR only four pictures remain in a group of sixteen.
+        // Skip temporal layers zero and one in coding order.
+        let (mut anchor, mut offset) = (0, -1);
+        for (tid, want_poc, want_offset) in [(2, 4, 2), (3, 2, 4), (4, 1, 8), (4, 3, 9)] {
+            let (poc, next_offset, next_anchor) = derive_poc_with_anchor(anchor, offset, tid, 16);
+            assert_eq!((poc, next_offset, next_anchor), (want_poc, want_offset, 16));
+            (anchor, offset) = (next_anchor, next_offset);
+        }
+        // The same wrap may occur after a complete sub-GOP.
+        assert_eq!(derive_poc_with_anchor(16, 15, 2, 16), (20, 2, 32));
+        assert_eq!(derive_poc_with_anchor(32, 2, 3, 16), (18, 4, 32));
+        assert_eq!(derive_poc_with_anchor(32, 4, 0, 16), (48, 0, 48));
     }
 
     /// Hierarchical sub-GOP of 4 (eqs. 159-163): decode order after

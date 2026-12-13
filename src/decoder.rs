@@ -193,10 +193,9 @@ pub struct EvcDecoder {
     /// `prevPicOrderCntLsb` from §8.3.1: the POC LSB of the most
     /// recently decoded reference picture in coding order.
     prev_poc_lsb: i32,
-    /// §8.3.1 `sps_pocs_flag == 0` state: `PicOrderCntVal` of
-    /// `prevTid0Pic` and the previous picture's `DocOffset` (eq. 156:
-    /// −1 after an IDR).
-    prev_tid0_poc: i32,
+    /// §8.3.1 implicit POC state. The previous temporal-layer-zero POC
+    /// may be inferred for a short sub-GOP (eq. 160).
+    poc_anchor: i32,
     prev_doc_offset: i32,
     /// Round-126: ALF APS cache keyed by `adaptation_parameter_set_id`
     /// (5-bit, 0..=31). A slot is `Some(data)` only when an APS NAL with
@@ -277,7 +276,7 @@ impl EvcDecoder {
             dpb: Vec::new(),
             poc_msb: 0,
             prev_poc_lsb: 0,
-            prev_tid0_poc: 0,
+            poc_anchor: 0,
             prev_doc_offset: -1,
             alf_aps: std::array::from_fn(|_| None),
             last_alf_aps_id: None,
@@ -401,7 +400,7 @@ impl EvcDecoder {
         self.dpb.clear();
         self.poc_msb = 0;
         self.prev_poc_lsb = 0;
-        self.prev_tid0_poc = 0;
+        self.poc_anchor = 0;
         self.prev_doc_offset = -1;
     }
 
@@ -878,13 +877,22 @@ impl EvcDecoder {
         };
         let slice_poc_lsb = header.slice_pic_order_cnt_lsb as i32;
         let sub_gop_length = 1i32 << sps.log2_sub_gop_length.min(5);
-        let (poc, doc_offset) = if sps.sps_pocs_flag {
-            (self.derive_poc(slice_poc_lsb, max_poc_lsb), 0)
+        let (poc, doc_offset, next_anchor) = if sps.sps_pocs_flag {
+            let poc = self.derive_poc(slice_poc_lsb, max_poc_lsb);
+            (
+                poc,
+                0,
+                if temporal_id == 0 {
+                    poc
+                } else {
+                    self.poc_anchor
+                },
+            )
         } else {
             // §8.3.1 eqs. 157-163: coding-order POC over the sub-GOP
             // shape (`SubGopLength`, `TemporalId`, `DocOffset`).
-            crate::ref_lists::derive_poc_pocs_flag0(
-                self.prev_tid0_poc,
+            crate::ref_lists::derive_poc_with_anchor(
+                self.poc_anchor,
                 self.prev_doc_offset,
                 temporal_id,
                 sub_gop_length,
@@ -1130,11 +1138,7 @@ impl EvcDecoder {
             self.poc_msb = poc - lsb;
             self.prev_poc_lsb = lsb;
         }
-        // §8.3.1 `sps_pocs_flag == 0` trackers: prevTid0Pic and the
-        // previous picture's DocOffset.
-        if temporal_id == 0 {
-            self.prev_tid0_poc = poc;
-        }
+        self.poc_anchor = next_anchor;
         self.prev_doc_offset = doc_offset;
 
         Ok(NonIdrDecodeResult {
@@ -1744,7 +1748,7 @@ mod tests {
         let pps = crate::pps::parse(&crate::headers_enc::write_pps_rbsp().unwrap()).unwrap();
         for second_reference in [false, true] {
             let mut dec = EvcDecoder::new();
-            dec.prev_tid0_poc = 1;
+            dec.poc_anchor = 1;
             dec.dpb_insert(test_reference(0, 0));
             dec.dpb_insert(test_reference(1, 0));
             let mut rbsp = crate::headers_enc::write_p_slice_header(29, false).unwrap();
