@@ -268,16 +268,10 @@ pub struct CollocatedResult {
 /// §8.5.2.3.4 — derive `mvpLXCol` / `availableFlagCol` from a single
 /// collocated sample's stored motion.
 ///
-/// This implements the `temporal_mvp_assigned_flag == 0` path (the
-/// Baseline / ordinary case): the collocated reference list `colX` is
-/// chosen by which of `predFlagL{0,1}Col` is set (L1-only → take L1,
-/// L0-only → take L0, both → take both). The
-/// `temporal_mvp_assigned_flag == 1` path (explicit `col_pic_list_idx` /
-/// `col_source_mvp_list_idx` selection) is a Main-profile slice-header
-/// option not yet threaded; callers on that path pass the already
-/// list-selected motion in `col.mv_l0` / `col.pred_flag_l0` and leave
-/// `temporal_mvp_assigned_flag == false` — equivalent for the single
-/// active list.
+/// The default path scales each list's own motion. When the slice header
+/// assigns a source list, the decoder first projects its motion and
+/// reference POC onto the available lists. The current picture's POC
+/// distances remain independent for L0 and L1.
 ///
 /// `bounds` + `( x_cb, y_cb )` drive the §8.5.2.3.5 boundary clip
 /// applied to each scaled vector before output.
@@ -487,6 +481,66 @@ pub struct CollocatedCell {
     pub col_ref_l1_poc: i32,
 }
 
+/// §8.5.2.3.4 distinguishes the list containing ColPic from the list
+/// supplying motion inside ColPic. Both indices are single bits.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum TmvpSource {
+    #[default]
+    PerList,
+    Assigned {
+        picture_list: u8,
+        source_list: u8,
+    },
+}
+
+impl TmvpSource {
+    pub(crate) fn from_header(header: &crate::slice_header::SliceHeader) -> Self {
+        if header.temporal_mvp_assigned_flag {
+            Self::Assigned {
+                picture_list: header.col_pic_list_idx,
+                source_list: header.col_source_mvp_list_idx,
+            }
+        } else {
+            Self::PerList
+        }
+    }
+
+    pub(crate) fn select(self, mut cell: CollocatedCell) -> CollocatedCell {
+        let Self::Assigned {
+            picture_list,
+            source_list,
+        } = self
+        else {
+            return cell;
+        };
+        let mv = &mut cell.mv;
+        // The picture-list prediction flag gates the whole assignment.
+        // A missing source is also unavailable, even when the other
+        // list has a valid vector.
+        let valid = |list| match list {
+            0 => mv.pred_flag_l0 && mv.ref_idx_l0 >= 0,
+            1 => mv.pred_flag_l1 && mv.ref_idx_l1 >= 0,
+            _ => false,
+        };
+        if !valid(picture_list) || !valid(source_list) {
+            return CollocatedCell::default();
+        }
+        // Retain the initial per-output invalid-reference gate. Only a
+        // valid opposite list can inherit the source's vector and eq. 502
+        // reference. Its own eq. 501 distance is applied during scaling.
+        if source_list == 0 && valid(1) {
+            mv.mv_l1 = mv.mv_l0;
+            mv.ref_idx_l1 = mv.ref_idx_l0;
+            cell.col_ref_l1_poc = cell.col_ref_l0_poc;
+        } else if source_list == 1 && valid(0) {
+            mv.mv_l0 = mv.mv_l1;
+            mv.ref_idx_l0 = mv.ref_idx_l1;
+            cell.col_ref_l0_poc = cell.col_ref_l1_poc;
+        }
+        cell
+    }
+}
+
 /// §8.5.2.3.3 — derive the temporal (collocated) merge candidate with the
 /// POC distances resolved **per collocated cell** from [`PocInputs`].
 ///
@@ -681,6 +735,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assigned_source_requires_both_the_picture_and_source_lists() {
+        let cell = CollocatedCell {
+            mv: CollocatedMv {
+                pred_flag_l0: true,
+                ref_idx_l0: 1,
+                ref_idx_l1: -1,
+                mv_l0: MotionVector::quarter_pel(5, -2),
+                ..Default::default()
+            },
+            col_ref_l0_poc: 3,
+            ..Default::default()
+        };
+        let select = |picture_list, source_list| {
+            TmvpSource::Assigned {
+                picture_list,
+                source_list,
+            }
+            .select(cell)
+        };
+        assert_eq!(select(0, 0), cell, "a missing output list stays absent");
+        assert_eq!(select(0, 1), CollocatedCell::default());
+        assert_eq!(select(1, 0), CollocatedCell::default());
+    }
 
     fn bounds() -> PicBounds {
         PicBounds {

@@ -3805,6 +3805,7 @@ use crate::inter::{
     interpolate_chroma_block_main, interpolate_luma_block, interpolate_luma_block_main,
 };
 use crate::inter_cu_syntax::{CuSkipDecision, InterCuSyntaxStats, InterToolGates, MergeBranch};
+use crate::tmvp::TmvpSource;
 
 /// Inputs for the Baseline P/B decode entry point.
 ///
@@ -3878,6 +3879,25 @@ pub struct ColPicInputs<'b> {
     pub ref_pocs_l0: &'b [i32],
     /// `PicOrderCnt` of `ColPic`'s own `RefPicList1[ i ]`.
     pub ref_pocs_l1: &'b [i32],
+}
+
+impl ColPicInputs<'_> {
+    /// Resolve the reference POC in the originating list before applying
+    /// any explicit source assignment. Translational and affine merge
+    /// both use this lookup (§8.5.2.3.4, §8.5.3.4).
+    fn cell_at(&self, x: i32, y: i32, source: TmvpSource) -> crate::tmvp::CollocatedCell {
+        let cell = crate::tmvp::collocated_cell_from_side_info(self.grid, x, y, |list, idx| {
+            let refs = if list == 0 {
+                self.ref_pocs_l0
+            } else {
+                self.ref_pocs_l1
+            };
+            // An unresolved reference gives zero distance in eq. 502,
+            // making the derived predictor unavailable.
+            refs.get(idx as usize).copied().unwrap_or(self.col_poc)
+        });
+        source.select(cell)
+    }
 }
 
 /// Picture-order-count inputs for the §8.5 inter derivations: the current
@@ -4170,6 +4190,7 @@ pub(crate) struct InterReferences<'a> {
     pub temporal: [Option<&'a SideInfoGrid>; 2],
     pub constrained_intra: bool,
     pub hmvp_enabled: bool,
+    pub tmvp_source: TmvpSource,
 }
 
 pub(crate) fn decode_inter_slice_with_grids(
@@ -4932,6 +4953,7 @@ fn num_ref_idx_active(inputs: &InterDecodeInputs<'_, '_>) -> [u32; 2] {
 /// For P slices strip L1 before comparing with spatial candidates.
 fn admvp_temporal_merge_cands(
     inputs: &InterDecodeInputs<'_, '_>,
+    source: TmvpSource,
     lr: crate::neighbour::AvailLr,
     x0: u32,
     y0: u32,
@@ -4963,19 +4985,7 @@ fn admvp_temporal_merge_cands(
         poc_inputs,
         bounds,
         inputs.walk.ctb_log2_size_y,
-        move |x_col, y_col| {
-            crate::tmvp::collocated_cell_from_side_info(col.grid, x_col, y_col, |list_x, idx| {
-                let table = if list_x == 0 {
-                    col.ref_pocs_l0
-                } else {
-                    col.ref_pocs_l1
-                };
-                // An out-of-table refIdx resolves to ColPic's own POC so
-                // the eq.-502 colPocDiff collapses to 0 and the
-                // §8.5.2.3.4 escape marks the list invalid.
-                table.get(idx as usize).copied().unwrap_or(col.col_poc)
-            })
-        },
+        move |x_col, y_col| col.cell_at(x_col, y_col, source),
     );
     Some(candidates.filter_map(|mut cand| {
         if !inputs.slice_is_b {
@@ -5006,6 +5016,7 @@ fn admvp_temporal_merge_cands(
 #[allow(clippy::too_many_arguments)]
 fn admvp_affine_merge_motion(
     inputs: &InterDecodeInputs<'_, '_>,
+    source: TmvpSource,
     side_info: &SideInfoGrid,
     affine_merge_idx: u32,
     x0: u32,
@@ -5017,42 +5028,31 @@ fn admvp_affine_merge_motion(
         pic_width_in_luma_samples: inputs.walk.pic_width as i32,
         pic_height_in_luma_samples: inputs.walk.pic_height as i32,
     };
-    // The corner-3 collocated fallback's POC context (§8.5.3.4 shares the
-    // §8.5.2.3.4 scaling). Exact per-cell resolution: peek the collocated
-    // cell the fallback will consult and derive the eq.-502 colPocDiff
-    // from its stored references. Without a ColPic (or without threaded
-    // POCs) the zero colPocDiff makes the §8.5.2.3.4 escape mark the
-    // corner unavailable.
-    let poc_ctx = match (inputs.col_pic.as_ref(), inputs.pocs.ref_pocs_l0.first()) {
+    // LR_10 has only the bottom-right temporal corner. Resolve the
+    // motion and its reference POCs together, as for translational merge.
+    let (col_mv, poc_ctx) = match (inputs.col_pic.as_ref(), inputs.pocs.ref_pocs_l0.first()) {
         (Some(col), Some(&r0)) => {
-            let (x_col, y_col) = (
-                ((x0 + n_cb_w) as i32 >> 3) << 3,
-                ((y0 + n_cb_h) as i32 >> 3) << 3,
-            );
-            let cell =
-                crate::tmvp::collocated_cell_from_side_info(col.grid, x_col, y_col, |lx, idx| {
-                    let table = if lx == 0 {
-                        col.ref_pocs_l0
-                    } else {
-                        col.ref_pocs_l1
-                    };
-                    table.get(idx as usize).copied().unwrap_or(col.col_poc)
-                });
-            let ref_l1_poc = inputs.pocs.ref_pocs_l1.first().copied().unwrap_or(r0);
-            crate::tmvp::PocInputs {
+            let x_col = ((x0 + n_cb_w) as i32 >> 3) << 3;
+            let y_col = ((y0 + n_cb_h) as i32 >> 3) << 3;
+            let cell = col.cell_at(x_col, y_col, source);
+            let poc = crate::tmvp::PocInputs {
                 curr_poc: inputs.pocs.curr_poc,
                 ref_l0_poc: r0,
-                ref_l1_poc,
+                ref_l1_poc: inputs.pocs.ref_pocs_l1.first().copied().unwrap_or(r0),
                 col_pic_poc: col.col_poc,
             }
-            .derive(cell.col_ref_l0_poc, cell.col_ref_l1_poc)
+            .derive(cell.col_ref_l0_poc, cell.col_ref_l1_poc);
+            (cell.mv, poc)
         }
-        _ => crate::tmvp::PocContext {
-            curr_poc_diff_l0: 1,
-            curr_poc_diff_l1: 1,
-            col_poc_diff_l0: 0,
-            col_poc_diff_l1: 0,
-        },
+        _ => (
+            crate::tmvp::CollocatedMv::default(),
+            crate::tmvp::PocContext {
+                curr_poc_diff_l0: 1,
+                curr_poc_diff_l1: 1,
+                col_poc_diff_l0: 0,
+                col_poc_diff_l1: 0,
+            },
+        ),
     };
     let corners = crate::affine_cand::resolve_affine_corners(
         x0 as i32,
@@ -5065,10 +5065,7 @@ fn admvp_affine_merge_motion(
         poc_ctx,
         bounds,
         |xn, yn| merge_neighbour_mv_from_grid(side_info, xn, yn),
-        |x_col, y_col| match inputs.col_pic.as_ref() {
-            Some(col) => crate::tmvp::collocated_mv_from_side_info(col.grid, x_col, y_col),
-            None => crate::tmvp::CollocatedMv::default(),
-        },
+        |_, _| col_mv,
     );
     // §8.5.3.2 steps 2-4 — the five inherited (model-based) neighbours,
     // resolved from the per-CU CPMV store in the §8.5.3.2 step-3 visiting
@@ -5366,6 +5363,7 @@ fn decode_admvp_skip_cu(
     side_info: &SideInfoGrid,
     hmvp: &crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
+    source: TmvpSource,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -5394,7 +5392,7 @@ fn decode_admvp_skip_cu(
     let hmvp_merge = admvp_hmvp_merge_cands(hmvp, n_cb_w, n_cb_h);
     let num_active = num_ref_idx_active(inputs);
     let lr = admvp_avail_lr(side_info, x0 as i32, y0 as i32, n_cb_w as i32);
-    let mut temporal = admvp_temporal_merge_cands(inputs, lr, x0, y0, n_cb_w, n_cb_h)
+    let mut temporal = admvp_temporal_merge_cands(inputs, source, lr, x0, y0, n_cb_w, n_cb_h)
         .into_iter()
         .flatten()
         .peekable();
@@ -5430,9 +5428,18 @@ fn decode_admvp_skip_cu(
             n_cb_h,
         )
         .map(CuMotion::Translational),
-        CuSkipDecision::AffineMerge { affine_merge_idx } => Ok(CuMotion::Affine(Box::new(
-            admvp_affine_merge_motion(inputs, side_info, affine_merge_idx, x0, y0, n_cb_w, n_cb_h)?,
-        ))),
+        CuSkipDecision::AffineMerge { affine_merge_idx } => {
+            Ok(CuMotion::Affine(Box::new(admvp_affine_merge_motion(
+                inputs,
+                source,
+                side_info,
+                affine_merge_idx,
+                x0,
+                y0,
+                n_cb_w,
+                n_cb_h,
+            )?)))
+        }
         CuSkipDecision::MvpIdx { l0, l1 } => {
             // The Baseline `mvp_idx` fall-through can still appear on the
             // admvp driver when `sps_admvp_flag == 0` is passed through; on
@@ -5468,6 +5475,7 @@ fn decode_admvp_nonskip_inter_cu(
     side_info: &SideInfoGrid,
     hmvp: &crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
+    source: TmvpSource,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -5501,6 +5509,7 @@ fn decode_admvp_nonskip_inter_cu(
             return Ok((
                 CuMotion::Affine(Box::new(admvp_affine_merge_motion(
                     inputs,
+                    source,
                     side_info,
                     affine_merge_idx,
                     x0,
@@ -5513,7 +5522,7 @@ fn decode_admvp_nonskip_inter_cu(
         }
         let hmvp_merge = admvp_hmvp_merge_cands(hmvp, n_cb_w, n_cb_h);
         let lr = admvp_avail_lr(side_info, x0 as i32, y0 as i32, n_cb_w as i32);
-        let mut temporal = admvp_temporal_merge_cands(inputs, lr, x0, y0, n_cb_w, n_cb_h)
+        let mut temporal = admvp_temporal_merge_cands(inputs, source, lr, x0, y0, n_cb_w, n_cb_h)
             .into_iter()
             .flatten()
             .peekable();
@@ -5687,6 +5696,7 @@ fn decode_inter_coding_unit(
             side_info,
             hmvp,
             inputs,
+            references.tmvp_source,
             x0,
             y0,
             log2_cb_width,
@@ -5880,6 +5890,7 @@ fn decode_inter_coding_unit(
                 side_info,
                 hmvp,
                 inputs,
+                references.tmvp_source,
                 x0,
                 y0,
                 log2_cb_width,
@@ -12707,6 +12718,106 @@ mod tests {
     }
 
     #[test]
+    fn tmvp_b_slice_uses_assigned_motion_and_reference_poc() {
+        use crate::nal::NalUnitType;
+        use crate::slice_header::{SliceParseContext, parse};
+        use crate::sps::tests::BitEmitter;
+
+        let mut col = SideInfoGrid::new(64, 64);
+        col.stamp_block(
+            0,
+            0,
+            64,
+            64,
+            CuSideInfo {
+                pred_mode: CuPredMode::Inter,
+                ref_idx_l0: 1,
+                ref_idx_l1: 0,
+                mv_l0_x: 6,
+                mv_l0_y: -2,
+                mv_l1_x: 8,
+                mv_l1_y: 12,
+                ..Default::default()
+            },
+        );
+        let mut inputs = cpmv_store_inputs();
+        inputs.walk.ctb_log2_size_y = 6;
+        inputs.slice_is_b = true;
+        inputs.pocs = InterPocs {
+            curr_poc: 8,
+            ref_pocs_l0: &[4],
+            ref_pocs_l1: &[10],
+        };
+        inputs.col_pic = Some(ColPicInputs {
+            grid: &col,
+            col_poc: 10,
+            ref_pocs_l0: &[7, 8],
+            ref_pocs_l1: &[14],
+        });
+
+        // Two spatial corners with zero motion and a temporal bottom-right
+        // corner give a Const2 affine model with half that motion at centre.
+        let mut spatial = SideInfoGrid::new(64, 64);
+        for x in [12, 32] {
+            spatial.stamp_block(
+                x,
+                12,
+                4,
+                4,
+                CuSideInfo {
+                    pred_mode: CuPredMode::Inter,
+                    ref_idx_l0: 0,
+                    ref_idx_l1: 0,
+                    ..Default::default()
+                },
+            );
+        }
+        // Current-list distances are +4 and −2. ColPic's distances are
+        // +2 for L0[1] and −4 for L1[0]. A source assignment changes
+        // both the vector and the denominator of the scaling ratio.
+        let mv = MotionVector::quarter_pel;
+        for (assigned, l0, l1) in [
+            (None, mv(12, -4), mv(4, 6)),
+            (Some(0), mv(12, -4), mv(-6, 2)),
+            (Some(1), mv(-8, -12), mv(4, 6)),
+        ] {
+            let mut bits = BitEmitter::new();
+            bits.ue(0); // PPS id
+            bits.ue(0); // B slice
+            bits.u(1, 0); // default reference counts
+            bits.u(1, u32::from(assigned.is_some()));
+            if let Some(list) = assigned {
+                bits.u(1, 1); // ColPic from L1
+                bits.u(1, list);
+                bits.ue(0); // col_pic_ref_idx
+            }
+            bits.u(1, 0); // no deblocking
+            bits.u(6, 22);
+            bits.ue(0);
+            bits.ue(0);
+            bits.finish_with_trailing_bits();
+            let ctx = SliceParseContext {
+                single_tile_in_pic_flag: true,
+                sps_admvp_flag: true,
+                ..Default::default()
+            };
+            let header = parse(&bits.into_bytes(), NalUnitType::NonIdr, &ctx).unwrap();
+            let source = TmvpSource::from_header(&header);
+            let lr = crate::neighbour::AvailLr::Lr10;
+            let cand = admvp_temporal_merge_cands(&inputs, source, lr, 16, 16, 16, 16)
+                .unwrap()
+                .next()
+                .unwrap();
+            assert_eq!((cand.mv_l0, cand.mv_l1), (l0, l1));
+            assert_eq!((cand.ref_idx_l0, cand.ref_idx_l1), (0, 0));
+            let affine =
+                admvp_affine_merge_motion(&inputs, source, &spatial, 0, 16, 16, 16, 16).unwrap();
+            assert_eq!(affine.l0.unwrap().center, mv(l0.x / 2, l0.y / 2));
+            assert_eq!(affine.l1.unwrap().center, mv(l1.x / 2, l1.y / 2));
+        }
+    }
+
+    #[test]
     fn tmvp_retries_after_spatial_duplicates_before_zero_fill() {
         // For a 16×16 CU at (16,16), A1 supplies motion (8,0).
         let cell = |x, reference| CuSideInfo {
@@ -12772,7 +12883,9 @@ mod tests {
             };
             let lr = admvp_avail_lr(&spatial, 16, 16, 16);
             let pick = |index| {
-                let temporal = admvp_temporal_merge_cands(&inputs, lr, 16, 16, 16, 16).unwrap();
+                let temporal =
+                    admvp_temporal_merge_cands(&inputs, TmvpSource::PerList, lr, 16, 16, 16, 16)
+                        .unwrap();
                 admvp_merge_motion_from_grid(index, &spatial, temporal, &[], false, 16, 16, 16, 16)
                     .unwrap()
                     .mv_l0
@@ -12842,11 +12955,18 @@ mod tests {
                 ref_pocs_l1: &[],
             }),
         };
-        let cand =
-            admvp_temporal_merge_cands(&inputs, crate::neighbour::AvailLr::Lr00, 0, 0, 16, 16)
-                .unwrap()
-                .next()
-                .expect("temporal available");
+        let cand = admvp_temporal_merge_cands(
+            &inputs,
+            TmvpSource::PerList,
+            crate::neighbour::AvailLr::Lr00,
+            0,
+            0,
+            16,
+            16,
+        )
+        .unwrap()
+        .next()
+        .expect("temporal available");
         assert!(cand.pred_flag_l0);
         assert_eq!(cand.mv_l0, MotionVector { x: 12, y: -20 }, "doubled");
         assert_eq!(cand.ref_idx_l0, 0);
@@ -12909,11 +13029,18 @@ mod tests {
                 ref_pocs_l1: &col_ref_pocs,
             }),
         };
-        let cand =
-            admvp_temporal_merge_cands(&inputs, crate::neighbour::AvailLr::Lr00, 0, 0, 16, 16)
-                .unwrap()
-                .next()
-                .expect("temporal available");
+        let cand = admvp_temporal_merge_cands(
+            &inputs,
+            TmvpSource::PerList,
+            crate::neighbour::AvailLr::Lr00,
+            0,
+            0,
+            16,
+            16,
+        )
+        .unwrap()
+        .next()
+        .expect("temporal available");
         assert!(cand.pred_flag_l0);
         assert!(!cand.pred_flag_l1, "L1 stripped on a P slice");
         assert_eq!(cand.ref_idx_l1, -1);
@@ -13119,7 +13246,9 @@ mod tests {
             pocs: Default::default(),
             col_pic: None,
         };
-        let motion = admvp_affine_merge_motion(&inputs, &grid, 0, 16, 16, 16, 16).unwrap();
+        let motion =
+            admvp_affine_merge_motion(&inputs, TmvpSource::PerList, &grid, 0, 16, 16, 16, 16)
+                .unwrap();
         let l0 = motion.l0.expect("L0 active");
         assert!(motion.l1.is_none(), "P slice");
         let f = &l0.field;
@@ -15755,7 +15884,9 @@ mod tests {
     fn round387_affine_merge_inherits_stored_model() {
         let grid = grid_with_affine_cu();
         let inputs = cpmv_store_inputs();
-        let motion = admvp_affine_merge_motion(&inputs, &grid, 0, 16, 0, 16, 16).unwrap();
+        let motion =
+            admvp_affine_merge_motion(&inputs, TmvpSource::PerList, &grid, 0, 16, 0, 16, 16)
+                .unwrap();
         assert_eq!(motion.motion_model_idc, 1, "inherited 4-param model");
         let l0 = motion.l0.expect("L0 active");
         assert_eq!(l0.ref_idx, 0);
@@ -16147,7 +16278,9 @@ mod tests {
         let mut inputs = cpmv_store_inputs();
         inputs.slice_is_b = true;
         inputs.num_ref_idx_active_minus1_l1 = 1;
-        let motion = admvp_affine_merge_motion(&inputs, &grid, 0, 16, 0, 16, 16).unwrap();
+        let motion =
+            admvp_affine_merge_motion(&inputs, TmvpSource::PerList, &grid, 0, 16, 0, 16, 16)
+                .unwrap();
         let l0 = motion.l0.expect("L0 inherited");
         let l1 = motion.l1.expect("L1 inherited");
         assert_eq!(l0.ref_idx, 0);

@@ -1105,6 +1105,7 @@ impl EvcDecoder {
                     temporal,
                     constrained_intra: pps.constrained_intra_pred_flag,
                     hmvp_enabled: sps.sps_hmvp_flag,
+                    tmvp_source: crate::tmvp::TmvpSource::from_header(&header),
                 },
             )
         };
