@@ -164,8 +164,12 @@ pub fn read_inter_pred_idc(
     Ok(crate::inter::inter_pred_direction(v, c_max))
 }
 
-/// §7.3.8.4 + §9.3.3 + Table 71 — read `bi_pred_idx` (TR cMax = 2;
-/// per-bin ctxInc 0,1).
+/// Read `bi_pred_idx` with the two Table 71 contexts.
+///
+/// Table 91 specifies truncated Rice coding with cMax 2. ISO/IEC 23094-4
+/// ADMVP_B, ADMVP_D and MMVD_C use the complemented prefix for this
+/// element. The codes for 0, 1 and 2 are `1`, `01` and `00`, respectively.
+/// A one-run prefix would consume the first MVD bin for index zero.
 ///
 /// Present only on the `sps_admvp_flag == 1` explicit-AMVP path when
 /// `inter_pred_idc == PRED_BI` (spec line 2988); the caller applies that
@@ -179,13 +183,14 @@ pub fn read_bi_pred_idx(
 ) -> Result<u32> {
     let table = ctx.table(MainCtxTable::BiPredIdx);
     let off = ctx.offset(MainCtxTable::BiPredIdx);
-    let mut bins = 0u32;
-    let v = eng.decode_tr_regular(BI_PRED_IDX_MAX, 0, table, |bin_idx| {
-        bins += 1;
-        off + bi_pred_idx_ctx_inc(bin_idx).unwrap_or(0)
-    })?;
-    stats.bi_pred_idx_bins += bins;
-    Ok(v)
+    for idx in 0..BI_PRED_IDX_MAX {
+        let inc = bi_pred_idx_ctx_inc(idx)?;
+        stats.bi_pred_idx_bins += 1;
+        if eng.decode_decision(table, off + inc)? != 0 {
+            return Ok(idx);
+        }
+    }
+    Ok(BI_PRED_IDX_MAX)
 }
 
 #[cfg(test)]
@@ -361,26 +366,50 @@ mod tests {
         }
     }
 
-    /// bi_pred_idx value 0 (both MVDs present): single leading-0 bin.
-    #[test]
-    fn bi_pred_idx_zero() {
-        let bs = tr_bins_capped(0, 2, 1);
+    fn check_bi_pred_idx_bins(cm_init: bool) {
+        use crate::cabac::InitType;
+
+        let ctx = EipdCtx::for_slice(cm_init, InitType::Pb);
+        let mut enc = CabacEncoder::new();
+        if cm_init {
+            enc.init_main_profile(InitType::Pb, 33);
+        }
+        // The actual P/B contexts are 2 and 3 in both Table 39 columns.
+        // Repeat values so subsequent bins depend on the adapted states.
+        let codes: [(u32, &[u8]); 5] = [
+            (0, &[1]),
+            (1, &[0, 1]),
+            (2, &[0, 0]),
+            (0, &[1]),
+            (2, &[0, 0]),
+        ];
+        for (_, bins) in codes {
+            for (i, &bin) in bins.iter().enumerate() {
+                enc.encode_decision(71, 2 + i, bin);
+            }
+        }
+        enc.encode_terminate(true);
+        let bs = enc.finish();
         let mut eng = CabacEngine::new(&bs).unwrap();
-        let mut stats = InterModeGateStats::default();
-        let v = read_bi_pred_idx(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
-        assert_eq!(v, 0);
-        assert_eq!(stats.bi_pred_idx_bins, 1);
+        if cm_init {
+            crate::cabac_init::init_main_profile_contexts(&mut eng, InitType::Pb, 33).unwrap();
+        }
+        for (index, bins) in codes {
+            let mut stats = InterModeGateStats::default();
+            assert_eq!(read_bi_pred_idx(&mut eng, ctx, &mut stats).unwrap(), index);
+            assert_eq!(stats.bi_pred_idx_bins, bins.len() as u32);
+        }
+        assert!(eng.decode_terminate().unwrap());
     }
 
-    /// bi_pred_idx value 2 (list-1 MVD absent): "1 1" → two bins, cMax 2.
     #[test]
-    fn bi_pred_idx_two() {
-        let bs = tr_bins_capped(2, 2, 1);
-        let mut eng = CabacEngine::new(&bs).unwrap();
-        let mut stats = InterModeGateStats::default();
-        let v = read_bi_pred_idx(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
-        assert_eq!(v, 2);
-        assert_eq!(stats.bi_pred_idx_bins, 2);
+    fn bi_pred_idx_codes_with_default_contexts() {
+        check_bi_pred_idx_bins(false);
+    }
+
+    #[test]
+    fn bi_pred_idx_codes_with_trained_contexts() {
+        check_bi_pred_idx_bins(true);
     }
 
     /// Merge mode uses its own table in both context modes.

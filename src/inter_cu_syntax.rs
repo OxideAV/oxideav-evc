@@ -906,15 +906,13 @@ mod tests {
         assert_eq!(stats.abs_mvd_bins, 2);
     }
 
-    /// Explicit-AMVP B-slice bi-pred: inter_pred_idc PRED_BI ("0",
-    /// cMax 2 large block) then bi_pred_idx "0" (both lists' MVD present).
-    /// These are regular-coded so decode exactly; the L0/L1 presence +
-    /// the inter_pred_idc / bi_pred_idx bin counts are contractual.
+    /// A large B-slice block uses one bin for PRED_BI and one for
+    /// bi_pred_idx zero, followed by both lists' MVDs.
     #[test]
     fn explicit_amvp_b_bipred_both_lists() {
         let toks = [
             (69, 0, 0), // inter_pred_idc = 0 (PRED_BI)
-            (71, 0, 0), // bi_pred_idx "0" → 0 (both lists' MVD present)
+            (71, 0, 1), // bi_pred_idx = 0
             (73, 0, 1), // L0 mvd_x abs (EG0 bin 0 — regular, Table 73)
             (73, 0, 1), // L0 mvd_y abs
             (73, 0, 1), // L1 mvd_x abs
@@ -956,8 +954,8 @@ mod tests {
         for (idx, expected) in [(1, [zero, coded]), (2, [coded, zero])] {
             let mut enc = CabacEncoder::new();
             enc.encode_decision(69, 0, 0); // PRED_BI
-            enc.encode_decision(71, 0, 1);
-            enc.encode_decision(71, 1, (idx - 1) as u8);
+            enc.encode_decision(71, 0, 0);
+            enc.encode_decision(71, 1, (2 - idx) as u8);
             encode_abs_mvd(&mut enc, 73, 0, 4);
             enc.encode_bypass(1); // negative x
             encode_abs_mvd(&mut enc, 73, 0, 0);

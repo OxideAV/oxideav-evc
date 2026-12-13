@@ -1032,8 +1032,8 @@ pub fn merge_idx_ctx_inc(bin_idx: u32) -> Result<usize> {
 //   * `inter_pred_idc` — TR, `cMax = ( !sps_admvp_flag || nCbW + nCbH >
 //     12 ) ? 2 : 1`, cRiceParam 0. The §9.3.4.2 ctxInc is positional
 //     0,1 (Table 69).
-//   * `bi_pred_idx` — TR, `cMax = 2`, cRiceParam 0. The §9.3.4.2 ctxInc
-//     is positional 0,1 (Table 71).
+//   * `bi_pred_idx` — complemented TR prefix, `cMax = 2`, cRiceParam 0.
+//     See amvr_syntax::read_bi_pred_idx. Table 71 uses positions 0,1.
 
 /// PRED_L0 (uni-directional, list 0). Internal direction identifier.
 pub const PRED_L0: u32 = 0;
