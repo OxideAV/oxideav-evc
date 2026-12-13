@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Check coding order and constrained intra prediction before sampling neighbouring blocks for the Hadamard filter. Replicate unavailable borders from the current block.
 - Restore the adaptive loop filter's 12 symmetric luma pairs and unity-gain defaults. Use adjacent reconstructed blocks at internal edges in single-tile pictures, and keep partial classification groups inside their input halo.
 - Honor SPS motion-history selection for ADMVP merge and predictor candidates.
 - Select the affine motion flag context from available neighbours in the current tile for skip, merge and explicit motion prediction.

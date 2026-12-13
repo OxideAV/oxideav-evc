@@ -356,8 +356,37 @@ impl YuvPicture {
         is_inter_square_ge32: bool,
         tile_luma: Option<crate::tiles::TileRect>,
     ) -> bool {
+        self.apply_htdf_luma_with_constraints(
+            x,
+            y,
+            n_cb_w,
+            n_cb_h,
+            qp_y,
+            is_intra,
+            is_inter_square_ge32,
+            tile_luma,
+            None,
+        )
+    }
+
+    /// §8.7.6.2 checks IsCoded and constrained_intra_pred_flag for
+    /// each border sample in addition to the tile and picture bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_htdf_luma_with_constraints(
+        &mut self,
+        x: u32,
+        y: u32,
+        n_cb_w: usize,
+        n_cb_h: usize,
+        qp_y: i32,
+        is_intra: bool,
+        is_inter_square_ge32: bool,
+        tile_luma: Option<crate::tiles::TileRect>,
+        availability: Option<(&crate::deblock::SideInfoGrid, bool)>,
+    ) -> bool {
         use crate::htdf::{
-            InPictureBorder, derive_htdf_lut, filter_block, htdf_applies, pad_rec_samples,
+            BorderAvailability, InPictureBorder, derive_htdf_lut, filter_block, htdf_applies,
+            pad_rec_samples,
         };
 
         if !htdf_applies(n_cb_w, n_cb_h, qp_y, is_intra) {
@@ -379,6 +408,16 @@ impl YuvPicture {
             width: bx1 - bx0,
             height: by1 - by0,
         };
+        struct CheckedBorder<F>(F);
+        impl<F: Fn(i32, i32) -> bool> BorderAvailability for CheckedBorder<F> {
+            fn border_available(&self, x: i32, y: i32) -> bool {
+                self.0(x, y)
+            }
+        }
+        let coded = intra_reference_gate(availability, 1, 1);
+        let border = CheckedBorder(|ox, oy| {
+            border.border_available(ox, oy) && coded((x as i32 + ox) as u32, (y as i32 + oy) as u32)
+        });
         let pad = pad_rec_samples(
             x as i32,
             y as i32,
@@ -1127,6 +1166,54 @@ mod tests {
             let expect = (10 + x * 5) as i32 + 3;
             assert_eq!(pic.y[8 * 16 + x] as i32, expect, "x={x}");
         }
+    }
+
+    #[test]
+    fn htdf_only_uses_coded_permitted_neighbours() {
+        use crate::deblock::{CuPredMode, CuSideInfo, SideInfoGrid};
+        let mut grid = SideInfoGrid::new(16, 8);
+        let edge = |grid: &SideInfoGrid, intra_only| {
+            let mut pic = YuvPicture::new(16, 8, 1, 10).unwrap();
+            pic.y.fill(512);
+            // Stale values in the left block must never leak into an
+            // earlier block in reverse coding order.
+            pic.store_block(0, 0, 8, 8, 0, &[535; 64]);
+            assert!(pic.apply_htdf_luma_with_constraints(
+                8,
+                0,
+                8,
+                8,
+                40,
+                true,
+                false,
+                None,
+                Some((grid, intra_only))
+            ));
+            pic.y[3 * 16 + 8]
+        };
+        assert_eq!(edge(&grid, false), 512);
+        let neighbour = CuSideInfo {
+            pred_mode: CuPredMode::Inter,
+            cu_log2_w: 3,
+            cu_log2_h: 3,
+            ..Default::default()
+        };
+        grid.stamp_block(0, 0, 8, 8, neighbour);
+        // Two 2x2 windows include the neighbour. LUT 3 maps AC 46
+        // to 9, yielding 521 for those windows and 512 for the rest.
+        assert_eq!(edge(&grid, false), 517);
+        assert_eq!(edge(&grid, true), 512);
+        grid.stamp_block(
+            0,
+            0,
+            8,
+            8,
+            CuSideInfo {
+                pred_mode: CuPredMode::Intra,
+                ..neighbour
+            },
+        );
+        assert_eq!(edge(&grid, true), 517);
     }
 
     /// HTDF is a no-op when the §8.7.6.1 applicability gates fail (e.g. a

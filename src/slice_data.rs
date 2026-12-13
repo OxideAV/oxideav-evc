@@ -3572,7 +3572,7 @@ fn decode_transform_unit(
             // partner is excluded.
             if decode.sps_htdf_flag && !luma_cu_is_ibc {
                 let qp_prime = cu_qp + 6 * (decode.bit_depth_luma as i32 - 8);
-                if pic.apply_htdf_luma_in_tile(
+                if pic.apply_htdf_luma_with_constraints(
                     x0,
                     y0,
                     1usize << log2_cb_width,
@@ -3581,6 +3581,7 @@ fn decode_transform_unit(
                     true,
                     false,
                     side_info.cur_tile,
+                    Some((&*side_info, false)),
                 ) {
                     stats.htdf_blocks += 1;
                 }
@@ -5655,6 +5656,7 @@ fn decode_inter_coding_unit(
             side_info,
             hmvp,
             inputs,
+            references.constrained_intra,
             x0,
             y0,
             log2_cb_width,
@@ -5849,6 +5851,7 @@ fn decode_inter_coding_unit(
                 side_info,
                 hmvp,
                 inputs,
+                references.constrained_intra,
                 x0,
                 y0,
                 log2_cb_width,
@@ -5898,6 +5901,7 @@ fn decode_inter_coding_unit(
                     side_info,
                     hmvp,
                     inputs,
+                    references.constrained_intra,
                     x0,
                     y0,
                     log2_cb_width,
@@ -6006,6 +6010,7 @@ fn decode_inter_coding_unit(
         side_info,
         hmvp,
         inputs,
+        references.constrained_intra,
         x0,
         y0,
         log2_cb_width,
@@ -6189,6 +6194,7 @@ fn decode_inter_cu_residual_and_reconstruct(
     side_info: &mut SideInfoGrid,
     hmvp: &mut crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
+    constrained_intra: bool,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -6206,6 +6212,7 @@ fn decode_inter_cu_residual_and_reconstruct(
         side_info,
         hmvp,
         inputs,
+        constrained_intra,
         x0,
         y0,
         log2_cb_width,
@@ -6252,6 +6259,7 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
     side_info: &mut SideInfoGrid,
     hmvp: &mut crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
+    constrained_intra: bool,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -6693,7 +6701,7 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
     if cbf_luma != 0 && inputs.decode.sps_htdf_flag {
         let qp_prime = cu_qp + 6 * (inputs.decode.bit_depth_luma as i32 - 8);
         let square_ge32 = n_cb_w == n_cb_h && n_cb_w.min(n_cb_h) >= 32;
-        if pic.apply_htdf_luma_in_tile(
+        if pic.apply_htdf_luma_with_constraints(
             x0,
             y0,
             n_cb_w as usize,
@@ -6702,6 +6710,7 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
             false,
             square_ge32,
             side_info.cur_tile,
+            Some((&*side_info, constrained_intra)),
         ) {
             stats.htdf_blocks += 1;
         }
@@ -7756,7 +7765,7 @@ fn decode_inter_intra_cu(
         // §8.7.6.1 applicability gates apply. Qp′Y per eq. 1043.
         if decode.sps_htdf_flag {
             let qp_prime = cu_qp + 6 * (decode.bit_depth_luma as i32 - 8);
-            if pic.apply_htdf_luma_in_tile(
+            if pic.apply_htdf_luma_with_constraints(
                 x0,
                 y0,
                 1usize << log2_cb_width,
@@ -7765,6 +7774,7 @@ fn decode_inter_intra_cu(
                 true,
                 false,
                 side_info.cur_tile,
+                Some((&*side_info, constrained_intra)),
             ) {
                 stats.htdf_blocks += 1;
             }
