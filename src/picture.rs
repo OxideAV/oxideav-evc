@@ -117,19 +117,30 @@ impl YuvPicture {
         c_idx: u32,
         tile_c: Option<crate::tiles::TileRect>,
     ) -> RefSamples {
+        self.fetch_intra_refs_with_constraints(x, y, n_cb_w, n_cb_h, c_idx, tile_c, |_, _| true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_intra_refs_with_constraints(
+        &self,
+        x: u32,
+        y: u32,
+        n_cb_w: usize,
+        n_cb_h: usize,
+        c_idx: u32,
+        tile_c: Option<crate::tiles::TileRect>,
+        allowed: impl Fn(u32, u32) -> bool,
+    ) -> RefSamples {
         let mut refs = RefSamples::unavailable(n_cb_w, n_cb_h, self.bit_depth);
         let span = n_cb_w + n_cb_h;
         let (plane, stride, w, h) = self.plane_view(c_idx);
-        let in_tile = |ax: usize, ay: usize| -> bool {
-            match &tile_c {
-                Some(r) => r.contains(ax as i64, ay as i64),
-                None => true,
-            }
+        let available = |ax: usize, ay: usize| -> bool {
+            tile_c.is_none_or(|r| r.contains(ax as i64, ay as i64)) && allowed(ax as u32, ay as u32)
         };
         if y > 0 {
             for (i, sample) in refs.top[..span].iter_mut().enumerate() {
                 let xi = x as usize + i;
-                if xi < w && in_tile(xi, y as usize - 1) {
+                if xi < w && available(xi, y as usize - 1) {
                     *sample = plane[(y as usize - 1) * stride + xi] as i32;
                 }
             }
@@ -137,12 +148,12 @@ impl YuvPicture {
         if x > 0 {
             for (j, sample) in refs.left[..span].iter_mut().enumerate() {
                 let yj = y as usize + j;
-                if yj < h && in_tile(x as usize - 1, yj) {
+                if yj < h && available(x as usize - 1, yj) {
                     *sample = plane[yj * stride + (x as usize - 1)] as i32;
                 }
             }
         }
-        if x > 0 && y > 0 && in_tile(x as usize - 1, y as usize - 1) {
+        if x > 0 && y > 0 && available(x as usize - 1, y as usize - 1) {
             refs.top_left = plane[(y as usize - 1) * stride + (x as usize - 1)] as i32;
         }
         refs
@@ -211,6 +222,32 @@ impl YuvPicture {
         right_available: bool,
         tile_c: Option<crate::tiles::TileRect>,
     ) -> crate::eipd::EipdRefSamples {
+        self.fetch_eipd_refs_with_constraints(
+            x,
+            y,
+            n_cb_w,
+            n_cb_h,
+            c_idx,
+            sps_suco_flag,
+            right_available,
+            tile_c,
+            |_, _| true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_eipd_refs_with_constraints(
+        &self,
+        x: u32,
+        y: u32,
+        n_cb_w: usize,
+        n_cb_h: usize,
+        c_idx: u32,
+        sps_suco_flag: bool,
+        right_available: bool,
+        tile_c: Option<crate::tiles::TileRect>,
+        allowed: impl Fn(u32, u32) -> bool,
+    ) -> crate::eipd::EipdRefSamples {
         let (plane, stride, w, h) = self.plane_view(c_idx);
         let xb = x as i64;
         let yb = y as i64;
@@ -226,9 +263,7 @@ impl YuvPicture {
             if ax < 0 || ay < 0 || ax >= wi || ay >= hi {
                 return false;
             }
-            if let Some(r) = &tile_c
-                && !r.contains(ax, ay)
-            {
+            if tile_c.is_some_and(|r| !r.contains(ax, ay)) || !allowed(ax as u32, ay as u32) {
                 return false;
             }
             if oy < 0 {
@@ -460,6 +495,22 @@ fn chroma_dims(width: u32, height: u32, chroma_format_idc: u32) -> Result<(usize
     }
 }
 
+/// §8.4.4.1 checks every component reference against the prediction
+/// mode of the luma block containing that sample. Unavailable samples
+/// then follow the usual Baseline or EIPD substitution process.
+fn intra_reference_gate(
+    grid: Option<&crate::deblock::SideInfoGrid>,
+    sub_w: u32,
+    sub_h: u32,
+) -> impl Fn(u32, u32) -> bool {
+    move |x, y| {
+        grid.is_none_or(|grid| {
+            let cell = grid.at((x * sub_w / 4) as usize, (y * sub_h / 4) as usize);
+            cell.cu_log2_w != 0 && cell.pred_mode == crate::deblock::CuPredMode::Intra
+        })
+    }
+}
+
 /// Predict + reconstruct a CB at (x, y) given a residual sample array.
 /// `pred_mode` selects the §8.4.4 intra mode. `c_idx` chooses the
 /// component (0=Y, 1=Cb, 2=Cr). Sub-sampled chroma coordinates are
@@ -504,6 +555,33 @@ pub fn intra_reconstruct_cb_in_tile(
     residual: &[i32],
     tile_luma: Option<crate::tiles::TileRect>,
 ) -> Result<()> {
+    intra_reconstruct_cb_with_constraints(
+        pic,
+        x_luma,
+        y_luma,
+        log2_cb_w_luma,
+        log2_cb_h_luma,
+        pred_mode,
+        c_idx,
+        residual,
+        tile_luma,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn intra_reconstruct_cb_with_constraints(
+    pic: &mut YuvPicture,
+    x_luma: u32,
+    y_luma: u32,
+    log2_cb_w_luma: u32,
+    log2_cb_h_luma: u32,
+    pred_mode: IntraMode,
+    c_idx: u32,
+    residual: &[i32],
+    tile_luma: Option<crate::tiles::TileRect>,
+    intra_only: Option<&crate::deblock::SideInfoGrid>,
+) -> Result<()> {
     // Compute component-space coordinates and dimensions.
     let (sub_w, sub_h) = sub_sampling(pic.chroma_format_idc, c_idx)?;
     let x = x_luma / sub_w;
@@ -520,7 +598,15 @@ pub fn intra_reconstruct_cb_in_tile(
         )));
     }
     let tile_c = tile_luma.map(|r| r.component(sub_w, sub_h));
-    let refs = pic.fetch_intra_refs_in_tile(x, y, n_cb_w, n_cb_h, c_idx, tile_c);
+    let refs = pic.fetch_intra_refs_with_constraints(
+        x,
+        y,
+        n_cb_w,
+        n_cb_h,
+        c_idx,
+        tile_c,
+        intra_reference_gate(intra_only, sub_w, sub_h),
+    );
     let mut pred = vec![0i32; n_cb_w * n_cb_h];
     predict(pred_mode, &refs, n_cb_w, n_cb_h, pic.bit_depth, &mut pred);
     // Picture construction: rec = clip(pred + res) — eq. 1091.
@@ -590,6 +676,37 @@ pub fn intra_reconstruct_cb_eipd_in_tile(
     residual: &[i32],
     tile_luma: Option<crate::tiles::TileRect>,
 ) -> Result<()> {
+    intra_reconstruct_cb_eipd_with_constraints(
+        pic,
+        x_luma,
+        y_luma,
+        log2_cb_w_luma,
+        log2_cb_h_luma,
+        pred_mode_intra,
+        c_idx,
+        sps_suco_flag,
+        right_available,
+        residual,
+        tile_luma,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn intra_reconstruct_cb_eipd_with_constraints(
+    pic: &mut YuvPicture,
+    x_luma: u32,
+    y_luma: u32,
+    log2_cb_w_luma: u32,
+    log2_cb_h_luma: u32,
+    pred_mode_intra: i32,
+    c_idx: u32,
+    sps_suco_flag: bool,
+    right_available: bool,
+    residual: &[i32],
+    tile_luma: Option<crate::tiles::TileRect>,
+    intra_only: Option<&crate::deblock::SideInfoGrid>,
+) -> Result<()> {
     use crate::eipd::{AvailLr, predict_eipd};
 
     let (sub_w, sub_h) = sub_sampling(pic.chroma_format_idc, c_idx)?;
@@ -621,7 +738,7 @@ pub fn intra_reconstruct_cb_eipd_in_tile(
         (true, true) => AvailLr::Lr11,
     };
 
-    let refs = pic.fetch_eipd_refs_in_tile(
+    let refs = pic.fetch_eipd_refs_with_constraints(
         x,
         y,
         n_cb_w,
@@ -630,6 +747,7 @@ pub fn intra_reconstruct_cb_eipd_in_tile(
         sps_suco_flag,
         right_available,
         tile_c,
+        intra_reference_gate(intra_only, sub_w, sub_h),
     );
     let mut pred = vec![0i32; n_cb_w * n_cb_h];
     predict_eipd(
@@ -674,6 +792,98 @@ fn sub_h_log2(s: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constrained_chroma_prediction_checks_the_corresponding_luma_cell() {
+        use crate::deblock::{CuPredMode, CuSideInfo, SideInfoGrid};
+        let mut pic = YuvPicture::new(16, 16, 1, 8).unwrap();
+        pic.store_block(0, 0, 4, 8, 1, &[200; 32]);
+        let mut grid = SideInfoGrid::new(16, 16);
+        for (y, mode) in [(0, CuPredMode::Inter), (4, CuPredMode::Intra)] {
+            grid.stamp_block(
+                4,
+                y,
+                4,
+                4,
+                CuSideInfo {
+                    pred_mode: mode,
+                    cu_log2_w: 2,
+                    cu_log2_h: 2,
+                    ..Default::default()
+                },
+            );
+        }
+        intra_reconstruct_cb_with_constraints(
+            &mut pic,
+            8,
+            0,
+            3,
+            3,
+            IntraMode::Hor,
+            1,
+            &[0; 16],
+            None,
+            Some(&grid),
+        )
+        .unwrap();
+        assert_eq!(
+            [pic.cb[4], pic.cb[12], pic.cb[20], pic.cb[28]],
+            [128, 128, 200, 200]
+        );
+        intra_reconstruct_cb_in_tile(&mut pic, 8, 0, 3, 3, IntraMode::Hor, 1, &[0; 16], None)
+            .unwrap();
+        assert_eq!(pic.cb[4], 200);
+    }
+
+    #[test]
+    fn constrained_eipd_substitutes_across_an_inter_boundary() {
+        use crate::deblock::{CuPredMode, CuSideInfo, SideInfoGrid};
+        let mut pic = YuvPicture::new(16, 16, 1, 8).unwrap();
+        pic.store_block(0, 0, 8, 16, 0, &[200; 128]);
+        pic.store_block(8, 0, 8, 4, 0, &[90; 32]);
+        let mut grid = SideInfoGrid::new(16, 16);
+        grid.stamp_block(
+            0,
+            0,
+            8,
+            16,
+            CuSideInfo {
+                pred_mode: CuPredMode::Inter,
+                cu_log2_w: 3,
+                cu_log2_h: 4,
+                ..Default::default()
+            },
+        );
+        grid.stamp_block(
+            8,
+            0,
+            8,
+            4,
+            CuSideInfo {
+                pred_mode: CuPredMode::Intra,
+                cu_log2_w: 3,
+                cu_log2_h: 2,
+                ..Default::default()
+            },
+        );
+        let refs = pic.fetch_eipd_refs_with_constraints(
+            8,
+            4,
+            4,
+            4,
+            0,
+            false,
+            false,
+            None,
+            intra_reference_gate(Some(&grid), 1, 1),
+        );
+        assert_eq!(refs.top(0), 90);
+        assert_eq!(refs.left(0), 128);
+        assert_eq!(
+            pic.fetch_eipd_refs(8, 4, 4, 4, 0, false, false).left(0),
+            200
+        );
+    }
 
     /// Round 416 — §6.4.1 tile bullet on the Baseline intra reference
     /// fetch: a left column that lies in the neighbouring tile keeps

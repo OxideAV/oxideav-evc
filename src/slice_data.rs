@@ -4123,18 +4123,31 @@ pub fn decode_baseline_inter_slice_tiled(
     subset_ranges: &[core::ops::Range<usize>],
     layout: &crate::tiles::PicTileLayout,
 ) -> Result<(YuvPicture, InterDecodeStats)> {
-    decode_inter_slice_with_grids(rbsp, inputs, order, subset_ranges, layout, [None; 2])
+    decode_inter_slice_with_grids(
+        rbsp,
+        inputs,
+        order,
+        subset_ranges,
+        layout,
+        InterReferences::default(),
+    )
 }
 
-/// The registered decoder also retains the motion field of each
-/// RefPicListX[0] for the fourth Baseline predictor (§8.5.2.4.3).
+/// Reference information supplied by the registry decoder, beyond
+/// the sample planes in the standalone slice walk.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InterReferences<'a> {
+    pub temporal: [Option<&'a SideInfoGrid>; 2],
+    pub constrained_intra: bool,
+}
+
 pub(crate) fn decode_inter_slice_with_grids(
     rbsp: &[u8],
     inputs: InterDecodeInputs<'_, '_>,
     order: &SliceTileWalkOrder,
     subset_ranges: &[core::ops::Range<usize>],
     layout: &crate::tiles::PicTileLayout,
-    temporal: [Option<&SideInfoGrid>; 2],
+    references: InterReferences<'_>,
 ) -> Result<(YuvPicture, InterDecodeStats)> {
     let walk = inputs.walk;
     let decode = inputs.decode;
@@ -4256,7 +4269,7 @@ pub(crate) fn decode_inter_slice_with_grids(
             // §7.3.8.2 line 2632: split_unit( xCtb, yCtb, CtbLog2SizeY,
             // CtbLog2SizeY, 0, 0, 0, PRED_MODE_NO_CONSTRAINT ).
             decode_inter_split_unit(
-                temporal,
+                references,
                 &mut eng,
                 &mut pic,
                 &mut stats,
@@ -4347,7 +4360,7 @@ pub(crate) fn decode_inter_slice_with_grids(
 /// intra/IBC CUs + one `DUAL_TREE_CHROMA` CU at the tree-split point).
 #[allow(clippy::too_many_arguments)]
 fn decode_inter_split_unit(
-    temporal: [Option<&SideInfoGrid>; 2],
+    references: InterReferences<'_>,
     eng: &mut CabacEngine,
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
@@ -4411,7 +4424,7 @@ fn decode_inter_split_unit(
             walk.pic_height,
         ) {
             decode_inter_split_unit(
-                temporal,
+                references,
                 eng,
                 pic,
                 stats,
@@ -4443,7 +4456,7 @@ fn decode_inter_split_unit(
             walk.pic_height,
         ) {
             decode_inter_split_unit(
-                temporal,
+                references,
                 eng,
                 pic,
                 stats,
@@ -4484,6 +4497,7 @@ fn decode_inter_split_unit(
                 TreeType::SingleTree
             };
             decode_inter_constrained_intra_ibc_cu(
+                references,
                 eng,
                 pic,
                 stats,
@@ -4500,7 +4514,7 @@ fn decode_inter_split_unit(
             )?;
         } else {
             decode_inter_coding_unit(
-                temporal,
+                references,
                 eng,
                 pic,
                 stats,
@@ -4524,6 +4538,7 @@ fn decode_inter_split_unit(
         stats.tree.chroma_tree_split_points += 1;
         stats.coding_units += 1;
         decode_inter_intra_cu(
+            references.constrained_intra,
             eng,
             pic,
             stats,
@@ -4554,6 +4569,7 @@ fn decode_inter_split_unit(
 /// its own chroma.
 #[allow(clippy::too_many_arguments)]
 fn decode_inter_constrained_intra_ibc_cu(
+    references: InterReferences<'_>,
     eng: &mut CabacEngine,
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
@@ -4634,6 +4650,7 @@ fn decode_inter_constrained_intra_ibc_cu(
         }
     }
     decode_inter_intra_cu(
+        references.constrained_intra,
         eng,
         pic,
         stats,
@@ -5551,7 +5568,7 @@ fn decode_admvp_nonskip_inter_cu(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_inter_coding_unit(
-    temporal: [Option<&SideInfoGrid>; 2],
+    references: InterReferences<'_>,
     eng: &mut CabacEngine,
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
@@ -5658,11 +5675,11 @@ fn decode_inter_coding_unit(
             stats.mvp_idx_bins += 1;
         }
         // §8.5.2.4.3 skip uses the same candidate list as explicit motion.
-        let mv_l0 =
-            baseline_amvp(side_info, temporal[0], x0, y0, n_cb_w, n_cb_h, 0)[mvp_idx_l0 as usize];
+        let mv_l0 = baseline_amvp(side_info, references.temporal[0], x0, y0, n_cb_w, n_cb_h, 0)
+            [mvp_idx_l0 as usize];
         let mv_l1 = if inputs.slice_is_b {
             Some(
-                baseline_amvp(side_info, temporal[1], x0, y0, n_cb_w, n_cb_h, 1)
+                baseline_amvp(side_info, references.temporal[1], x0, y0, n_cb_w, n_cb_h, 1)
                     [mvp_idx_l1 as usize],
             )
         } else {
@@ -5784,6 +5801,7 @@ fn decode_inter_coding_unit(
             // MODE_INTRA inside a P/B slice (single-tree: luma + chroma
             // in one coding_unit()).
             return decode_inter_intra_cu(
+                references.constrained_intra,
                 eng,
                 pic,
                 stats,
@@ -5930,8 +5948,8 @@ fn decode_inter_coding_unit(
                 &mut stats.abs_mvd_egk_bins,
                 &mut stats.mvd_sign_flag_bins,
             )?;
-            let mvp =
-                baseline_amvp(side_info, temporal[0], x0, y0, n_cb_w, n_cb_h, 0)[mvp_idx as usize];
+            let mvp = baseline_amvp(side_info, references.temporal[0], x0, y0, n_cb_w, n_cb_h, 0)
+                [mvp_idx as usize];
             mvl0 = mvp.wrapping_add(&MotionVector::quarter_pel(mvd_x, mvd_y));
         }
         if use_l1 {
@@ -5959,8 +5977,8 @@ fn decode_inter_coding_unit(
                 &mut stats.abs_mvd_egk_bins,
                 &mut stats.mvd_sign_flag_bins,
             )?;
-            let mvp =
-                baseline_amvp(side_info, temporal[1], x0, y0, n_cb_w, n_cb_h, 1)[mvp_idx as usize];
+            let mvp = baseline_amvp(side_info, references.temporal[1], x0, y0, n_cb_w, n_cb_h, 1)
+                [mvp_idx as usize];
             mvl1 = mvp.wrapping_add(&MotionVector::quarter_pel(mvd_x, mvd_y));
         }
         (
@@ -7440,6 +7458,7 @@ fn decode_signed_mvd(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_inter_intra_cu(
+    constrained_intra: bool,
     eng: &mut CabacEngine,
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
@@ -7697,7 +7716,7 @@ fn decode_inter_intra_cu(
             },
         );
         match intra_mode {
-            CuIntraMode::Baseline(m) => crate::picture::intra_reconstruct_cb_in_tile(
+            CuIntraMode::Baseline(m) => crate::picture::intra_reconstruct_cb_with_constraints(
                 pic,
                 x0,
                 y0,
@@ -7707,10 +7726,11 @@ fn decode_inter_intra_cu(
                 0,
                 &res_y,
                 side_info.cur_tile,
+                constrained_intra.then_some(&*side_info),
             )?,
             CuIntraMode::Eipd(m) => {
                 let right = eipd_right_available(side_info, &walk, x0, y0, log2_cb_width);
-                crate::picture::intra_reconstruct_cb_eipd_in_tile(
+                crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                     pic,
                     x0,
                     y0,
@@ -7722,6 +7742,7 @@ fn decode_inter_intra_cu(
                     right,
                     &res_y,
                     side_info.cur_tile,
+                    constrained_intra.then_some(&*side_info),
                 )?
             }
         }
@@ -7747,7 +7768,7 @@ fn decode_inter_intra_cu(
     if chroma_present {
         match intra_mode {
             CuIntraMode::Baseline(m) => {
-                crate::picture::intra_reconstruct_cb_in_tile(
+                crate::picture::intra_reconstruct_cb_with_constraints(
                     pic,
                     x0,
                     y0,
@@ -7757,8 +7778,9 @@ fn decode_inter_intra_cu(
                     1,
                     &res_cb,
                     side_info.cur_tile,
+                    constrained_intra.then_some(&*side_info),
                 )?;
-                crate::picture::intra_reconstruct_cb_in_tile(
+                crate::picture::intra_reconstruct_cb_with_constraints(
                     pic,
                     x0,
                     y0,
@@ -7768,11 +7790,12 @@ fn decode_inter_intra_cu(
                     2,
                     &res_cr,
                     side_info.cur_tile,
+                    constrained_intra.then_some(&*side_info),
                 )?;
             }
             CuIntraMode::Eipd(_) => {
                 let right = eipd_right_available(side_info, &walk, x0, y0, log2_cb_width);
-                crate::picture::intra_reconstruct_cb_eipd_in_tile(
+                crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                     pic,
                     x0,
                     y0,
@@ -7784,8 +7807,9 @@ fn decode_inter_intra_cu(
                     right,
                     &res_cb,
                     side_info.cur_tile,
+                    constrained_intra.then_some(&*side_info),
                 )?;
-                crate::picture::intra_reconstruct_cb_eipd_in_tile(
+                crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                     pic,
                     x0,
                     y0,
@@ -7797,6 +7821,7 @@ fn decode_inter_intra_cu(
                     right,
                     &res_cr,
                     side_info.cur_tile,
+                    constrained_intra.then_some(&*side_info),
                 )?;
             }
         }

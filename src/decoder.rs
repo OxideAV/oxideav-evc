@@ -1100,7 +1100,10 @@ impl EvcDecoder {
                 &plumbing.order,
                 &subset_ranges,
                 &plumbing.layout,
-                temporal,
+                crate::slice_data::InterReferences {
+                    temporal,
+                    constrained_intra: pps.constrained_intra_pred_flag,
+                },
             )
         };
         let n0 = n_active_l0.min(pocs_l0.len());
