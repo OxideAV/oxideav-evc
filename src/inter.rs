@@ -1025,8 +1025,8 @@ pub fn merge_idx_ctx_inc(bin_idx: u32) -> Result<usize> {
 // On the `sps_admvp_flag == 1` explicit-AMVP path (spec lines 2912-3025)
 // the B-slice prediction direction `inter_pred_idc[ x0 ][ y0 ]` is read,
 // and when it resolves to PRED_BI the `bi_pred_idx[ x0 ][ y0 ]` element
-// selects which of the two lists carry an MVD (Table 71 semantics:
-// 0 = both lists present, 1 = list-1 MVD absent, 2 = list-0 MVD absent).
+// selects which of the two lists carry an MVD (§7.4.9.4).
+// 0 = both MVDs present, 1 = list-0 MVD absent, 2 = list-1 MVD absent.
 //
 // §9.3.3 binarizations:
 //   * `inter_pred_idc` — TR, `cMax = ( !sps_admvp_flag || nCbW + nCbH >

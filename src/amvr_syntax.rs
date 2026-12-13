@@ -21,8 +21,8 @@
 //!   shift + eqs. 645/646 MVP round) lives in [`crate::inter`]; this
 //!   module is the syntax read.
 //! * `merge_mode_flag` — FL cMax=1, ctxInc 0 (Table 70); present only on
-//!   the `sps_admvp_flag == 1` path when `amvr_idx == 0` (else inferred 1,
-//!   spec line 5827).
+//!   the `sps_admvp_flag == 1` path when `amvr_idx == 0`. An absent flag
+//!   defaults to 0 (§7.4.9.4).
 //! * `direct_mode_flag` — FL cMax=1, ctxInc 0 (Table 68); the
 //!   `sps_admvp_flag == 0` B-slice direct-mode gate.
 //!
@@ -82,9 +82,8 @@ pub fn read_amvr_idx(
 
 /// §7.3.8.4 + Table 70 — read `merge_mode_flag` (FL cMax=1, ctxInc 0).
 ///
-/// Present only on the `sps_admvp_flag == 1` path when `amvr_idx == 0`;
-/// the caller applies that presence gate (an absent flag is inferred 1,
-/// spec line 5827).
+/// Call this only when `sps_admvp_flag == 1` and `amvr_idx == 0`.
+/// Otherwise infer 0 without consuming a bin (§7.4.9.4).
 pub fn read_merge_mode_flag(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
@@ -170,9 +169,9 @@ pub fn read_inter_pred_idc(
 ///
 /// Present only on the `sps_admvp_flag == 1` explicit-AMVP path when
 /// `inter_pred_idc == PRED_BI` (spec line 2988); the caller applies that
-/// gate. Returns 0 (both lists' MVDs present), 1 (list-1 MVD absent) or
-/// 2 (list-0 MVD absent) per the Table 71 semantics. An absent
-/// `bi_pred_idx` is inferred 0 (spec line 5983).
+/// gate. Under §7.4.9.4 a value of 0 signals both MVDs, 1 omits the
+/// list-0 MVD and 2 omits the list-1 MVD. Either nonzero value also
+/// omits both reference indices. An absent `bi_pred_idx` defaults to 0.
 pub fn read_bi_pred_idx(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
@@ -373,7 +372,7 @@ mod tests {
         assert_eq!(stats.bi_pred_idx_bins, 1);
     }
 
-    /// bi_pred_idx value 2 (list-0 MVD absent): "1 1" → two bins, cMax 2.
+    /// bi_pred_idx value 2 (list-1 MVD absent): "1 1" → two bins, cMax 2.
     #[test]
     fn bi_pred_idx_two() {
         let bs = tr_bins_capped(2, 2, 1);

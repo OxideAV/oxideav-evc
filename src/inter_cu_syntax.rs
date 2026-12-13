@@ -40,12 +40,9 @@
 //!   }
 //! ```
 //!
-//! `merge_mode_flag` is present only when `amvr_idx == 0`; when absent
-//! it is **inferred 0** (§7.4.9.4 semantics: "when not present, inferred
-//! equal to 0") — an AMVR-shifted CU is therefore always an explicit-MVD
-//! CU, which is exactly why the §8.5.2.4 `sps_admvp_flag == 1` MVP
-//! derivation indexes its candidate neighbour by `amvr_idx`. (Round 384
-//! corrected the r381 inferred-1 reading.)
+//! An AMVR-shifted CU has no `merge_mode_flag` and infers 0 (§7.4.9.4).
+//! This selects explicit MVD coding, with `amvr_idx` selecting the MVP
+//! neighbour under §8.5.2.4.
 //!
 //! All clause / equation / table numbers cite ISO/IEC 23094-1:2020(E).
 
@@ -81,7 +78,7 @@ pub struct InterToolGates {
 }
 
 /// The resolved §7.3.8.4 merge-branch sub-decision. Selected once
-/// `merge_mode_flag == 1` (or inferred 1) on the `sps_admvp_flag == 1`
+/// `merge_mode_flag == 1` on the `sps_admvp_flag == 1`
 /// path. Exactly one of the three variants fires per CU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeBranch {
@@ -135,7 +132,7 @@ pub fn affine_flag_present_in_merge(
 ///
 /// Spec order:
 /// 1. `amvr_idx` if `sps_amvr_flag` (else inferred 0).
-/// 2. `merge_mode_flag` if `amvr_idx == 0` (else inferred 1, line 5827).
+/// 2. `merge_mode_flag` if `amvr_idx == 0` (else inferred 0, §7.4.9.4).
 /// 3. when `merge_mode_flag == 1`, the merge branch:
 ///    `mmvd_flag` → (MMVD group | affine-merge | regular merge_idx).
 ///
@@ -435,9 +432,9 @@ pub struct ExplicitAmvpDecision {
     /// `inter_pred_idc` — PRED_L0 / PRED_L1 / PRED_BI (Table 12). For a
     /// P slice this is forced PRED_L0 (the element is absent).
     pub inter_pred_idc: u32,
-    /// `bi_pred_idx` — the per-list MVD-present selector (0 when not
-    /// PRED_BI; Table 71 semantics otherwise). Always 0 on the affine
-    /// branch (the element is not read there).
+    /// `bi_pred_idx` selects which MVD to omit under §7.4.9.4. A value
+    /// of 1 omits L0, 2 omits L1 and 0 omits neither. Affine and
+    /// unidirectional prediction infer 0.
     pub bi_pred_idx: u32,
     /// The explicit-affine sub-tree (spec lines 2941-2980): `Some` when
     /// `affine_flag == 1` was decoded; the translational `l0` / `l1`
