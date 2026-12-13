@@ -182,11 +182,10 @@ pub fn read_luma_mode_selector(
 
 /// §7.3.8.4 + §9.3.3.7 (Table 93) — read `intra_chroma_pred_mode`.
 ///
-/// Bin string (Table 93): `1`→0, `00`→1, `010`→2, `0110`→3, `0111`→4.
-/// The first bin is context-coded (ctxInc 0, Table 65); every subsequent
-/// bin is bypass (Table 95). Decoded as a prefix walk: a `1` at any
-/// position terminates the small-value branch, otherwise the next bin is
-/// consumed.
+/// The first bin selects DM (Table 65). Explicit modes use a unary
+/// bypass suffix. Table 93 omits the final zero for mode 4. The ISO
+/// EIPD_B, EIPD_F and IBC_B streams all require that terminator to keep
+/// the following residual and split bins aligned.
 pub fn read_intra_chroma_pred_mode(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
@@ -199,20 +198,14 @@ pub fn read_intra_chroma_pred_mode(
         // "1" → value 0 (DM mode).
         return Ok(0);
     }
-    // bin1 — bypass. "00" → 1.
-    if eng.decode_bypass()? == 0 {
-        return Ok(1);
+    for mode in 1..=4 {
+        if eng.decode_bypass()? == 0 {
+            return Ok(mode);
+        }
     }
-    // bin2 — bypass. "010" → 2.
-    if eng.decode_bypass()? == 0 {
-        return Ok(2);
-    }
-    // bin3 — bypass. "0110" → 3, "0111" → 4.
-    if eng.decode_bypass()? == 0 {
-        Ok(3)
-    } else {
-        Ok(4)
-    }
+    Err(oxideav_core::Error::invalid(
+        "evc: unterminated intra_chroma_pred_mode",
+    ))
 }
 
 /// §7.3.8.4 + §8.4.2 — read the luma intra-mode syntax group from the
@@ -323,39 +316,45 @@ mod tests {
         assert_eq!(stats.chroma_pred_mode_bins, 1);
     }
 
-    /// Table 93 bin-string structure: the prefix-walk decode maps each
-    /// bin string to the right value. We verify the decode tree directly
-    /// (independent of the arithmetic engine) by feeding a bin oracle.
     #[test]
-    fn chroma_table_93_decode_tree() {
-        // (bins, expected) per Table 93 — note bin0 is context-coded but
-        // for this structural check we read all bins via decode_bypass on
-        // a crafted predicate; instead assert the mapping logic against
-        // the spec table by re-deriving it from the bin strings.
-        let cases: &[(&[u8], i32)] = &[
-            (&[1], 0),
-            (&[0, 0], 1),
-            (&[0, 1, 0], 2),
-            (&[0, 1, 1, 0], 3),
-            (&[0, 1, 1, 1], 4),
-        ];
-        for (bins, expected) in cases {
-            // Mirror the read_intra_chroma_pred_mode walk over the bin
-            // sequence directly.
-            let mut it = bins.iter();
-            let v = if *it.next().unwrap() != 0 {
-                0
-            } else if *it.next().unwrap() == 0 {
-                1
-            } else if *it.next().unwrap() == 0 {
-                2
-            } else if *it.next().unwrap() == 0 {
-                3
-            } else {
-                4
-            };
-            assert_eq!(v, *expected, "Table 93 bin string {bins:?}");
+    fn chroma_mode_explicit_unary_suffix() {
+        use crate::cabac::CabacEncoder;
+        use crate::cabac_init::CtxSel;
+        let mut expected = CabacEncoder::new();
+        let mut writer = CabacEncoder::new();
+        let cases: &[&[u8]] = &[&[1], &[0, 0], &[0, 1, 0], &[0, 1, 1, 0], &[0, 1, 1, 1, 0]];
+        for (raw, bins) in cases.iter().enumerate() {
+            expected.encode_decision(65, 0, bins[0]);
+            for &b in &bins[1..] {
+                expected.encode_bypass(b);
+            }
+            crate::intra_enc::emit_chroma_pred_mode(&mut writer, CtxSel::baseline(), raw as i32);
         }
+        expected.encode_terminate(true);
+        writer.encode_terminate(true);
+        let rbsp = expected.finish();
+        assert_eq!(writer.finish(), rbsp);
+        let mut eng = CabacEngine::new(&rbsp).unwrap();
+        let mut stats = EipdSyntaxStats::default();
+        for raw in 0..=4 {
+            let v = read_intra_chroma_pred_mode(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
+            assert_eq!(v, raw);
+        }
+        assert!(eng.decode_terminate().unwrap());
+    }
+
+    #[test]
+    fn chroma_mode_rejects_unterminated_suffix() {
+        let mut enc = crate::cabac::CabacEncoder::new();
+        enc.encode_decision(65, 0, 0);
+        for _ in 0..4 {
+            enc.encode_bypass(1);
+        }
+        enc.encode_terminate(true);
+        let rbsp = enc.finish();
+        let mut eng = CabacEngine::new(&rbsp).unwrap();
+        let mut stats = EipdSyntaxStats::default();
+        assert!(read_intra_chroma_pred_mode(&mut eng, EipdCtx::new(false), &mut stats).is_err());
     }
 
     /// End-to-end luma: `mpm_flag=1, mpm_idx=0` against three valid
