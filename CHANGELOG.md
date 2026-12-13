@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Select ADCC significance and magnitude contexts by block size and component, correct the luma last-position context initialization and decode the escape suffix at the active Rice order. Reject coefficient levels and shifts outside the supported range.
+- Start delta-QP groups at implicit picture-edge splits, so a partial group reads the same first delta as a complete one.
 - Keep temporal anchors in the decoded picture buffer and support implicit reference lists that use the SPS budget. Correct Baseline spatial and temporal motion predictors, the phase-20 chroma filter and inter deblocking thresholds. Updated all three generated P/B stream and reconstruction hashes because these predictors and filters affect both encoder choices and decoded samples.
 - Decode both reference index layouts found in the published syntax and the ISO conformance streams.
 - Resolve inter transform dimensions and offsets from the split direction and position. A quarter split of an 8×32 block now uses an 8×8 transform. Updated the P and B fixture hashes because the encoder evaluates residuals at the corrected positions. The fixture with ATS disabled is unchanged.

@@ -247,9 +247,6 @@ struct SplitResolution {
     mode: crate::split::SplitMode,
     suco_order: u32,
     constraint: crate::split::ModeConstraint,
-    /// The `btt_split_flag[ x0 ][ y0 ]` syntax value (inferred 0 when
-    /// absent) — consumed by the §7.3.8.3 dquant `cuQpDeltaCode` block.
-    btt_flag: bool,
     /// The `btt_split_type[ x0 ][ y0 ]` syntax value (inferred when
     /// absent) — 1 selects the ternary shapes.
     btt_split_type: u32,
@@ -299,7 +296,6 @@ fn resolve_split_unit(
     let cb_within_picture = x0 + cb_w <= walk.pic_width && y0 + cb_h <= walk.pic_height;
 
     let mut split_cu_flag = false;
-    let mut btt_flag = false;
     let mut btt_split_type = 0u32;
     let mode;
     if !gates.sps_btt_flag {
@@ -344,7 +340,6 @@ fn resolve_split_unit(
                 &mut tree_stats.btt,
             )?;
             mode = btt.mode;
-            btt_flag = btt.flag;
             btt_split_type = btt.split_type;
         } else if !cb_within_picture {
             // btt_split_flag not present (block straddles the picture
@@ -436,7 +431,6 @@ fn resolve_split_unit(
         mode,
         suco_order,
         constraint,
-        btt_flag,
         btt_split_type,
     })
 }
@@ -2390,18 +2384,21 @@ fn derive_cu_qp_delta_code(
     r: &SplitResolution,
     log2_cb_width: u32,
     log2_cb_height: u32,
-    cb_within_picture: bool,
     inherited_code: u8,
 ) -> Option<u8> {
     if !(walk.cu_qp_delta_enabled && walk.sps_dquant_flag) {
         return None;
     }
-    if !cb_within_picture || (log2_cb_width <= 2 && log2_cb_height <= 2) {
+    if log2_cb_width <= 2 && log2_cb_height <= 2 {
         return None;
     }
     let logsum = log2_cb_width + log2_cb_height;
     let area = walk.cu_qp_delta_area;
-    if !r.btt_flag && !r.split_cu_flag && logsum >= area && inherited_code != 2 {
+    // A boundary split has no btt_split_flag, but still starts a QP
+    // group when its area reaches the threshold (ISO DQP_D). Use the
+    // resolved geometry to distinguish implicit splits from leaves.
+    let is_leaf = !r.split_cu_flag && r.mode == crate::split::SplitMode::NoSplit;
+    if is_leaf && logsum >= area && inherited_code != 2 {
         if log2_cb_width > walk.max_tb_log2_size_y || log2_cb_height > walk.max_tb_log2_size_y {
             Some(2)
         } else {
@@ -2596,22 +2593,14 @@ fn decode_split_unit(
     )?;
     // §7.3.8.3 dquant block: a firing mark hands the subtree a fresh
     // `cuQpDeltaCode` and resets the `isCuQpDeltaCoded` latch.
-    let cb_within_picture = x0 + (1u32 << log2_cb_width) <= walk.pic_width
-        && y0 + (1u32 << log2_cb_height) <= walk.pic_height;
-    let cu_qp_delta_code = match derive_cu_qp_delta_code(
-        walk,
-        &r,
-        log2_cb_width,
-        log2_cb_height,
-        cb_within_picture,
-        cu_qp_delta_code,
-    ) {
-        Some(new_code) => {
-            qp.is_cu_qp_delta_coded = false;
-            new_code
-        }
-        None => cu_qp_delta_code,
-    };
+    let cu_qp_delta_code =
+        match derive_cu_qp_delta_code(walk, &r, log2_cb_width, log2_cb_height, cu_qp_delta_code) {
+            Some(new_code) => {
+                qp.is_cu_qp_delta_coded = false;
+                new_code
+            }
+            None => cu_qp_delta_code,
+        };
 
     if r.split_cu_flag {
         // Quad recursion (spec lines 2690-2716). Children are handed
@@ -4395,22 +4384,14 @@ fn decode_inter_split_unit(
         &mut stats.tree,
     )?;
     // §7.3.8.3 dquant block (see the IDR walker).
-    let cb_within_picture = x0 + (1u32 << log2_cb_width) <= walk.pic_width
-        && y0 + (1u32 << log2_cb_height) <= walk.pic_height;
-    let cu_qp_delta_code = match derive_cu_qp_delta_code(
-        &walk,
-        &r,
-        log2_cb_width,
-        log2_cb_height,
-        cb_within_picture,
-        cu_qp_delta_code,
-    ) {
-        Some(new_code) => {
-            qp.is_cu_qp_delta_coded = false;
-            new_code
-        }
-        None => cu_qp_delta_code,
-    };
+    let cu_qp_delta_code =
+        match derive_cu_qp_delta_code(&walk, &r, log2_cb_width, log2_cb_height, cu_qp_delta_code) {
+            Some(new_code) => {
+                qp.is_cu_qp_delta_coded = false;
+                new_code
+            }
+            None => cu_qp_delta_code,
+        };
 
     if r.split_cu_flag {
         for ch in split::quad_split_children(
@@ -16965,6 +16946,38 @@ mod tests {
             crate::eipd_syntax::EipdCtx::new(true).offset(MainCtxTable::MergeIdx),
             0
         );
+    }
+
+    #[test]
+    fn dquant_implicit_bottom_split_starts_a_group_per_partial_ctu() {
+        use crate::cabac::CabacEncoder;
+        let mut enc = CabacEncoder::new();
+        // Two 32×32 groups extend below the picture. Each splits
+        // implicitly into 32×16 halves, of which only the upper one
+        // is coded. Group code 2 requires a delta despite zero CBFs.
+        for _ in 0..2 {
+            enc.encode_decision(42, 0, 0); // unsplit 32×16
+            enc.encode_decision(62, 0, 0); // intra_pred_mode
+            enc.encode_decision(76, 0, 0); // cbf_cb
+            enc.encode_decision(77, 0, 0); // cbf_cr
+            enc.encode_decision(75, 0, 0); // cbf_luma
+            enc.encode_decision(78, 0, 0); // cu_qp_delta_abs
+        }
+        enc.encode_terminate(true);
+        let walk = SliceWalkInputs {
+            pic_width: 64,
+            pic_height: 16,
+            ctb_log2_size_y: 5,
+            cu_qp_delta_enabled: true,
+            sps_dquant_flag: true,
+            cu_qp_delta_area: 10,
+            tree_gates: btt_tree_gates(),
+            ..Default::default()
+        };
+        let (_, stats) =
+            decode_baseline_idr_slice(&enc.finish(), walk, Default::default()).unwrap();
+        assert_eq!(stats.coding_units, 2);
+        assert_eq!(stats.cu_qp_delta_abs_bins, 2);
     }
 
     #[test]
