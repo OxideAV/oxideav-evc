@@ -68,7 +68,9 @@ use crate::ref_lists::{
     RefPicInfo, construct_ref_pic_lists_rpl_flag0, derive_poc_pocs_flag0, mark_references_rpl_flag0,
 };
 use crate::slice_enc::{EncStats, IntraToolset};
-use crate::slice_enc_p::{ColMotion, InterEncInputs, PEncStats, RefEntry, encode_inter_slice_data};
+use crate::slice_enc_p::{
+    ColMotion, InterEncInputs, PEncStats, RefEntry, encode_inter_slice_with_grids,
+};
 
 /// Default slice QP when the caller doesn't pass the `qp` option.
 pub const DEFAULT_QP: i32 = 30;
@@ -1005,7 +1007,11 @@ impl EvcEncoder {
         } else {
             None
         };
-        let out = encode_inter_slice_data(
+        let temporal = [
+            find(pocs_l0[0])?.side_info.as_ref(),
+            col.as_ref().map(|c| c.grid),
+        ];
+        let out = encode_inter_slice_with_grids(
             src,
             InterEncInputs {
                 refs_l0: &refs_l0,
@@ -1024,6 +1030,7 @@ impl EvcEncoder {
                 alf: self.alf,
                 aq: self.aq,
             },
+            temporal,
         )?;
         let off = iqt_chroma_qp_offset(frame_qp, self.iqt);
         let alf_fields = out.alf.as_ref().and_then(SliceAlfFields::of);

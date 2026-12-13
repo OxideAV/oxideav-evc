@@ -3772,7 +3772,6 @@ fn add_chroma_residual_to_block(
 // =====================================================================
 
 use crate::eipd_syntax::EipdCtx;
-#[cfg(test)]
 use crate::inter::build_amvp_list_baseline;
 use crate::inter::{
     MotionVector, RefPictureView, average_bipred, derive_chroma_mv, interpolate_chroma_block,
@@ -4114,12 +4113,28 @@ pub fn decode_baseline_inter_slice(
 /// compensation reads the reference pictures across tile boundaries
 /// (only the current-picture neighbour derivations carry the §6.4
 /// tile bullet).
+///
+/// Standalone calls use zero for the Baseline temporal predictor.
+/// The registered decoder supplies the retained motion fields.
 pub fn decode_baseline_inter_slice_tiled(
     rbsp: &[u8],
     inputs: InterDecodeInputs<'_, '_>,
     order: &SliceTileWalkOrder,
     subset_ranges: &[core::ops::Range<usize>],
     layout: &crate::tiles::PicTileLayout,
+) -> Result<(YuvPicture, InterDecodeStats)> {
+    decode_inter_slice_with_grids(rbsp, inputs, order, subset_ranges, layout, [None; 2])
+}
+
+/// The registered decoder also retains the motion field of each
+/// RefPicListX[0] for the fourth Baseline predictor (§8.5.2.4.3).
+pub(crate) fn decode_inter_slice_with_grids(
+    rbsp: &[u8],
+    inputs: InterDecodeInputs<'_, '_>,
+    order: &SliceTileWalkOrder,
+    subset_ranges: &[core::ops::Range<usize>],
+    layout: &crate::tiles::PicTileLayout,
+    temporal: [Option<&SideInfoGrid>; 2],
 ) -> Result<(YuvPicture, InterDecodeStats)> {
     let walk = inputs.walk;
     let decode = inputs.decode;
@@ -4241,6 +4256,7 @@ pub fn decode_baseline_inter_slice_tiled(
             // §7.3.8.2 line 2632: split_unit( xCtb, yCtb, CtbLog2SizeY,
             // CtbLog2SizeY, 0, 0, 0, PRED_MODE_NO_CONSTRAINT ).
             decode_inter_split_unit(
+                temporal,
                 &mut eng,
                 &mut pic,
                 &mut stats,
@@ -4331,6 +4347,7 @@ pub fn decode_baseline_inter_slice_tiled(
 /// intra/IBC CUs + one `DUAL_TREE_CHROMA` CU at the tree-split point).
 #[allow(clippy::too_many_arguments)]
 fn decode_inter_split_unit(
+    temporal: [Option<&SideInfoGrid>; 2],
     eng: &mut CabacEngine,
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
@@ -4394,6 +4411,7 @@ fn decode_inter_split_unit(
             walk.pic_height,
         ) {
             decode_inter_split_unit(
+                temporal,
                 eng,
                 pic,
                 stats,
@@ -4425,6 +4443,7 @@ fn decode_inter_split_unit(
             walk.pic_height,
         ) {
             decode_inter_split_unit(
+                temporal,
                 eng,
                 pic,
                 stats,
@@ -4481,6 +4500,7 @@ fn decode_inter_split_unit(
             )?;
         } else {
             decode_inter_coding_unit(
+                temporal,
                 eng,
                 pic,
                 stats,
@@ -5359,30 +5379,9 @@ fn decode_admvp_skip_cu(
             // this path `sps_admvp_flag == 1`, so this arm is unreachable
             // for well-formed Main-profile streams. Reconstruct via the
             // grid AMVP for robustness.
-            let mv_l0 = baseline_amvp_select_with_grid_and_hmvp(
-                l0,
-                side_info,
-                hmvp,
-                x0 as i32,
-                y0 as i32,
-                n_cb_w as i32,
-                n_cb_h as i32,
-                0,
-                0,
-            );
-            let mv_l1 = l1.map(|idx| {
-                baseline_amvp_select_with_grid_and_hmvp(
-                    idx,
-                    side_info,
-                    hmvp,
-                    x0 as i32,
-                    y0 as i32,
-                    n_cb_w as i32,
-                    n_cb_h as i32,
-                    0,
-                    1,
-                )
-            });
+            let mv_l0 = baseline_amvp(side_info, None, x0, y0, n_cb_w, n_cb_h, 0)[l0 as usize];
+            let mv_l1 = l1
+                .map(|idx| baseline_amvp(side_info, None, x0, y0, n_cb_w, n_cb_h, 1)[idx as usize]);
             Ok(CuMotion::Translational((
                 Some((mv_l0, 0)),
                 mv_l1.map(|mv| (mv, 0)),
@@ -5552,6 +5551,7 @@ fn decode_admvp_nonskip_inter_cu(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_inter_coding_unit(
+    temporal: [Option<&SideInfoGrid>; 2],
     eng: &mut CabacEngine,
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
@@ -5657,35 +5657,14 @@ fn decode_inter_coding_unit(
             mvp_idx_l1 = eng.decode_tr_regular(3, 0, mvp_t, |b| mvp_off + (b as usize).min(2))?;
             stats.mvp_idx_bins += 1;
         }
-        // Round-10 §8.5.2.4 spatial-neighbour AMVP. The mvpList[] is
-        // built from the per-4×4 SideInfoGrid at left, above and
-        // above-right CU positions; mvpList[3] is the temporal/zero
-        // slot. Round-9 §8.5.2.4.4 HMVP fallback still fires for any
-        // spatial slot that resolves to the spec's (1, 1) substitution.
-        // cu_skip uses ref_idx = 0 implicitly.
-        let mv_l0 = baseline_amvp_select_with_grid_and_hmvp(
-            mvp_idx_l0,
-            side_info,
-            hmvp,
-            x0 as i32,
-            y0 as i32,
-            n_cb_w as i32,
-            n_cb_h as i32,
-            0,
-            0,
-        );
+        // §8.5.2.4.3 skip uses the same candidate list as explicit motion.
+        let mv_l0 =
+            baseline_amvp(side_info, temporal[0], x0, y0, n_cb_w, n_cb_h, 0)[mvp_idx_l0 as usize];
         let mv_l1 = if inputs.slice_is_b {
-            Some(baseline_amvp_select_with_grid_and_hmvp(
-                mvp_idx_l1,
-                side_info,
-                hmvp,
-                x0 as i32,
-                y0 as i32,
-                n_cb_w as i32,
-                n_cb_h as i32,
-                0,
-                1,
-            ))
+            Some(
+                baseline_amvp(side_info, temporal[1], x0, y0, n_cb_w, n_cb_h, 1)
+                    [mvp_idx_l1 as usize],
+            )
         } else {
             None
         };
@@ -5951,17 +5930,8 @@ fn decode_inter_coding_unit(
                 &mut stats.abs_mvd_egk_bins,
                 &mut stats.mvd_sign_flag_bins,
             )?;
-            let mvp = baseline_amvp_select_with_grid_and_hmvp(
-                mvp_idx,
-                side_info,
-                hmvp,
-                x0 as i32,
-                y0 as i32,
-                n_cb_w as i32,
-                n_cb_h as i32,
-                ref_idx_l0 as i8,
-                0,
-            );
+            let mvp =
+                baseline_amvp(side_info, temporal[0], x0, y0, n_cb_w, n_cb_h, 0)[mvp_idx as usize];
             mvl0 = mvp.wrapping_add(&MotionVector::quarter_pel(mvd_x, mvd_y));
         }
         if use_l1 {
@@ -5989,17 +5959,8 @@ fn decode_inter_coding_unit(
                 &mut stats.abs_mvd_egk_bins,
                 &mut stats.mvd_sign_flag_bins,
             )?;
-            let mvp = baseline_amvp_select_with_grid_and_hmvp(
-                mvp_idx,
-                side_info,
-                hmvp,
-                x0 as i32,
-                y0 as i32,
-                n_cb_w as i32,
-                n_cb_h as i32,
-                ref_idx_l1 as i8,
-                1,
-            );
+            let mvp =
+                baseline_amvp(side_info, temporal[1], x0, y0, n_cb_w, n_cb_h, 1)[mvp_idx as usize];
             mvl1 = mvp.wrapping_add(&MotionVector::quarter_pel(mvd_x, mvd_y));
         }
         (
@@ -6609,8 +6570,7 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
     }
     // §8.5.2.7 HMVP update: append the just-decoded inter CU's motion
     // data to the history list. Empty (no valid refs) entries are dropped
-    // by `update()`. The list itself is consulted by §8.5.2.4.4 when an
-    // upcoming CU's AMVP neighbour candidates are all unavailable.
+    // by `update()`. Only advanced prediction consults the history list.
     let cand = crate::hmvp::HmvpCandidate {
         mv_l0: pred_l0.map(|(m, _)| m).unwrap_or_default(),
         mv_l1: pred_l1.map(|(m, _)| m).unwrap_or_default(),
@@ -7324,144 +7284,45 @@ fn apply_affine_inter_prediction(
     Ok(())
 }
 
-/// Build the four-entry §8.5.2.4.3 AMVP list and pick the
-/// `mvp_idx`-indexed slot, with the round-9 §8.5.2.4.4 HMVP fallback:
-/// when the chosen slot lands on the spec's "(1, 1) substitution"
-/// (i.e. all spatial neighbours unavailable) and the HMVP candidate
-/// list holds at least one valid candidate, derive the MV from
-/// `hmvp.derive_default_mv(cur_ref_idx, list_x)` instead.
-///
-/// Round-9 still routed the spatial-neighbour lookup through the
-/// "all-None" path because the per-4×4 MV grid built into
-/// [`SideInfoGrid`] was consulted by the deblocking pass only — the
-/// inter pipeline didn't yet probe it for AMVP. Round-10's
-/// [`baseline_amvp_select_with_grid_and_hmvp`] wires the grid in.
-/// This helper is kept for direct unit tests of the (1, 1) → HMVP
-/// fallback path in isolation.
-#[cfg(test)]
-fn baseline_amvp_select_with_hmvp(
-    mvp_idx: u32,
-    hmvp: &crate::hmvp::HmvpCandList,
-    cur_ref_idx_lx: i8,
-    list_x: u8,
-) -> MotionVector {
-    let list = build_amvp_list_baseline(0, 0, 0, 0, |_, _| None, MotionVector::default());
-    let chosen = list[mvp_idx.min(3) as usize].0;
-    let unavailable = MotionVector::quarter_pel(1, 1);
-    if chosen == unavailable
-        && !hmvp.is_empty()
-        && let Some((mv, _)) = hmvp.derive_default_mv(cur_ref_idx_lx, list_x)
-    {
-        return mv;
-    }
-    chosen
-}
-
-/// Probe the side-info grid at luma coordinates `(x, y)` for an inter
-/// neighbour with a matching `ref_idx` on `list_x`. Returns the
-/// neighbour's MV when the cell exists in-picture, was coded as inter,
-/// and `ref_idx_l*` matches `cur_ref_idx_lx`. Per §8.5.2.4.3 the
-/// strict ref-idx-match gate means a neighbour with a different
-/// reference is treated as unavailable.
-fn spatial_neighbour_mv(
-    side_info: &SideInfoGrid,
-    x: i32,
-    y: i32,
-    cur_ref_idx_lx: i8,
-    list_x: u8,
-) -> Option<MotionVector> {
-    if x < 0 || y < 0 {
-        return None;
-    }
-    // §6.4.3 first bullet: a neighbour in a different tile is
-    // unavailable as an MV candidate.
-    if side_info.neighbour_in_other_tile(x as i64, y as i64) {
-        return None;
-    }
-    let x_cell = (x as u32) >> 2;
-    let y_cell = (y as u32) >> 2;
-    if (x_cell as usize) >= side_info.w_cells || (y_cell as usize) >= side_info.h_cells {
-        return None;
-    }
-    let info = side_info.at(x_cell as usize, y_cell as usize);
-    if info.pred_mode != CuPredMode::Inter {
-        return None;
-    }
-    let (ref_idx, mv_x, mv_y) = if list_x == 0 {
-        (info.ref_idx_l0, info.mv_l0_x, info.mv_l0_y)
-    } else {
-        (info.ref_idx_l1, info.mv_l1_x, info.mv_l1_y)
-    };
-    if ref_idx < 0 || ref_idx != cur_ref_idx_lx {
-        return None;
-    }
-    Some(MotionVector::quarter_pel(mv_x, mv_y))
-}
-
-/// Round-10 §8.5.2.4 spatial-neighbour AMVP. Builds the per-CU
-/// `mvpList[]` by probing the [`SideInfoGrid`] at the spec's left,
-/// above and above-right positions:
-///
-/// * `mvpList[0]` ← MV at `(xCb − 1, yCb + nCbH − 1)` (left column,
-///   bottom-most cell of the CU).
-/// * `mvpList[1]` ← MV at `(xCb + nCbW − 1, yCb − 1)` (above row,
-///   right-most cell of the CU).
-/// * `mvpList[2]` ← MV at `(xCb + nCbW, yCb − 1)` (above-right corner).
-/// * `mvpList[3]` ← temporal slot (round-10 still uses zero MV — the
-///   §8.5.2.5 collocated-picture path is parked for a follow-up round
-///   that wires the temporal-merge candidate through).
-///
-/// Each spatial probe is gated on `(pred_mode == Inter && ref_idx_l* ==
-/// cur_ref_idx_lx)` per §8.5.2.4.3 — an in-picture neighbour with a
-/// different reference is unavailable. When any spatial slot would
-/// land on the spec's `(1, 1)` "all-neighbours-unavailable"
-/// substitution AND the round-8 [`HmvpCandList`] holds a valid
-/// candidate, [`HmvpCandList::derive_default_mv`] is consulted
-/// (§8.5.2.4.4) to fill the slot. The temporal slot keeps its zero
-/// MV regardless (HMVP only substitutes for the `(1, 1)` slots).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn baseline_amvp_select_with_grid_and_hmvp(
-    mvp_idx: u32,
-    side_info: &SideInfoGrid,
-    hmvp: &crate::hmvp::HmvpCandList,
-    x_cb: i32,
-    y_cb: i32,
-    n_cb_w: i32,
-    n_cb_h: i32,
-    cur_ref_idx_lx: i8,
-    list_x: u8,
-) -> MotionVector {
-    let unavailable = MotionVector::quarter_pel(1, 1);
-    let nb_left = spatial_neighbour_mv(
-        side_info,
-        x_cb - 1,
-        y_cb + n_cb_h - 1,
-        cur_ref_idx_lx,
-        list_x,
-    );
-    let nb_above = spatial_neighbour_mv(
-        side_info,
-        x_cb + n_cb_w - 1,
-        y_cb - 1,
-        cur_ref_idx_lx,
-        list_x,
-    );
-    let nb_above_right =
-        spatial_neighbour_mv(side_info, x_cb + n_cb_w, y_cb - 1, cur_ref_idx_lx, list_x);
-    let list = [
-        nb_left.unwrap_or(unavailable),
-        nb_above.unwrap_or(unavailable),
-        nb_above_right.unwrap_or(unavailable),
-        MotionVector::default(), // temporal/zero
-    ];
-    let chosen = list[mvp_idx.min(3) as usize];
-    if chosen == unavailable
-        && !hmvp.is_empty()
-        && let Some((mv, _)) = hmvp.derive_default_mv(cur_ref_idx_lx, list_x)
-    {
-        return mv;
-    }
-    chosen
+/// §8.5.2.4.3 builds a separate list for each prediction direction.
+/// Spatial candidates use the two probes next to the top-left corner
+/// and the one above-right. The history list belongs to advanced MVP.
+pub(crate) fn baseline_amvp(
+    grid: &SideInfoGrid,
+    temporal: Option<&SideInfoGrid>,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    list: usize,
+) -> [MotionVector; 4] {
+    let mv_temp = temporal.map_or_else(MotionVector::default, |field| {
+        let c = field.at((x / 4) as usize, (y / 4) as usize);
+        // Both lists take L0 motion from their respective first reference.
+        MotionVector::quarter_pel(c.mv_l0_x, c.mv_l0_y)
+    });
+    build_amvp_list_baseline(
+        x as i32,
+        y as i32,
+        w as i32,
+        h as i32,
+        |nx, ny| {
+            if nx < 0 || ny < 0 || grid.neighbour_in_other_tile(nx as i64, ny as i64) {
+                return None;
+            }
+            let c = grid.at(nx as usize / 4, ny as usize / 4);
+            if c.pred_mode != CuPredMode::Inter {
+                return None;
+            }
+            Some(if list == 0 {
+                MotionVector::quarter_pel(c.mv_l0_x, c.mv_l0_y)
+            } else {
+                MotionVector::quarter_pel(c.mv_l1_x, c.mv_l1_y)
+            })
+        },
+        mv_temp,
+    )
+    .map(|candidate| candidate.0)
 }
 
 /// §8.5.2.3 — read the per-position [`crate::merge::NeighbourMv`] motion
@@ -11378,149 +11239,114 @@ mod tests {
         );
     }
 
-    /// **Round-9 HMVP-as-AMVP fallback.** When the §8.5.2.4.3 spatial
-    /// neighbour list returns the spec's `(1, 1)` substitution AND the
-    /// HMVP candidate list holds a valid entry, `derive_default_mv()`
-    /// drives the predictor instead of the substitution. A 16×16 P
-    /// slice with a single CU produces an HMVP entry; a hypothetical
-    /// follow-up CU with `mvp_idx = 0` (left neighbour) would pull the
-    /// HMVP entry — but that CU never fires in this fixture because
-    /// the slice is single-CU. This test exercises the helper directly.
     #[test]
-    fn round9_hmvp_fallback_overrides_unavailable_neighbour() {
-        let mut hmvp = crate::hmvp::HmvpCandList::new();
-        hmvp.update(crate::hmvp::HmvpCandidate {
-            mv_l0: MotionVector::quarter_pel(40, -20),
-            mv_l1: MotionVector::default(),
-            ref_idx_l0: 0,
-            ref_idx_l1: -1,
-        });
-        // mvp_idx = 0 → spatial slot 0 (left neighbour) → unavailable
-        // → (1, 1). With non-empty HMVP, fallback triggers.
-        let mv = baseline_amvp_select_with_hmvp(0, &hmvp, 0, 0);
-        assert_eq!(mv, MotionVector::quarter_pel(40, -20));
-        // mvp_idx = 3 → temporal slot → (0, 0). Not (1, 1) substitution
-        // → no HMVP fallback (the temporal slot is "valid").
-        let mv = baseline_amvp_select_with_hmvp(3, &hmvp, 0, 0);
-        assert_eq!(mv, MotionVector::default());
-    }
-
-    /// HMVP fallback no-ops when the list is empty (the §8.5.2.4.3
-    /// substitution `(1, 1)` is the final answer).
-    #[test]
-    fn round9_hmvp_fallback_noop_on_empty_list() {
-        let hmvp = crate::hmvp::HmvpCandList::new();
-        let mv = baseline_amvp_select_with_hmvp(0, &hmvp, 0, 0);
-        assert_eq!(mv, MotionVector::quarter_pel(1, 1));
-    }
-
-    /// **Round-10 spatial-neighbour AMVP.** Stamp an inter neighbour
-    /// into the side-info grid at the left position, then verify
-    /// `baseline_amvp_select_with_grid_and_hmvp` pulls its MV at
-    /// `mvp_idx = 0` instead of falling back to (1, 1).
-    #[test]
-    fn round10_spatial_neighbour_left_drives_amvp_slot_0() {
+    fn baseline_amvp_uses_top_left_probes_and_the_requested_list() {
         let mut grid = SideInfoGrid::new(64, 64);
-        // CU at (16, 16), 16×16. Left position = (15, 31). Stamp a
-        // 4×4 inter cell there with MV = (24, -12), refIdx = 0.
+        // Split neighbours with distinct motion at their two ends.
+        for (x, y, v) in [
+            (12, 16, 2),
+            (12, 28, 3),
+            (16, 12, 4),
+            (28, 12, 5),
+            (32, 12, 6),
+        ] {
+            grid.stamp_block(
+                x,
+                y,
+                4,
+                4,
+                CuSideInfo {
+                    pred_mode: CuPredMode::Inter,
+                    mv_l0_x: v,
+                    mv_l1_x: -v,
+                    ref_idx_l0: 2,
+                    ref_idx_l1: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            baseline_amvp(&grid, None, 16, 16, 16, 16, 0).map(|mv| mv.x),
+            [2, 4, 6, 0]
+        );
+        assert_eq!(
+            baseline_amvp(&grid, None, 16, 16, 16, 16, 1).map(|mv| mv.x),
+            [-2, -4, -6, 0]
+        );
+    }
+
+    #[test]
+    fn baseline_amvp_does_not_cross_tile_edges() {
+        let mut grid = SideInfoGrid::new(32, 16);
         grid.stamp_block(
-            12,
-            28,
-            4,
-            4,
+            0,
+            0,
+            16,
+            16,
             CuSideInfo {
                 pred_mode: CuPredMode::Inter,
-                cbf_luma: 0,
-                mv_l0_x: 24,
-                mv_l0_y: -12,
-                mv_l1_x: 0,
-                mv_l1_y: 0,
                 ref_idx_l0: 0,
-                ref_idx_l1: -1,
+                mv_l0_x: 12,
                 ..Default::default()
             },
         );
-        let hmvp = crate::hmvp::HmvpCandList::new();
-        // mvp_idx = 0 → left slot. Spatial probe at (15, 31) → cell
-        // (3, 7) → matches stamped block.
-        let mv = baseline_amvp_select_with_grid_and_hmvp(0, &grid, &hmvp, 16, 16, 16, 16, 0, 0);
-        assert_eq!(mv, MotionVector::quarter_pel(24, -12));
-        // mvp_idx = 1 → above slot at (xCb + nCbW − 1, yCb − 1) = (31, 15)
-        // → cell (7, 3) → never stamped → unavailable. With empty HMVP
-        // the result is the (1, 1) substitution.
-        let mv = baseline_amvp_select_with_grid_and_hmvp(1, &grid, &hmvp, 16, 16, 16, 16, 0, 0);
-        assert_eq!(mv, MotionVector::quarter_pel(1, 1));
+        assert_eq!(baseline_amvp(&grid, None, 16, 0, 16, 16, 0)[0].x, 12);
+        grid.cur_tile = Some(crate::tiles::TileRect {
+            x0: 16,
+            y0: 0,
+            x1: 32,
+            y1: 16,
+        });
+        assert_eq!(
+            baseline_amvp(&grid, None, 16, 0, 16, 16, 0)[0],
+            MotionVector::quarter_pel(1, 1)
+        );
     }
 
-    /// **Round-10 spatial AMVP ref-idx mismatch is treated as
-    /// unavailable.** A neighbour with the wrong refIdx must not
-    /// satisfy the §8.5.2.4.3 strict-match gate.
     #[test]
-    fn round10_spatial_neighbour_ref_idx_mismatch_is_unavailable() {
-        let mut grid = SideInfoGrid::new(64, 64);
+    fn baseline_amvp_keeps_zero_motion_on_an_unused_list() {
+        let mut grid = SideInfoGrid::new(16, 8);
         grid.stamp_block(
-            12,
-            28,
-            4,
-            4,
+            0,
+            0,
+            8,
+            8,
             CuSideInfo {
                 pred_mode: CuPredMode::Inter,
-                cbf_luma: 0,
-                mv_l0_x: 24,
-                mv_l0_y: -12,
-                mv_l1_x: 0,
-                mv_l1_y: 0,
-                ref_idx_l0: 2, // mismatched against current cur_ref_idx=0
-                ref_idx_l1: -1,
+                ref_idx_l1: 0,
+                mv_l1_x: -12,
                 ..Default::default()
             },
         );
-        let hmvp = crate::hmvp::HmvpCandList::new();
-        let mv = baseline_amvp_select_with_grid_and_hmvp(0, &grid, &hmvp, 16, 16, 16, 16, 0, 0);
-        assert_eq!(mv, MotionVector::quarter_pel(1, 1));
+        let mvs = baseline_amvp(&grid, None, 8, 0, 8, 8, 0);
+        assert_eq!(mvs[0], MotionVector::default());
+        assert_eq!(mvs[1], MotionVector::quarter_pel(1, 1));
     }
 
-    /// **Round-10 spatial AMVP HMVP fallback.** Empty grid + non-empty
-    /// HMVP should still deliver the HMVP entry on a (1, 1) slot.
     #[test]
-    fn round10_spatial_amvp_falls_through_to_hmvp() {
+    fn baseline_temporal_slot_reads_l0_for_both_lists() {
         let grid = SideInfoGrid::new(64, 64);
-        let mut hmvp = crate::hmvp::HmvpCandList::new();
-        hmvp.update(crate::hmvp::HmvpCandidate {
-            mv_l0: MotionVector::quarter_pel(8, 8),
-            mv_l1: MotionVector::default(),
-            ref_idx_l0: 0,
-            ref_idx_l1: -1,
-        });
-        let mv = baseline_amvp_select_with_grid_and_hmvp(0, &grid, &hmvp, 16, 16, 16, 16, 0, 0);
-        assert_eq!(mv, MotionVector::quarter_pel(8, 8));
-    }
-
-    /// Above-right corner probe at (xCb + nCbW, yCb − 1).
-    #[test]
-    fn round10_spatial_neighbour_above_right_drives_slot_2() {
-        let mut grid = SideInfoGrid::new(64, 64);
-        // CU at (16, 16), 16×16. Above-right position = (32, 15) → cell (8, 3).
-        grid.stamp_block(
-            32,
-            12,
+        let mut field = SideInfoGrid::new(64, 64);
+        field.stamp_block(
+            8,
+            4,
             4,
             4,
             CuSideInfo {
                 pred_mode: CuPredMode::Inter,
-                cbf_luma: 0,
-                mv_l0_x: -16,
-                mv_l0_y: 4,
-                mv_l1_x: 0,
-                mv_l1_y: 0,
+                mv_l0_x: -20,
+                mv_l0_y: 12,
+                mv_l1_x: 7,
                 ref_idx_l0: 0,
-                ref_idx_l1: -1,
+                ref_idx_l1: 0,
                 ..Default::default()
             },
         );
-        let hmvp = crate::hmvp::HmvpCandList::new();
-        let mv = baseline_amvp_select_with_grid_and_hmvp(2, &grid, &hmvp, 16, 16, 16, 16, 0, 0);
-        assert_eq!(mv, MotionVector::quarter_pel(-16, 4));
+        for list in [0, 1] {
+            let mvs = baseline_amvp(&grid, Some(&field), 8, 4, 8, 8, list);
+            assert_eq!(&mvs[..3], &[MotionVector::quarter_pel(1, 1); 3]);
+            assert_eq!(mvs[3], MotionVector::quarter_pel(-20, 12));
+        }
     }
 
     /// **Round-9 multi-reference DPB.** A P slice with

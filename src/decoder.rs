@@ -16,6 +16,11 @@
 //! If those checks fail it retries the published layout. No flag
 //! distinguishes the two, so a header valid under both interpretations
 //! can select the wrong reference or shift the start of slice data.
+//!
+//! Some implicit lists in the same corpus use the SPS reference budget
+//! despite a PPS default of one. The decoder tries the PPS count first,
+//! then retries with the available references if the slice failed and
+//! no override was signalled. An ambiguous slice keeps the PPS count.
 
 use std::collections::VecDeque;
 
@@ -1055,6 +1060,10 @@ impl EvcDecoder {
             });
         // §8.3.2.2 reduces NumRefIdxActive when fewer references are
         // available. Use the same counts for CABAC and motion prediction.
+        let temporal = [&pocs_l0, &pocs_l1].map(|list| {
+            let entry = self.dpb_find(*list.first()?)?;
+            entry.side_info.as_ref()
+        });
         let decode_with = |n0: usize, n1: usize| {
             let inputs = InterDecodeInputs {
                 walk,
@@ -1085,12 +1094,13 @@ impl EvcDecoder {
                 },
                 col_pic,
             };
-            crate::slice_data::decode_baseline_inter_slice_tiled(
+            crate::slice_data::decode_inter_slice_with_grids(
                 slice_data_bytes,
                 inputs,
                 &plumbing.order,
                 &subset_ranges,
                 &plumbing.layout,
+                temporal,
             )
         };
         let n0 = n_active_l0.min(pocs_l0.len());

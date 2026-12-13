@@ -271,7 +271,7 @@ impl SideInfoGrid {
 
 /// `sT[QP][bS]` table (Table 33). Returns 0 for unfiltered cases.
 fn s_t(qp: i32, bs: u32) -> i32 {
-    if bs > 3 {
+    if bs >= 3 {
         return 0;
     }
     if qp <= 17 {
@@ -324,13 +324,13 @@ fn s_t(qp: i32, bs: u32) -> i32 {
         47..=51 => 10,
         _ => 10,
     };
+    // §8.8.2.3 computes zero-based strengths. Table 33 numbers
+    // its three active columns from one. Equal inter motion without
+    // residuals (bS = 3) leaves the boundary unfiltered.
     match bs {
-        // §8.8.2.3 assigns intra boundaries bS = 0. The printed
-        // Table 33 has no column for 0. The ISO 23094-4 Baseline
-        // pictures use the strongest column on these boundaries.
-        0 | 1 => c1,
-        2 => c2,
-        3 => c3,
+        0 => c1,
+        1 => c2,
+        2 => c3,
         _ => 0,
     }
 }
@@ -1273,16 +1273,33 @@ mod tests {
     /// Table 33 spot-checks against the printed spec values.
     #[test]
     fn s_t_table_spot_checks() {
-        assert_eq!(s_t(17, 1), 0);
-        assert_eq!(s_t(18, 1), 1);
-        assert_eq!(s_t(26, 1), 1);
-        assert_eq!(s_t(27, 1), 2);
-        assert_eq!(s_t(45, 1), 10);
-        assert_eq!(s_t(45, 2), 9);
-        assert_eq!(s_t(45, 3), 8);
-        assert_eq!(s_t(51, 1), 12);
-        assert_eq!(s_t(51, 3), 10);
-        assert_eq!(s_t(40, 0), 6); // intra edge
+        assert_eq!(s_t(17, 0), 0);
+        assert_eq!(s_t(18, 0), 1);
+        assert_eq!(s_t(26, 0), 1);
+        assert_eq!(s_t(27, 0), 2);
+        assert_eq!(s_t(45, 0), 10);
+        assert_eq!(s_t(45, 1), 9);
+        assert_eq!(s_t(45, 2), 8);
+        assert_eq!(s_t(51, 0), 12);
+        assert_eq!(s_t(51, 2), 10);
+        assert_eq!(s_t(40, 0), 6);
+    }
+
+    #[test]
+    fn inter_edge_strength_uses_residual_then_motion() {
+        let p = CuSideInfo {
+            pred_mode: CuPredMode::Inter,
+            ref_idx_l0: 0,
+            ..Default::default()
+        };
+        let mut q = p;
+        assert_eq!(edge_threshold(p, q, 45), 0);
+        q.mv_l0_x = 4;
+        assert_eq!(edge_threshold(p, q, 45), 8);
+        q.cbf_luma = 1;
+        assert_eq!(edge_threshold(p, q, 45), 9);
+        q.pred_mode = CuPredMode::Intra;
+        assert_eq!(edge_threshold(p, q, 45), 10);
     }
 
     /// Round 416 — §8.8.2.1 tile-boundary edge exemption: with

@@ -212,7 +212,9 @@ const CHROMA_FILTER_TABLE27: [[i32; 4]; 32] = [
     [0, 0, 0, 0],     // 17
     [0, 0, 0, 0],     // 18
     [0, 0, 0, 0],     // 19
-    [-4, 28, 46, -6], // 20
+    // The printed phase 20 copies Table 26. Baseline streams in
+    // ISO/IEC 23094-4 (BP_SET, DQP) use the mirror of phase 12.
+    [-6, 30, 46, -6], // 20
     [0, 0, 0, 0],     // 21
     [0, 0, 0, 0],     // 22
     [0, 0, 0, 0],     // 23
@@ -823,17 +825,17 @@ pub struct AmvpCandidate(pub MotionVector);
 
 /// Build the four-entry AMVP `mvpList` for a CU at `(x_cb, y_cb)` of
 /// size `n_cb_w × n_cb_h`. Spatial neighbours come from a caller-
-/// supplied lookup `mv_at(xN, yN) → Option<MotionVector>` that returns
-/// `Some` iff the neighbour is in-picture and was coded as inter with
-/// the same reference index. `temporal_zero` parametrises `mvpList[3]`;
-/// round-4 simplifies it to `MotionVector::default()` (zero MV).
+/// supplied lookup `mv_at(xN, yN) → Option<MotionVector>`. A spatial
+/// candidate uses that neighbour's motion for the requested list even
+/// when its reference index differs. The last slot is the L0 motion at
+/// the same location in the first reference of the requested list.
 pub fn build_amvp_list_baseline<F>(
     x_cb: i32,
     y_cb: i32,
     n_cb_w: i32,
     _n_cb_h: i32,
     mut mv_at: F,
-    temporal_zero: MotionVector,
+    temporal: MotionVector,
 ) -> [AmvpCandidate; 4]
 where
     F: FnMut(i32, i32) -> Option<MotionVector>,
@@ -846,7 +848,7 @@ where
         AmvpCandidate(nb0),
         AmvpCandidate(nb1),
         AmvpCandidate(nb2),
-        AmvpCandidate(temporal_zero),
+        AmvpCandidate(temporal),
     ]
 }
 
@@ -1845,6 +1847,15 @@ mod tests {
         assert_eq!(s, 64);
         let s: i32 = LUMA_FILTER_TABLE25[12].iter().sum();
         assert_eq!(s, 64);
+    }
+
+    #[test]
+    fn baseline_chroma_phases_are_mirrored() {
+        for p in [4, 8, 12, 16] {
+            let mut reversed = CHROMA_FILTER_TABLE27[p];
+            reversed.reverse();
+            assert_eq!(CHROMA_FILTER_TABLE27[32 - p], reversed);
+        }
     }
 
     /// All Baseline chroma filters sum to 64.

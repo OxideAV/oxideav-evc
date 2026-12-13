@@ -9,9 +9,8 @@
 //! * **skip** — `cu_skip_flag = 1` + `mvp_idx_l0` (TR cMax 3; on a B
 //!   slice also `mvp_idx_l1`): the MVs come straight from the §8.5.2.4
 //!   AMVP candidate lists (the same
-//!   `crate::slice_data::baseline_amvp_select_with_grid_and_hmvp`
-//!   the decoder runs, over the encoder's decode-order side-info grid
-//!   + §8.5.2.7 HMVP list) at `refIdx = 0` (§8.5.2.2 eqs. 445/448), a
+//!   `crate::slice_data::baseline_amvp` as the decoder, using the
+//!   current and first-reference motion fields) at `refIdx = 0`, a
 //!   B skip being the eq. 988 bi-average, no MVD, **no residual
 //!   syntax** (§7.3.8.4: the `cbf_all` block lives in the non-skip
 //!   branch);
@@ -41,8 +40,7 @@
 //! The coding tree is the same bottom-up quad `split_unit()` RD of the
 //! IDR encoder. The decide pass runs in decode order, committing the
 //! chosen reconstruction *and* the decoder-visible state (side-info
-//! stamps for both lists, `cu_skip` cell marks, HMVP updates — reset
-//! at each CTU row per §7.3.8.2) so every AMVP list the encoder
+//! stamps for both lists and `cu_skip` cell marks) so every AMVP list the encoder
 //! consults is exactly the list the decoder will build. The emit pass
 //! replays the decided tree bin for bin (initType 1 contexts; under
 //! `sps_cm_init_flag == 1` the §9.3.4.2.4 neighbour ctxIncs are
@@ -68,7 +66,6 @@ use crate::deblock::{CuPredMode, CuSideInfo, SideInfoGrid};
 use crate::dequant::scale_and_inverse_transform_ats;
 use crate::eipd_mode::{ModeSelector, derive_chroma_mode};
 use crate::eipd_syntax::EipdCtx;
-use crate::hmvp::{HmvpCandList, HmvpCandidate};
 use crate::inter::{
     MotionVector, RefPictureView, average_bipred, derive_chroma_mv, interpolate_chroma_block,
     interpolate_luma_block,
@@ -78,8 +75,8 @@ use crate::picture::{YuvPicture, intra_reconstruct_cb_eipd_in_tile, intra_recons
 use crate::quant_enc::TransformSpec;
 use crate::rdoq::RdoqInputs;
 use crate::slice_data::{
-    ColPicInputs, InterPocs, SliceWalkInputs, baseline_amvp_select_with_grid_and_hmvp,
-    ctx_inc_neighbour_cells, derive_direct_mode_mvs, mark_cu_skip_cells,
+    ColPicInputs, InterPocs, SliceWalkInputs, baseline_amvp, ctx_inc_neighbour_cells,
+    derive_direct_mode_mvs, mark_cu_skip_cells,
 };
 use crate::slice_enc::{
     IntraQuantCtx, LumaChoice, MODES, RegionSave, emit_intra_pred_mode, emit_residual,
@@ -293,7 +290,7 @@ struct PCtx<'a> {
     /// Decode-order state the AMVP/ctxInc probes read — evolves exactly
     /// like the decoder's.
     side_info: SideInfoGrid,
-    hmvp: HmvpCandList,
+    temporal: [Option<&'a SideInfoGrid>; 2],
     /// Minimal walk inputs for the shared §9.3.4.2.4 probe helper.
     walk: SliceWalkInputs,
     /// The entropy shape the emit pass runs under.
@@ -317,11 +314,10 @@ struct PCtx<'a> {
 }
 
 /// The decode-order state a tree trial rewinds: the block's recon,
-/// the side-info grid, the HMVP list and the rate model.
+/// the side-info grid and the rate model.
 struct InterSnap {
     pixels: RegionSave,
     grid: SideInfoGrid,
-    hmvp: HmvpCandList,
     model: BitCostModel,
     chain: QpChain,
 }
@@ -346,7 +342,6 @@ impl TreeCoder for PCtx<'_> {
         InterSnap {
             pixels: save_region(&self.recon, x0, y0, lw, lh),
             grid: self.side_info.clone(),
-            hmvp: self.hmvp.clone(),
             model: model.clone(),
             chain: self.chain,
         }
@@ -362,7 +357,6 @@ impl TreeCoder for PCtx<'_> {
     ) {
         restore_region(&mut self.recon, &snap.pixels, x0, y0, lw, lh);
         self.side_info = snap.grid.clone();
-        self.hmvp = snap.hmvp.clone();
         *model = snap.model.clone();
         self.chain = snap.chain;
     }
@@ -465,10 +459,21 @@ pub fn encode_p_slice_data(
 
 /// Encode one Baseline P or B picture's `slice_data()` payload against
 /// the given reference lists (each entry exactly as the decoder holds it
-/// in the DPB — post-§8.8.2 when deblocking is on).
+/// in the DPB — post-§8.8.2 when deblocking is on). This standalone
+/// entry point uses zero for the Baseline temporal predictor. The
+/// registry encoder supplies the retained reference motion fields.
 pub fn encode_inter_slice_data(
     src: &YuvPicture,
     inputs: InterEncInputs<'_>,
+) -> Result<InterEncOutput> {
+    encode_inter_slice_with_grids(src, inputs, [None; 2])
+}
+
+/// The registry encoder retains both RefPicListX[0] motion fields.
+pub(crate) fn encode_inter_slice_with_grids(
+    src: &YuvPicture,
+    inputs: InterEncInputs<'_>,
+    temporal: [Option<&SideInfoGrid>; 2],
 ) -> Result<InterEncOutput> {
     if src.chroma_format_idc != 1 {
         return Err(Error::unsupported(
@@ -547,7 +552,7 @@ pub fn encode_inter_slice_data(
         pic_w: src.width,
         pic_h: src.height,
         side_info: SideInfoGrid::new(src.width, src.height),
-        hmvp: HmvpCandList::new(),
+        temporal,
         walk: SliceWalkInputs {
             pic_width: src.width,
             pic_height: src.height,
@@ -572,17 +577,12 @@ pub fn encode_inter_slice_data(
         model.init_main_profile(InitType::Pb, slice_qp);
     }
 
-    // Decide pass — decode order, committing recon + grid + HMVP.
+    // Decide pass — decode order, committing recon and grid.
     let ctus_x = src.width.div_ceil(1 << CTB_LOG2);
     let ctus_y = src.height.div_ceil(1 << CTB_LOG2);
     let mut roots = Vec::with_capacity((ctus_x * ctus_y) as usize);
     for cy in 0..ctus_y {
         for cx in 0..ctus_x {
-            // §7.3.8.2 lines 2624-2625: NumHmvpCand resets at the
-            // leftmost CTB of every CTU row.
-            if cx == 0 {
-                ctx.hmvp.reset();
-            }
             let (node, _cost) = tree_enc::search_split_unit(
                 &mut ctx,
                 &mut model,
@@ -1282,30 +1282,24 @@ fn store_recon(
     recon.store_block(x0, y0, w, h, c_idx, &combined);
 }
 
-/// The four §8.5.2.4 AMVP candidates for this block over the current
-/// decode-order state, for `(list, ref_idx)`.
+/// §8.5.2.4.3 selects a motion field by list, independent of ref_idx.
 fn amvp_candidates(
     ctx: &PCtx<'_>,
     list: usize,
-    ref_idx: u32,
     x0: u32,
     y0: u32,
     w: usize,
     h: usize,
 ) -> [MotionVector; 4] {
-    core::array::from_fn(|k| {
-        baseline_amvp_select_with_grid_and_hmvp(
-            k as u32,
-            &ctx.side_info,
-            &ctx.hmvp,
-            x0 as i32,
-            y0 as i32,
-            w as i32,
-            h as i32,
-            ref_idx as i8,
-            list as u8,
-        )
-    })
+    baseline_amvp(
+        &ctx.side_info,
+        ctx.temporal[list],
+        x0,
+        y0,
+        w as u32,
+        h as u32,
+        list,
+    )
 }
 
 /// Motion of a committed inter leaf per list: `(ref_idx, mv)`.
@@ -1341,7 +1335,7 @@ fn inter_side_info(
 }
 
 /// Commit an inter (skip / direct / explicit) leaf into the
-/// decode-order state: recon, side-info stamp, HMVP update, and the
+/// decode-order state: recon, side-info stamp, and the
 /// skip cell marks — the exact order of the decoder's shared tail.
 #[allow(clippy::too_many_arguments)]
 fn commit_inter(
@@ -1365,12 +1359,6 @@ fn commit_inter(
         h as u32,
         inter_side_info(x0, y0, log2_w, log2_h, l0, l1, cbf_y, ctx.qp),
     );
-    ctx.hmvp.update(HmvpCandidate {
-        mv_l0: l0.map(|(_, m)| m).unwrap_or_default(),
-        mv_l1: l1.map(|(_, m)| m).unwrap_or_default(),
-        ref_idx_l0: l0.map(|(r, _)| r as i8).unwrap_or(-1),
-        ref_idx_l1: l1.map(|(r, _)| r as i8).unwrap_or(-1),
-    });
     store_recon(&mut ctx.recon, x0, y0, w, h, 0, &pred.0, &res.0);
     store_recon(
         &mut ctx.recon,
@@ -1414,8 +1402,8 @@ fn uni_per_ref(
 ) -> Result<Vec<(ListPred, f64)>> {
     let n_refs = ctx.n_refs(list);
     let mut out = Vec::with_capacity(n_refs as usize);
+    let cands = amvp_candidates(ctx, list, x0, y0, w, h);
     for r in 0..n_refs {
-        let cands = amvp_candidates(ctx, list, r, x0, y0, w, h);
         let rv = ctx.ref_view(list, r);
         let mv = motion_search(rv, ctx.bit_depth, x0, y0, w, h, src.0, &cands)?;
         let lp = fit_mvp(&cands, r, mv);
@@ -1600,9 +1588,9 @@ fn decide_leaf_at(
     // ---- skip ladder: mvp slots at refIdx 0 (eqs. 445/448), whole-CU
     // prediction, no residual. A B skip pairs a list-0 and a list-1
     // slot (bi-average).
-    let cands0 = amvp_candidates(ctx, 0, 0, x0, y0, w, h);
+    let cands0 = amvp_candidates(ctx, 0, x0, y0, w, h);
     let cands1 = if is_b {
-        amvp_candidates(ctx, 1, 0, x0, y0, w, h)
+        amvp_candidates(ctx, 1, x0, y0, w, h)
     } else {
         [MotionVector::default(); 4]
     };
@@ -1721,8 +1709,7 @@ fn decide_leaf_at(
         }
         for lp1 in pairings {
             let mv1b = refine_bi_l1(ctx, x0, y0, w, h, &src_y, &pred_l0.0, lp1.ref_idx, lp1.mv)?;
-            let cands1b = amvp_candidates(ctx, 1, lp1.ref_idx, x0, y0, w, h);
-            let lp1b = fit_mvp(&cands1b, lp1.ref_idx, mv1b);
+            let lp1b = fit_mvp(&cands1, lp1.ref_idx, mv1b);
             let predb = mc_pred_pair(
                 ctx,
                 x0,
