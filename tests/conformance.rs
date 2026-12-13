@@ -89,16 +89,15 @@ struct OutPic {
 /// output pictures in emission order. NALs are fed one per packet; the
 /// queue is drained at every IDR boundary (a coded-video-sequence flush)
 /// and at end of stream, so display order is respected inside each CVS.
-fn decode_stream(bytes: &[u8]) -> Result<Vec<OutPic>, String> {
+fn decode_stream(bytes: &[u8], out: &mut Vec<OutPic>) -> Result<(), String> {
     let nals = iter_length_prefixed(bytes).map_err(|e| format!("framing: {e}"))?;
     let mut dec = EvcDecoder::new();
-    let mut out = Vec::new();
     let tb = TimeBase::new(1, 90_000);
     let mut any_vcl = false;
     for nal in &nals {
         if nal.header.nal_unit_type == NalUnitType::Idr && any_vcl {
             dec.flush().map_err(|e| format!("flush: {e}"))?;
-            drain(&mut dec, &mut out)?;
+            drain(&mut dec, out)?;
         }
         if nal.header.nal_unit_type.is_vcl() {
             any_vcl = true;
@@ -107,12 +106,22 @@ fn decode_stream(bytes: &[u8]) -> Result<Vec<OutPic>, String> {
         data.extend_from_slice(&(nal.raw.len() as u32).to_be_bytes());
         data.extend_from_slice(nal.raw);
         let pkt = Packet::new(0, tb, data);
-        dec.send_packet(&pkt)
-            .map_err(|e| format!("send_packet ({:?}): {e}", nal.header.nal_unit_type))?;
+        if let Err(e) = dec.send_packet(&pkt) {
+            // Preserve the original error and check any complete earlier
+            // pictures in display order. An error always fails the stream.
+            let mut error = format!("send_packet ({:?}): {e}", nal.header.nal_unit_type);
+            if let Err(e) = dec
+                .flush()
+                .map_err(|e| e.to_string())
+                .and_then(|_| drain(&mut dec, out))
+            {
+                let _ = write!(error, " (draining previous pictures: {e})");
+            }
+            return Err(error);
+        }
     }
     dec.flush().map_err(|e| format!("flush: {e}"))?;
-    drain(&mut dec, &mut out)?;
-    Ok(out)
+    drain(&mut dec, out)
 }
 
 fn drain(dec: &mut EvcDecoder, out: &mut Vec<OutPic>) -> Result<(), String> {
@@ -150,7 +159,7 @@ fn plane_hashes(data: &[u8], stride: usize, width: usize) -> Vec<String> {
 
 struct StreamResult {
     name: String,
-    pics: usize,
+    matched: usize,
     detail: Option<String>,
 }
 
@@ -162,7 +171,7 @@ fn check_stream(dir: &Path, name: &str) -> StreamResult {
         Err(e) => {
             return StreamResult {
                 name: name.into(),
-                pics: 0,
+                matched: 0,
                 detail: Some(format!("opl parse: {e}")),
             };
         }
@@ -172,35 +181,46 @@ fn check_stream(dir: &Path, name: &str) -> StreamResult {
         Err(e) => {
             return StreamResult {
                 name: name.into(),
-                pics: 0,
+                matched: 0,
                 detail: Some(format!("read .bit: {e}")),
             };
         }
     };
-    let pics = match decode_stream(&bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            return StreamResult {
-                name: name.into(),
-                pics: 0,
-                detail: Some(format!("decode: {e}")),
-            };
-        }
-    };
-    if pics.len() != rows.len() {
-        return StreamResult {
-            name: name.into(),
-            pics: pics.len(),
-            detail: Some(format!(
-                "picture count: decoded {} vs opl {}",
-                pics.len(),
-                rows.len()
-            )),
-        };
-    }
+    let mut pics = Vec::new();
+    let error = decode_stream(&bytes, &mut pics).err();
+    check_output(name, &pics, &rows, error)
+}
+
+fn check_output(
+    name: &str,
+    pics: &[OutPic],
+    rows: &[OplRow],
+    error: Option<String>,
+) -> StreamResult {
     let mut divergences = String::new();
+    if let Some(error) = error {
+        let _ = writeln!(divergences, "decode: {error}");
+    }
+    if pics.len() != rows.len() {
+        let _ = writeln!(
+            divergences,
+            "picture count: decoded {} vs opl {}",
+            pics.len(),
+            rows.len()
+        );
+    }
+    let mut matched = 0;
     let mut bad = 0usize;
     for (i, (pic, row)) in pics.iter().zip(rows.iter()).enumerate() {
+        if pic.planes.len() != 3 || pic.strides.len() != 3 {
+            bad += 1;
+            let _ = writeln!(
+                divergences,
+                "  pic {i} (poc {}): expected three planes",
+                row.poc
+            );
+            continue;
+        }
         let dims = [
             (row.width, row.height),
             (row.width / 2, row.height / 2),
@@ -238,20 +258,49 @@ fn check_stream(dir: &Path, name: &str) -> StreamResult {
                 }
             }
         }
+        if bad == 0 {
+            matched += 1;
+        }
     }
     if bad > 0 {
         let _ = writeln!(divergences, "  ({bad} diverging planes total)");
-        return StreamResult {
-            name: name.into(),
-            pics: pics.len(),
-            detail: Some(divergences),
-        };
     }
     StreamResult {
         name: name.into(),
-        pics: pics.len(),
-        detail: None,
+        matched,
+        detail: (!divergences.is_empty()).then_some(divergences),
     }
+}
+
+#[test]
+fn matching_prefix_cannot_mask_a_stream_failure() {
+    let row = || OplRow {
+        poc: 0,
+        width: 2,
+        height: 2,
+        md5: [md5::hex(&[1; 4]), md5::hex(&[2]), md5::hex(&[3])],
+    };
+    let picture = |cr| OutPic {
+        planes: vec![vec![1; 4], vec![2], vec![cr]],
+        strides: vec![2, 1, 1],
+    };
+    let error = check_output("test", &[picture(3)], &[row()], Some("late error".into()));
+    assert_eq!(error.matched, 1);
+    assert!(error.detail.unwrap().contains("late error"));
+    let short = check_output("test", &[picture(3)], &[row(), row()], None);
+    assert_eq!(short.matched, 1);
+    assert!(short.detail.unwrap().contains("picture count"));
+    let mismatch = check_output(
+        "test",
+        &[picture(3), picture(0), picture(3)],
+        &[row(), row(), row()],
+        None,
+    );
+    assert_eq!(mismatch.matched, 1);
+    assert!(mismatch.detail.unwrap().contains("Cr"));
+    let pass = check_output("test", &[picture(3)], &[row()], None);
+    assert_eq!(pass.matched, 1);
+    assert!(pass.detail.is_none());
 }
 
 fn run_set(subdir: &str, minimum_streams: usize) {
@@ -283,18 +332,23 @@ fn run_set(subdir: &str, minimum_streams: usize) {
     }
     assert!(!names.is_empty(), "{dir:?}: no streams matched {filter:?}");
     let mut failed = Vec::new();
+    let mut matching_first = 0;
     for name in &names {
         let r = check_stream(&dir, name);
+        matching_first += usize::from(r.matched > 0);
         match &r.detail {
-            None => eprintln!("conformance {subdir}/{name}: PASS ({} pics)", r.pics),
+            None => eprintln!("conformance {subdir}/{name}: PASS ({} pics)", r.matched),
             Some(d) => {
-                eprintln!("conformance {subdir}/{name}: FAIL\n{d}");
+                eprintln!(
+                    "conformance {subdir}/{name}: FAIL ({} matching initial pics)\n{d}",
+                    r.matched
+                );
                 failed.push(r.name);
             }
         }
     }
     eprintln!(
-        "conformance {subdir}: {}/{} streams pass",
+        "conformance {subdir}: {}/{} streams pass, {matching_first} matching first pictures",
         names.len() - failed.len(),
         names.len()
     );
