@@ -33,10 +33,8 @@
 //!    at `numNZ`; the §7.3.8.8 `<< (32 − numNZ)` walk consumes the
 //!    first-read bin for `blkPosArray[0]`).
 //!
-//! Under `sps_cm_init_flag == 0` every regular bin collapses to the
-//! crate's Baseline `(0, 0)` slot (the walker-wide convention); under
-//! `== 1` each element lands on its Table 39 table at
-//! `ctxIdxOffset(initType) + ctxInc`.
+//! Both initialization modes use the element's Table 39 offsets and
+//! the corresponding Table 95 context increments.
 //!
 //! All clause / equation / table numbers cite ISO/IEC 23094-1:2020(E).
 
@@ -131,10 +129,9 @@ fn decode_last_sig_coord(
         })?
     } else {
         // Table 95, sps_cm_init_flag == 0 row: ctxInc = binIdx for luma,
-        // 11 + binIdx for chroma, on the shared ctxTable 0 at the
-        // element's Table-39 offset.
+        // 11 + binIdx for chroma, plus the element's Table 39 offset.
         let off = table.cm0_ctx_idx_offset(sel.init_type);
-        eng.decode_tr_regular(c_max, 0, 0, |bin_idx| {
+        eng.decode_tr_regular(c_max, 0, table.as_usize(), |bin_idx| {
             bins += 1;
             off + if c_idx == 0 {
                 bin_idx as usize
@@ -424,7 +421,7 @@ fn encode_last_sig_coord<S: BinSink>(
     } else {
         let off = table.cm0_ctx_idx_offset(sel.init_type);
         (
-            0,
+            table.as_usize(),
             Box::new(move |b| {
                 off + if c_idx == 0 {
                     b as usize
@@ -1335,16 +1332,16 @@ mod tests {
         }
     }
 
-    /// Single DC coefficient of +1 under the Baseline `(0, 0)` collapse:
+    /// Single DC coefficient of +1 with default initialization.
     /// `last_sig = (0, 0)` (two single-bin TR prefixes), the sig flag is
     /// inferred at the last position, one greaterA "0", no greaterB, no
     /// escape, one bypass sign.
     #[test]
     fn adcc_single_dc_plus_one_cm0() {
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 0); // last_sig_x_prefix = 0
-        enc.encode_decision(0, 0, 0); // last_sig_y_prefix = 0
-        enc.encode_decision(0, 0, 0); // greaterA[0] = 0
+        enc.encode_decision(87, 0, 0); // last_sig_x_prefix = 0
+        enc.encode_decision(88, 0, 0); // last_sig_y_prefix = 0
+        enc.encode_decision(90, 0, 0); // greaterA[0] = 0
         enc.encode_bypass(0); // sign +
         enc.encode_terminate(true);
         let rbsp = enc.finish();
@@ -1448,21 +1445,21 @@ mod tests {
         // x_prefix = 4 → TR "11110" (cMax = 5 on log2 3); baseline
         // per-bin ctxIdx = binIdx for luma (Table 95, cm_init == 0 row).
         for b in 0..4 {
-            enc.encode_decision(0, b, 1);
+            enc.encode_decision(87, b, 1);
         }
-        enc.encode_decision(0, 4, 0);
+        enc.encode_decision(87, 4, 0);
         enc.encode_bypass(1); // x_suffix = 1 (1 bin)
         // y_prefix = 0.
-        enc.encode_decision(0, 0, 0);
+        enc.encode_decision(88, 0, 0);
         // The last coefficient at (5, 0): sig walk from scanPosLast down
         // to scan position 0 reads sig flags for every non-last position
         // in the two 16-coefficient groups; encode them all as 0.
         let scan = crate::scan::zig_zag_scan(8, 8);
         let scan_pos_last = scan.iter().position(|&p| p == 5).unwrap();
         for _ in 0..scan_pos_last {
-            enc.encode_decision(0, 0, 0);
+            enc.encode_decision(89, 0, 0);
         }
-        enc.encode_decision(0, 0, 0); // greaterA[0] = 0
+        enc.encode_decision(90, 0, 0); // greaterA[0] = 0
         enc.encode_bypass(0); // sign +
         enc.encode_terminate(true);
         let rbsp = enc.finish();
@@ -1504,16 +1501,16 @@ mod tests {
         // terminator), 2-bin x_suffix "00" → (1 << 2)·(2 + 1) + 0 = 12.
         // Baseline per-bin ctxIdx = binIdx for luma.
         for b in 0..7 {
-            enc.encode_decision(0, b, 1);
+            enc.encode_decision(87, b, 1);
         }
         enc.encode_bypass(0);
         enc.encode_bypass(0);
         // last_y = 5: y_prefix = 4 (TR "11110"), 1-bin y_suffix "1" →
         // (1 << 1)·(2 + 0) + 1 = 5.
         for b in 0..4 {
-            enc.encode_decision(0, b, 1);
+            enc.encode_decision(88, b, 1);
         }
-        enc.encode_decision(0, 4, 0);
+        enc.encode_decision(88, 4, 0);
         enc.encode_bypass(1);
         // Single non-zero coefficient at (12, 5): the reverse sig walk reads
         // a 0 for every non-last scan position below scanPosLast.
@@ -1521,9 +1518,9 @@ mod tests {
         let raster_last = 12 + 5 * 16;
         let scan_pos_last = scan.iter().position(|&p| p == raster_last).unwrap();
         for _ in 0..scan_pos_last {
-            enc.encode_decision(0, 0, 0);
+            enc.encode_decision(89, 0, 0);
         }
-        enc.encode_decision(0, 0, 0); // greaterA[0] = 0
+        enc.encode_decision(90, 0, 0); // greaterA[0] = 0
         enc.encode_bypass(0); // sign +
         enc.encode_terminate(true);
         let rbsp = enc.finish();

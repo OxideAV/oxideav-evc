@@ -2269,7 +2269,7 @@ fn decide_leaf_at(
 
 /// `cu_skip_flag` / `pred_mode_flag` context — the decoder's Table 47 /
 /// Table 61 §9.3.4.2.4 neighbour ctxIncs over the emit-order grid
-/// (Baseline collapse: `(0, 0)`).
+/// (default initialization uses ctxInc 0).
 fn skip_flag_ctx(
     ctx: &PCtx<'_>,
     sel: CtxSel,
@@ -2315,11 +2315,7 @@ fn pred_mode_flag_ctx(
 fn emit_mvp_idx<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32) {
     // Table 95: per-bin ctxInc 0,1,2 under both entropy shapes.
     let table = MainCtxTable::MvpIdx;
-    let (t, off) = if sel.cm_init {
-        (table.as_usize(), table.ctx_idx_offset(sel.init_type))
-    } else {
-        (0, table.cm0_ctx_idx_offset(sel.init_type))
-    };
+    let (t, off) = sel.ctx(table, 0);
     let idx = |b: u32| -> usize { off + (b as usize).min(2) };
     for b in 0..v {
         enc.encode_decision(t, idx(b), 1);
@@ -2333,11 +2329,7 @@ fn emit_mvp_idx<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32) {
 /// `decode_tr_regular(2, 0, …)` over Table 69 (per-bin ctxInc 0, 1).
 fn emit_inter_pred_idc<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32) {
     let table = MainCtxTable::InterPredIdc;
-    let (t, off) = if sel.cm_init {
-        (table.as_usize(), table.ctx_idx_offset(sel.init_type))
-    } else {
-        (0, table.cm0_ctx_idx_offset(sel.init_type))
-    };
+    let (t, off) = sel.ctx(table, 0);
     let idx = |b: u32| -> usize { off + (b as usize).min(1) };
     for b in 0..v {
         enc.encode_decision(t, idx(b), 1);
@@ -2348,11 +2340,9 @@ fn emit_inter_pred_idc<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32) {
 }
 
 /// TR (`cMax = num_ref_idx_active_minus1`) write for `ref_idx_lX` —
-/// the dual of the decoder's `decode_ref_idx_tr`: under
-/// `sps_cm_init_flag == 1` bins 0/1 regular on Table 72 (ctxInc 0, 1),
-/// later bins bypass; under the Baseline collapse every bin is the
-/// `(0, 0)` regular context. Writes nothing when the list holds one
-/// picture (the element is absent).
+/// the dual of the decoder's `decode_ref_idx_tr`. Bins 0 and 1 are
+/// regular (Table 72), remaining bins bypass (Table 95). The element
+/// is absent when the list holds one picture.
 fn emit_ref_idx<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32, n_refs: u32) {
     if n_refs <= 1 {
         return;
@@ -2361,12 +2351,9 @@ fn emit_ref_idx<S: BinSink>(enc: &mut S, sel: CtxSel, v: u32, n_refs: u32) {
     let n_bins = v + u32::from(v < c_max);
     for b in 0..n_bins {
         let bin = u8::from(b < v);
-        if !sel.cm_init {
-            enc.encode_decision(0, 0, bin);
-        } else if b < 2 {
-            let table = MainCtxTable::RefIdx;
-            let off = table.ctx_idx_offset(InitType::Pb);
-            enc.encode_decision(table.as_usize(), off + b as usize, bin);
+        if b < 2 {
+            let (t, i) = sel.ctx(MainCtxTable::RefIdx, b as usize);
+            enc.encode_decision(t, i, bin);
         } else {
             enc.encode_bypass(bin);
         }

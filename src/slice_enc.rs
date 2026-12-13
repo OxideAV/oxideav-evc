@@ -5,8 +5,7 @@
 //! The emitted bin stream mirrors the decoder's read order bin for bin.
 //! Two entropy shapes, selected by `sps_cm_init_flag`:
 //!
-//! * `cm_init == false` — the Baseline collapse: every regular bin
-//!   shares the single `(ctxTable 0, ctxIdx 0)` context;
+//! * `cm_init == false` — per-element contexts start at (256, 0),
 //! * `cm_init == true` — the §9.3.2.2 context-model initialization
 //!   (Tables 40-90 at the slice QP, initType 0) with the §9.3.4.2.1
 //!   `ctxIdx = ctxIdxOffset + ctxInc` selection per syntax element,
@@ -346,8 +345,7 @@ pub fn encode_idr_slice_data_with(
 /// selection (round 431): with `cm_init` the emit pass initialises the
 /// §9.3.2.2 Main-profile context tables (initType 0 at `slice_qp`) and
 /// routes every regular bin through the decoder's §9.3.4.2.1
-/// `ctxIdxOffset + ctxInc` selection — the per-syntax-element context
-/// modelling that collapses the Baseline single-context rate penalty.
+/// `ctxIdxOffset + ctxInc` selection.
 /// The caller must signal `sps_cm_init_flag = 1` in the SPS
 /// ([`crate::headers_enc::EncSequenceConfig::cm_init`]).
 pub fn encode_idr_slice_data_opts(
@@ -1415,16 +1413,11 @@ pub(crate) fn restore_region(
 // ---------------------------------------------------------------------
 
 /// `intra_pred_mode` — U over Table 62 with the Table 95 ctxInc (bin0
-/// → 0, later bins → 1) under `cm_init`; all bins on (0, 0) under the
-/// Baseline collapse. The decoder reads it via `decode_u_regular`
+/// → 0, later bins → 1) in both entropy shapes. See `decode_u_regular`
 /// (63-bin compat cap).
 pub(crate) fn emit_intra_pred_mode<S: BinSink>(enc: &mut S, sel: CtxSel, mode_idx: usize) {
     let table = MainCtxTable::IntraPredMode;
-    let (t, off) = if sel.cm_init {
-        (table.as_usize(), table.ctx_idx_offset(sel.init_type))
-    } else {
-        (0, table.cm0_ctx_idx_offset(sel.init_type))
-    };
+    let (t, off) = sel.ctx(table, 0);
     enc.encode_u_regular_capped(mode_idx as u32, 63, t, |bin_idx| {
         off + (bin_idx as usize).min(1)
     });
@@ -1567,16 +1560,22 @@ pub fn emit_residual_rle<S: BinSink>(
         } else {
             // Table 95, sps_cm_init_flag == 0 rows: bin 0 is
             // `cIdx == 0 ? 0 : 2`, later bins `cIdx == 0 ? 1 : 3`, on
-            // the shared ctxTable 0 at each element's Table-39 offset.
+            // each element's Table-39 offset.
             let chroma = if c_idx == 0 { 0 } else { 2 };
             let zr_off = MainCtxTable::CoeffZeroRun.cm0_ctx_idx_offset(sel.init_type);
-            enc.encode_u_regular_capped(zero_run, zero_run_c_max, 0, |bin_idx| {
-                zr_off + chroma + (bin_idx.min(1) as usize)
-            });
+            enc.encode_u_regular_capped(
+                zero_run,
+                zero_run_c_max,
+                MainCtxTable::CoeffZeroRun.as_usize(),
+                |bin_idx| zr_off + chroma + (bin_idx.min(1) as usize),
+            );
             let lv_off = MainCtxTable::CoeffAbsLevelMinus1.cm0_ctx_idx_offset(sel.init_type);
-            enc.encode_u_regular_capped(lvl_minus1, 32767, 0, |bin_idx| {
-                lv_off + chroma + (bin_idx.min(1) as usize)
-            });
+            enc.encode_u_regular_capped(
+                lvl_minus1,
+                32767,
+                MainCtxTable::CoeffAbsLevelMinus1.as_usize(),
+                |bin_idx| lv_off + chroma + (bin_idx.min(1) as usize),
+            );
         }
         enc.encode_bypass(u8::from(level < 0));
         if scan_pos < total - 1 {
@@ -2049,10 +2048,8 @@ mod tests {
     }
 
     /// The `sps_cm_init_flag == 1` entropy shape must never lose to the
-    /// Baseline single-context collapse on the busy synthetic frame:
-    /// strictly fewer payload bytes at every QP (the per-element
-    /// context modelling is precisely the rate win the r429 README
-    /// promised). Since round 455 the RD decisions are costed against
+    /// default initialization on the busy synthetic frame. Since round
+    /// 455 the RD decisions are costed against
     /// each shape's own contexts, so the two reconstructions may
     /// legitimately differ — only the rate ordering is pinned.
     #[test]

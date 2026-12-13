@@ -1013,13 +1013,13 @@ mod tests {
         //   4× (intra_pred_mode + cbf_cb + cbf_cr + cbf_luma)
         //   then terminate(true).
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // CTB split = 1
+        enc.encode_decision(41, 0, 1); // CTB split = 1
         for _ in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split = 0
-            enc.encode_decision(0, 0, 0); // intra_pred_mode
-            enc.encode_decision(0, 0, 0); // cbf_cb
-            enc.encode_decision(0, 0, 0); // cbf_cr
-            enc.encode_decision(0, 0, 0); // cbf_luma
+            enc.encode_decision(41, 0, 0); // child split = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode
+            enc.encode_decision(76, 0, 0); // cbf_cb
+            enc.encode_decision(77, 0, 0); // cbf_cr
+            enc.encode_decision(75, 0, 0); // cbf_luma
         }
         enc.encode_terminate(true);
         let slice_data_bytes = enc.finish();
@@ -1238,14 +1238,14 @@ mod tests {
         // leaf intra_pred_mode = 0 (one "0" bin), cbf_luma = cbf_cb =
         // cbf_cr = 0 (no residual_coding fires).
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // CTB split_cu_flag = 1
+        enc.encode_decision(41, 0, 1); // CTB split_cu_flag = 1
         for _ in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split_cu_flag = 0 (leaf)
+            enc.encode_decision(41, 0, 0); // child split_cu_flag = 0 (leaf)
             // one SINGLE_TREE CU per leaf (§7.3.8.3 lines 2788-2795)
-            enc.encode_decision(0, 0, 0); // intra_pred_mode_idx = 0 (one "0" bin)
-            enc.encode_decision(0, 0, 0); // cbf_cb = 0
-            enc.encode_decision(0, 0, 0); // cbf_cr = 0
-            enc.encode_decision(0, 0, 0); // cbf_luma = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode_idx = 0 (one "0" bin)
+            enc.encode_decision(76, 0, 0); // cbf_cb = 0
+            enc.encode_decision(77, 0, 0); // cbf_cr = 0
+            enc.encode_decision(75, 0, 0); // cbf_luma = 0
         }
         enc.encode_terminate(true);
         slice_rbsp.extend_from_slice(&enc.finish());
@@ -1318,20 +1318,20 @@ mod tests {
         }
         let mut slice_rbsp = hdr.into_bytes();
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 0); // split_cu_flag = 0 → unsplit 64×64 CB
+        enc.encode_decision(41, 0, 0); // split_cu_flag = 0 → unsplit 64×64 CB
         // one SINGLE_TREE CU: DC mode + one DC coefficient.
-        enc.encode_decision(0, 0, 0); // intra_pred_mode = 0 (DC)
-        enc.encode_decision(0, 0, 0); // cbf_cb = 0
-        enc.encode_decision(0, 0, 0); // cbf_cr = 0
-        enc.encode_decision(0, 0, 1); // cbf_luma = 1
-        enc.encode_decision(0, 0, 0); // coeff_zero_run = 0
-        enc.encode_decision(0, 0, 1); // coeff_abs_level_minus1 bin 0
+        enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
+        enc.encode_decision(76, 0, 0); // cbf_cb = 0
+        enc.encode_decision(77, 0, 0); // cbf_cr = 0
+        enc.encode_decision(75, 0, 1); // cbf_luma = 1
+        enc.encode_decision(84, 0, 0); // coeff_zero_run = 0
+        enc.encode_decision(85, 0, 1); // coeff_abs_level_minus1 bin 0
         for _ in 1..63 {
-            enc.encode_decision(0, 1, 1); // coeff_abs_level_minus1 = 63
+            enc.encode_decision(85, 1, 1); // coeff_abs_level_minus1 = 63
         }
-        enc.encode_decision(0, 1, 0); // U terminator → level 64
+        enc.encode_decision(85, 1, 0); // U terminator → level 64
         enc.encode_bypass(0); // sign = +
-        enc.encode_decision(0, 0, 1); // coeff_last_flag = 1
+        enc.encode_decision(86, 0, 1); // coeff_last_flag = 1
         enc.encode_terminate(true);
         slice_rbsp.extend_from_slice(&enc.finish());
 
@@ -1384,13 +1384,13 @@ mod tests {
         }
         let mut idr_rbsp = hdr.into_bytes();
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // CTB split = 1
+        enc.encode_decision(41, 0, 1); // CTB split = 1
         for _ in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split = 0
-            enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-            enc.encode_decision(0, 0, 0); // cbf_cb = 0
-            enc.encode_decision(0, 0, 0); // cbf_cr = 0
-            enc.encode_decision(0, 0, 0); // cbf_luma = 0
+            enc.encode_decision(41, 0, 0); // child split = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+            enc.encode_decision(76, 0, 0); // cbf_cb = 0
+            enc.encode_decision(77, 0, 0); // cbf_cr = 0
+            enc.encode_decision(75, 0, 0); // cbf_luma = 0
         }
         enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&enc.finish());
@@ -1465,12 +1465,12 @@ mod tests {
         // path? Actually log2 > min so split is emitted).
         // With ctb_log2 = 5 and min_cb_log2 = 4, the CTU is 32×32, and
         // we want a single 32x32 leaf → split_cu_flag = 0.
-        idr_enc.encode_decision(0, 0, 0); // split_cu_flag = 0 at CTB
+        idr_enc.encode_decision(41, 0, 0); // split_cu_flag = 0 at CTB
         // one SINGLE_TREE CU (32x32):
-        idr_enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-        idr_enc.encode_decision(0, 0, 0); // cbf_cb
-        idr_enc.encode_decision(0, 0, 0); // cbf_cr
-        idr_enc.encode_decision(0, 0, 0); // cbf_luma
+        idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+        idr_enc.encode_decision(76, 0, 0); // cbf_cb
+        idr_enc.encode_decision(77, 0, 0); // cbf_cr
+        idr_enc.encode_decision(75, 0, 0); // cbf_luma
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
 
@@ -1491,11 +1491,11 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0 at CTB
+        p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0 at CTB
         // Single-tree inter CU:
-        p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+        p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
-            p_enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx_l0 = 3 prefix (3 ones)
+            p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3 prefix (3 ones)
         }
         // round 431: skip CU — no residual syntax (§7.3.8.4).
         p_enc.encode_terminate(true);
@@ -1588,11 +1588,11 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(0, 0, 0); // split_cu_flag = 0
-        idr_enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-        idr_enc.encode_decision(0, 0, 0); // cbf_luma
-        idr_enc.encode_decision(0, 0, 0); // cbf_cb
-        idr_enc.encode_decision(0, 0, 0); // cbf_cr
+        idr_enc.encode_decision(41, 0, 0); // split_cu_flag = 0
+        idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+        idr_enc.encode_decision(76, 0, 0); // cbf_cb
+        idr_enc.encode_decision(77, 0, 0); // cbf_cr
+        idr_enc.encode_decision(75, 0, 0); // cbf_luma
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
 
@@ -1628,11 +1628,11 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0
+        p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0
         // Single-tree inter CU:
-        p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+        p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
-            p_enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx_l0 = 3 prefix
+            p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3 prefix
         }
         // round 431: skip CU — no residual syntax (§7.3.8.4).
         p_enc.encode_terminate(true);
@@ -1712,11 +1712,11 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(0, 0, 0); // split_cu_flag = 0
-        idr_enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-        idr_enc.encode_decision(0, 0, 0); // cbf_luma
-        idr_enc.encode_decision(0, 0, 0); // cbf_cb
-        idr_enc.encode_decision(0, 0, 0); // cbf_cr
+        idr_enc.encode_decision(41, 0, 0); // split_cu_flag = 0
+        idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+        idr_enc.encode_decision(76, 0, 0); // cbf_cb
+        idr_enc.encode_decision(77, 0, 0); // cbf_cr
+        idr_enc.encode_decision(75, 0, 0); // cbf_luma
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
 
@@ -1745,10 +1745,10 @@ mod tests {
             }
             let mut p_rbsp = p_hdr.into_bytes();
             let mut p_enc = CabacEncoder::new();
-            p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0
-            p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+            p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0
+            p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
             for b in 0..3usize {
-                p_enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx_l0 = 3
+                p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3
             }
             // round 431: skip CU — no residual syntax (§7.3.8.4).
             p_enc.encode_terminate(true);
@@ -1828,11 +1828,11 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(0, 0, 0);
-        idr_enc.encode_decision(0, 0, 0);
-        idr_enc.encode_decision(0, 0, 0);
-        idr_enc.encode_decision(0, 0, 0);
-        idr_enc.encode_decision(0, 0, 0);
+        idr_enc.encode_decision(41, 0, 0);
+        idr_enc.encode_decision(62, 0, 0);
+        idr_enc.encode_decision(76, 0, 0);
+        idr_enc.encode_decision(77, 0, 0);
+        idr_enc.encode_decision(75, 0, 0);
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
         // P slice (POC 1).
@@ -1856,10 +1856,10 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0
-        p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+        p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0
+        p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         for b in 0..3usize {
-            p_enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx_l0 = 3
+            p_enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx_l0 = 3
         }
         // round 431: skip CU — no residual syntax (§7.3.8.4).
         p_enc.encode_terminate(true);
@@ -1971,11 +1971,11 @@ mod tests {
         }
         let mut idr_rbsp = idr_hdr.into_bytes();
         let mut idr_enc = CabacEncoder::new();
-        idr_enc.encode_decision(0, 0, 0); // split_cu_flag = 0
-        idr_enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-        idr_enc.encode_decision(0, 0, 0); // cbf_luma
-        idr_enc.encode_decision(0, 0, 0); // cbf_cb
-        idr_enc.encode_decision(0, 0, 0); // cbf_cr
+        idr_enc.encode_decision(41, 0, 0); // split_cu_flag = 0
+        idr_enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+        idr_enc.encode_decision(76, 0, 0); // cbf_cb
+        idr_enc.encode_decision(77, 0, 0); // cbf_cr
+        idr_enc.encode_decision(75, 0, 0); // cbf_luma
         idr_enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&idr_enc.finish());
 
@@ -2002,12 +2002,12 @@ mod tests {
         }
         let mut p_rbsp = p_hdr.into_bytes();
         let mut p_enc = CabacEncoder::new();
-        p_enc.encode_decision(0, 1, 0); // split_cu_flag = 0
-        p_enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+        p_enc.encode_decision(41, 1, 0); // split_cu_flag = 0
+        p_enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
         // read_cu_skip_main: sps_mmvd off → no mmvd bin;
         // affine gate on (32×32) → affine_flag bin.
-        p_enc.encode_decision(0, 1, 0); // affine_flag = 0
-        p_enc.encode_decision(0, 5, 0); // merge_idx = 0
+        p_enc.encode_decision(55, 1, 0); // affine_flag = 0
+        p_enc.encode_decision(49, 5, 0); // merge_idx = 0
         // round 431: skip CU — no residual syntax (§7.3.8.4).
         p_enc.encode_terminate(true);
         p_rbsp.extend_from_slice(&p_enc.finish());
@@ -2106,23 +2106,23 @@ mod tests {
 
         let mut enc = CabacEncoder::new();
         let leaf = |enc: &mut CabacEncoder| {
-            enc.encode_decision(0, 0, 1); // intra_pred_mode ...
-            enc.encode_decision(0, 1, 1); //   = 2 (INTRA_VER)
-            enc.encode_decision(0, 1, 0); //   U terminator
-            enc.encode_decision(0, 0, 0); // cbf_luma = 0
+            enc.encode_decision(62, 0, 1); // intra_pred_mode ...
+            enc.encode_decision(62, 1, 1); //   = 2 (INTRA_VER)
+            enc.encode_decision(62, 1, 0); //   U terminator
+            enc.encode_decision(75, 0, 0); // cbf_luma = 0
         };
         // CTU 32x32 → BT_HOR; top 32x16 leaf; bottom 32x16 → TT_VER
         // with three leaves.
-        enc.encode_decision(0, 0, 1);
-        enc.encode_decision(0, 0, 0);
-        enc.encode_decision(0, 0, 0);
-        enc.encode_decision(0, 0, 0);
+        enc.encode_decision(42, 0, 1);
+        enc.encode_decision(43, 0, 0);
+        enc.encode_decision(44, 0, 0);
+        enc.encode_decision(42, 0, 0);
         leaf(&mut enc);
-        enc.encode_decision(0, 0, 1);
-        enc.encode_decision(0, 0, 1);
-        enc.encode_decision(0, 0, 1);
+        enc.encode_decision(42, 0, 1);
+        enc.encode_decision(43, 0, 1);
+        enc.encode_decision(44, 0, 1);
         for _ in 0..3 {
-            enc.encode_decision(0, 0, 0);
+            enc.encode_decision(42, 0, 0);
             leaf(&mut enc);
         }
         enc.encode_terminate(true);
@@ -2185,24 +2185,24 @@ mod tests {
         // leaves; the first CU carries a luma DC level of +30, the rest
         // are residual-free.
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // split_cu_flag = 1
+        enc.encode_decision(41, 0, 1); // split_cu_flag = 1
         for leaf_idx in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split_cu_flag = 0
-            enc.encode_decision(0, 0, 0); // intra_pred_mode = 0 (DC)
-            enc.encode_decision(0, 0, 0); // cbf_cb = 0
-            enc.encode_decision(0, 0, 0); // cbf_cr = 0
+            enc.encode_decision(41, 0, 0); // child split_cu_flag = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
+            enc.encode_decision(76, 0, 0); // cbf_cb = 0
+            enc.encode_decision(77, 0, 0); // cbf_cr = 0
             if leaf_idx == 0 {
-                enc.encode_decision(0, 0, 1); // cbf_luma = 1
-                enc.encode_decision(0, 0, 0); // coeff_zero_run = 0
-                enc.encode_decision(0, 0, 1); // coeff_abs_level_minus1 bin 0
+                enc.encode_decision(75, 0, 1); // cbf_luma = 1
+                enc.encode_decision(84, 0, 0); // coeff_zero_run = 0
+                enc.encode_decision(85, 0, 1); // coeff_abs_level_minus1 bin 0
                 for _ in 1..29 {
-                    enc.encode_decision(0, 1, 1); // coeff_abs_level_minus1 = 29
+                    enc.encode_decision(85, 1, 1); // coeff_abs_level_minus1 = 29
                 }
-                enc.encode_decision(0, 1, 0); // U terminator → level 30
+                enc.encode_decision(85, 1, 0); // U terminator → level 30
                 enc.encode_bypass(0); // sign = +
-                enc.encode_decision(0, 0, 1); // coeff_last_flag = 1
+                enc.encode_decision(86, 0, 1); // coeff_last_flag = 1
             } else {
-                enc.encode_decision(0, 0, 0); // cbf_luma = 0
+                enc.encode_decision(75, 0, 0); // cbf_luma = 0
             }
         }
         enc.encode_terminate(true);
@@ -2262,18 +2262,18 @@ mod tests {
     fn encode_tile_ctu_subset(abs_minus1: u32) -> Vec<u8> {
         use crate::cabac::CabacEncoder;
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 0); // split_cu_flag = 0 (64×64 leaf)
-        enc.encode_decision(0, 0, 0); // intra_pred_mode = 0 (DC)
-        enc.encode_decision(0, 0, 0); // cbf_cb = 0
-        enc.encode_decision(0, 0, 0); // cbf_cr = 0
-        enc.encode_decision(0, 0, 1); // cbf_luma = 1
-        enc.encode_decision(0, 0, 0); // coeff_zero_run = 0
+        enc.encode_decision(41, 0, 0); // split_cu_flag = 0 (64×64 leaf)
+        enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
+        enc.encode_decision(76, 0, 0); // cbf_cb = 0
+        enc.encode_decision(77, 0, 0); // cbf_cr = 0
+        enc.encode_decision(75, 0, 1); // cbf_luma = 1
+        enc.encode_decision(84, 0, 0); // coeff_zero_run = 0
         for b in 0..abs_minus1 {
-            enc.encode_decision(0, (b as usize).min(1), 1);
+            enc.encode_decision(85, (b as usize).min(1), 1);
         }
-        enc.encode_decision(0, (abs_minus1 as usize).min(1), 0); // U terminator
+        enc.encode_decision(85, (abs_minus1 as usize).min(1), 0); // U terminator
         enc.encode_bypass(0); // sign +
-        enc.encode_decision(0, 0, 1); // coeff_last_flag
+        enc.encode_decision(86, 0, 1); // coeff_last_flag
         enc.encode_terminate(true); // end_of_tile_one_bit
         enc.finish()
     }
@@ -2312,10 +2312,10 @@ mod tests {
         // --- P slice: both tiles, one 64×64 zero-slot skip CU each. ---
         let encode_skip_tile = || -> Vec<u8> {
             let mut enc = CabacEncoder::new();
-            enc.encode_decision(0, 1, 0); // split_cu_flag = 0
-            enc.encode_decision(0, 1, 1); // cu_skip_flag = 1
+            enc.encode_decision(41, 1, 0); // split_cu_flag = 0
+            enc.encode_decision(47, 1, 1); // cu_skip_flag = 1
             for b in 0..3usize {
-                enc.encode_decision(0, 3 + b.min(2), 1); // mvp_idx = 3 (zero slot)
+                enc.encode_decision(48, 3 + b.min(2), 1); // mvp_idx = 3 (zero slot)
             }
             // round 431: skip CU — no residual syntax (§7.3.8.4).
             enc.encode_terminate(true);
@@ -2506,13 +2506,13 @@ mod tests {
         let mut idr_rbsp = hdr.into_bytes();
         // One 32x32 CTU: quad split into four residual-free DC leaves.
         let mut enc = CabacEncoder::new();
-        enc.encode_decision(0, 0, 1); // split_cu_flag = 1
+        enc.encode_decision(41, 0, 1); // split_cu_flag = 1
         for _ in 0..4 {
-            enc.encode_decision(0, 0, 0); // child split = 0
-            enc.encode_decision(0, 0, 0); // intra_pred_mode = 0
-            enc.encode_decision(0, 0, 0); // cbf_luma = 0
-            enc.encode_decision(0, 0, 0); // cbf_cb = 0
-            enc.encode_decision(0, 0, 0); // cbf_cr = 0
+            enc.encode_decision(41, 0, 0); // child split = 0
+            enc.encode_decision(62, 0, 0); // intra_pred_mode = 0
+            enc.encode_decision(76, 0, 0); // cbf_cb = 0
+            enc.encode_decision(77, 0, 0); // cbf_cr = 0
+            enc.encode_decision(75, 0, 0); // cbf_luma = 0
         }
         enc.encode_terminate(true);
         idr_rbsp.extend_from_slice(&enc.finish());

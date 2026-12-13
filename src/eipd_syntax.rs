@@ -37,11 +37,7 @@
 //! | `intra_luma_pred_rem_mode`     | TB, cMax = 22    | all bins **bypass**                 |
 //! | `intra_chroma_pred_mode`       | Table 93         | bin0 ctxInc 0 (Table 65), rest bypass |
 //!
-//! For `sps_cm_init_flag == 0` (Baseline) the context-coded bins collapse
-//! to the single `(ctxTable = 0, ctxIdx = 0)` context (Annex A.3.2); for
-//! `sps_cm_init_flag == 1` each lands on its own Main-profile context
-//! table at `ctxIdx = ctxInc = 0`. The [`EipdCtx`] selector encapsulates
-//! that choice so the read code stays branch-free.
+//! The EIPD elements use Tables 63–65 with ctxInc 0 in both modes.
 //!
 //! All clause / equation / table numbers cite ISO/IEC 23094-1:2020(E).
 
@@ -54,10 +50,7 @@ use crate::eipd_mode::{ModeSelector, NeighbourMode, derive_chroma_mode, derive_m
 /// Resolves the `(ctxTable, ctxIdx)` pair for a single-context EIPD
 /// syntax element, honouring `sps_cm_init_flag`.
 ///
-/// Under `sps_cm_init_flag == 0` every context-coded bin shares
-/// `(0, 0)`; under `sps_cm_init_flag == 1` the element uses its
-/// Main-profile context table (Table 63/64/65) at `ctxIdx = 0` (the only
-/// ctxInc Table 95 assigns these elements).
+/// Each element uses ctxInc 0 (Table 95).
 #[derive(Clone, Copy, Debug)]
 pub struct EipdCtx {
     cm_init: bool,
@@ -85,20 +78,16 @@ impl EipdCtx {
         }
     }
 
-    /// Whether `sps_cm_init_flag == 1` (Main-profile per-element context
-    /// tables; under `== 0` every element shares ctxTable 0 per
-    /// §9.3.4.2.1).
+    /// Whether the slice uses QP-dependent context initialization.
     #[inline]
     pub fn is_cm_init(self) -> bool {
         self.cm_init
     }
 
-    /// §9.3.4.2.1 `ctxTable` for the named element under this slice's
-    /// entropy shape: the element's Table 39 table when
-    /// `sps_cm_init_flag == 1`, the shared table 0 otherwise.
+    /// The element's context table, independent of initialization.
     #[inline]
     pub fn table(self, table: MainCtxTable) -> usize {
-        if self.cm_init { table.as_usize() } else { 0 }
+        table.as_usize()
     }
 
     /// §9.3.4.2.1 `ctxIdxOffset` for the named table under this slice's
@@ -268,28 +257,13 @@ pub fn resolve_eipd_chroma_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cabac::CabacEncoder;
+    use crate::cabac::regular_bins;
 
-    /// Helper: build a CABAC bitstream of `bins` regular-coded on
-    /// `(0, 0)`, terminate, and return the engine ready to decode. Only
-    /// the regular-bin path is exercised so the test-only encoder's
-    /// bypass defer behaviour never bites (the same discipline the
-    /// `slice_data` round-90/95 tests use).
-    fn engine_with_regular_bins(bins: &[u8]) -> Vec<u8> {
-        let mut enc = CabacEncoder::new();
-        for &b in bins {
-            enc.encode_decision(0, 0, b);
-        }
-        enc.encode_terminate(true);
-        enc.finish()
-    }
-
-    /// Baseline ctx selector routes every context-coded bin to (0, 0).
     #[test]
-    fn baseline_ctx_routes_to_zero() {
+    fn default_ctx_routes_to_element() {
         let ctx = EipdCtx::new(false);
-        assert_eq!(ctx.ctx(MainCtxTable::IntraLumaPredMpmFlag), (0, 0));
-        assert_eq!(ctx.ctx(MainCtxTable::IntraChromaPredMode), (0, 0));
+        assert_eq!(ctx.ctx(MainCtxTable::IntraLumaPredMpmFlag), (63, 0));
+        assert_eq!(ctx.ctx(MainCtxTable::IntraChromaPredMode), (65, 0));
     }
 
     /// Main-profile ctx selector routes each element to its own table at
@@ -316,7 +290,7 @@ mod tests {
     #[test]
     fn luma_mpm_path() {
         // bins: mpm_flag=1, mpm_idx=1.
-        let bs = engine_with_regular_bins(&[1, 1]);
+        let bs = regular_bins(&[(63, 0, 1), (64, 0, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = EipdSyntaxStats::default();
         let sel = read_luma_mode_selector(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
@@ -330,7 +304,7 @@ mod tests {
     /// `mpm_flag == 1`, `mpm_idx == 0` → `Mpm(0)`.
     #[test]
     fn luma_mpm_idx_zero() {
-        let bs = engine_with_regular_bins(&[1, 0]);
+        let bs = regular_bins(&[(63, 0, 1), (64, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = EipdSyntaxStats::default();
         let sel = read_luma_mode_selector(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
@@ -341,7 +315,7 @@ mod tests {
     /// context bin only.
     #[test]
     fn chroma_dm_single_bin() {
-        let bs = engine_with_regular_bins(&[1]);
+        let bs = regular_bins(&[(65, 0, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = EipdSyntaxStats::default();
         let v = read_intra_chroma_pred_mode(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
@@ -391,7 +365,7 @@ mod tests {
     fn resolve_luma_mpm_picks_cand_list() {
         use crate::eipd_mode::derive_mode_lists;
         // bins: mpm_flag=1, mpm_idx=0.
-        let bs = engine_with_regular_bins(&[1, 0]);
+        let bs = regular_bins(&[(63, 0, 1), (64, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = EipdSyntaxStats::default();
         let a = NeighbourMode::valid(18);
@@ -408,7 +382,7 @@ mod tests {
     /// resolved luma mode regardless of value (§8.4.3).
     #[test]
     fn resolve_chroma_dm_reuses_luma() {
-        let bs = engine_with_regular_bins(&[1]); // chroma bin0=1 → value 0
+        let bs = regular_bins(&[(65, 0, 1)]); // chroma bin0=1 → value 0
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = EipdSyntaxStats::default();
         let mode = resolve_eipd_chroma_mode(&mut eng, EipdCtx::new(false), &mut stats, 18).unwrap();
@@ -424,7 +398,7 @@ mod tests {
         use crate::eipd::{AvailLr, EipdRefSamples, INTRA_DC, predict_eipd};
         // Neighbours all DC → candModeList collapses to {DC, BI}; mpm_idx=0
         // selects DC.
-        let bs = engine_with_regular_bins(&[1, 0]);
+        let bs = regular_bins(&[(63, 0, 1), (64, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = EipdSyntaxStats::default();
         let n = NeighbourMode::valid(INTRA_DC);

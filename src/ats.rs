@@ -586,8 +586,7 @@ impl AtsInterCtx for EipdCtx {
 
 impl AtsModeCtx for EipdCtx {
     fn ats_mode_ctx(self) -> (usize, usize) {
-        // Single-context in both entropy shapes (Table 79 / the shared
-        // ctxTable-0 slot at the element's Table-39 offset).
+        // Single context in both entropy shapes (Table 79).
         self.resolve_same(MainCtxTable::AtsMode, 0)
     }
 }
@@ -661,14 +660,7 @@ mod tests {
         }
     }
 
-    fn regular_bins(bins: &[u8]) -> Vec<u8> {
-        let mut enc = CabacEncoder::new();
-        for &b in bins {
-            enc.encode_decision(0, 0, b);
-        }
-        enc.encode_terminate(true);
-        enc.finish()
-    }
+    use crate::cabac::regular_bins;
 
     /// Presence predicate gates on size + cbf_luma per spec line 3080-3081.
     #[test]
@@ -688,8 +680,10 @@ mod tests {
     /// of state consumed, trType both 0.
     #[test]
     fn flag_zero_disables() {
-        // First regular bin 0 drives the bypass read toward 0.
-        let bs = regular_bins(&[0]);
+        let mut enc = CabacEncoder::new();
+        enc.encode_bypass(0);
+        enc.encode_terminate(true);
+        let bs = enc.finish();
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AtsSyntaxStats::default();
         let ats = read_ats_intra(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
@@ -751,7 +745,7 @@ mod tests {
     /// Table 79 at ctxIdx 0.
     #[test]
     fn ats_mode_ctx_routing() {
-        assert_eq!(EipdCtx::new(false).ats_mode_ctx(), (0, 0));
+        assert_eq!(EipdCtx::new(false).ats_mode_ctx(), (79, 0));
         assert_eq!(
             EipdCtx::new(true).ats_mode_ctx(),
             (MainCtxTable::AtsMode.as_usize(), 0)
@@ -785,12 +779,12 @@ mod tests {
     /// syntax-decode → Table-30 derivation → kernel dispatch together.
     #[test]
     fn decode_to_transform_roundtrip_all_sizes() {
-        // Bins under sps_cm_init_flag = 0 all share ctx (0,0); the bypass
-        // engine and the (0,0) decision engine both read this stream. The
-        // sequence drives ats_cu_intra_flag → 1, ats_hor_mode → 1,
-        // ats_ver_mode → 0. The exact resolved modes are asserted, so the
-        // test is robust to the CABAC range-coder's internal mapping.
-        let bs = regular_bins(&[1, 1, 0]);
+        let mut enc = CabacEncoder::new();
+        enc.encode_bypass(1);
+        enc.encode_decision(79, 0, 1);
+        enc.encode_decision(79, 0, 0);
+        enc.encode_terminate(true);
+        let bs = enc.finish();
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AtsSyntaxStats::default();
         let ats = read_ats_intra(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
@@ -927,21 +921,21 @@ mod tests {
         assert_eq!(cm.ats_cu_inter_horizontal_flag_ctx(4, 4).1, 0);
         assert_eq!(cm.ats_cu_inter_horizontal_flag_ctx(3, 5).1, 1);
         assert_eq!(cm.ats_cu_inter_horizontal_flag_ctx(5, 3).1, 2);
-        // Baseline collapses every regular bin to (0, 0).
+        // Default context initialization uses ctxInc 0.
         let base = EipdCtx::new(false);
-        assert_eq!(base.ats_cu_inter_flag_ctx(3, 3), (0, 0));
-        assert_eq!(base.ats_cu_inter_horizontal_flag_ctx(5, 3), (0, 0));
+        assert_eq!(base.ats_cu_inter_flag_ctx(3, 3), (80, 0));
+        assert_eq!(base.ats_cu_inter_horizontal_flag_ctx(5, 3), (82, 0));
     }
 
     /// End-to-end ATS-inter decode: bins `flag=1, quad=0, horizontal=1,
-    /// pos=0` under cm_init=0 (all (0,0)) → half width split, right half.
+    /// pos=0` under cm_init=0 → half width split, right half.
     #[test]
     fn ats_inter_decode_half_horizontal() {
         // CB 32×16 (log2 5×4). allow: ver/hor half + ver quad available.
         let allow = AllowAtsInter::derive(5, 4, 2, 6);
         // quad_flag present (half & quad both available) so it is read.
         // bins: cu_inter_flag=1, quad_flag=0, horizontal_flag=1, pos=0.
-        let bs = regular_bins(&[1, 0, 1, 0]);
+        let bs = regular_bins(&[(80, 0, 1), (81, 0, 0), (82, 0, 1), (83, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AtsInterStats::default();
         let ats = read_ats_inter(&mut eng, EipdCtx::new(false), allow, 5, 4, &mut stats).unwrap();
@@ -959,7 +953,7 @@ mod tests {
     #[test]
     fn ats_inter_decode_flag_zero_disabled() {
         let allow = AllowAtsInter::derive(5, 4, 2, 6);
-        let bs = regular_bins(&[0]);
+        let bs = regular_bins(&[(80, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AtsInterStats::default();
         let ats = read_ats_inter(&mut eng, EipdCtx::new(false), allow, 5, 4, &mut stats).unwrap();
@@ -979,11 +973,7 @@ mod tests {
         // (ver_quad false) → inferred = hor_quad = true.
         let allow = AllowAtsInter::derive(3, 5, 2, 6);
         assert!(!allow.ver_quad && allow.hor_quad);
-        // Encode a generous bin run; the exact resolved flags are asserted,
-        // so the test is robust to the range coder's internal mapping. The
-        // key invariant: horizontal_flag is *inferred* (not read) whenever
-        // only one orientation is available for the chosen granularity.
-        let bs = regular_bins(&[1, 1, 1, 0, 0]);
+        let bs = regular_bins(&[(80, 0, 1), (81, 0, 1), (83, 0, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AtsInterStats::default();
         let ats = read_ats_inter(&mut eng, EipdCtx::new(false), allow, 3, 5, &mut stats).unwrap();

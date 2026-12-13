@@ -26,8 +26,7 @@
 //! * `direct_mode_flag` — FL cMax=1, ctxInc 0 (Table 68); the
 //!   `sps_admvp_flag == 0` B-slice direct-mode gate.
 //!
-//! Under `sps_cm_init_flag == 0` every regular bin collapses to `(0, 0)`,
-//! matching `eipd_syntax` / `ats` / `affine_syntax` / `mmvd_syntax`.
+//! Both initialization modes use the same per-bin increments.
 //!
 //! All clause / equation / table numbers cite ISO/IEC 23094-1:2020(E).
 
@@ -197,9 +196,7 @@ mod tests {
     use super::*;
     use crate::cabac::CabacEncoder;
 
-    /// Encode `bins` on ctxTable 0 with a per-bin ctxIdx rule mirroring
-    /// the element's Table-95 `sps_cm_init_flag == 0` row (I-slice
-    /// offset 0 on the shared table).
+    /// Encode a single syntax element with the per-bin Table 95 indices.
     fn regular_bins_ctx(bins: &[(usize, u8)]) -> Vec<u8> {
         let mut enc = CabacEncoder::new();
         for &(idx, b) in bins {
@@ -209,7 +206,7 @@ mod tests {
         enc.finish()
     }
 
-    /// Encode a TR-cMax-4 value as the ctxTable-0 bin string the
+    /// Encode a TR-cMax-4 value as the bin string the
     /// cm_init=false decoder reads (per-bin ctxIdx = binIdx), padded with
     /// trailing 0s so the range coder has enough renormalisation headroom
     /// for the final prefix bin.
@@ -287,7 +284,7 @@ mod tests {
         assert_eq!(stats2.direct_mode_flag_bins, 1);
     }
 
-    /// Encode a TR value as the ctxTable-0 bin string the cm_init=false
+    /// Encode a TR value as the bin string the cm_init=false
     /// decoder reads (per-bin ctxIdx capped at `idx_cap`), padded with
     /// trailing 0s for renormalisation headroom.
     fn tr_bins_capped(value: u32, c_max: u32, idx_cap: usize) -> Vec<u8> {
@@ -392,8 +389,7 @@ mod tests {
         assert_eq!(stats.bi_pred_idx_bins, 2);
     }
 
-    /// Main-profile context routing: under cm_init each flag lands on its
-    /// own table at ctxIdx 0; Baseline collapses to (0, 0).
+    /// Merge mode uses its own table in both context modes.
     #[test]
     fn ctx_routing() {
         assert_eq!(
@@ -402,7 +398,7 @@ mod tests {
         );
         assert_eq!(
             ctx1(EipdCtx::new(false), MainCtxTable::MergeModeFlag, 0),
-            (0, 0)
+            (MainCtxTable::MergeModeFlag.as_usize(), 0)
         );
     }
 }

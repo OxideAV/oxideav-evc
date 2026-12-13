@@ -537,7 +537,7 @@ impl MainCtxTable {
     /// Table 39, `sps_cm_init_flag == 0` column — the lowest ctxIdx for
     /// this element at the given initType. Per §9.3.4.2.1 this is the
     /// `ctxIdxOffset` added to the Table-95 `cm_init == 0` ctxInc on the
-    /// shared **ctxTable 0**. For initType 0 every element's column
+    /// element's context table. For initType 0 every element's column
     /// starts at 0; for initType 1 it starts past the element's
     /// initType-0 range (a per-element constant transcribed from the
     /// printed table — note `last_sig_coeff_*_prefix`, `sig_coeff_flag`
@@ -606,11 +606,7 @@ impl MainCtxTable {
 /// result at `engine.context(table.as_usize(), ctx_idx)` for every
 /// `ctx_idx` in the printed initValue list.
 ///
-/// The Baseline `(ctx_table=0, ctx_idx=0)` slot is left untouched at the
-/// default `(256, 0)` so callers that cross between Main and Baseline
-/// helper paths can keep using ctxTable 0 for the legacy single-context
-/// path. The function is idempotent: calling it twice yields the same
-/// state.
+/// With default initialization the caller skips this step entirely.
 ///
 /// # Errors
 ///
@@ -647,22 +643,12 @@ pub fn init_main_profile_contexts(
 /// exactly that ctxIdx range from the printed initValue lists, so the
 /// decode-side offset and the init-side range always agree.
 ///
-/// Under `sps_cm_init_flag == 0` §9.3.4.2.1 sets **`ctxTable = 0`
-/// for every element** — one shared context space — with
-/// `ctxIdx = ctxInc + ctxIdxOffset` where the ctxInc comes from the
-/// Table-95 "When sps_cm_init_flag == 0" rows (mostly 0; a handful of
-/// elements keep a reduced multi-context rule) and the ctxIdxOffset is
-/// the lowest ctxIdx of the Table-39 `sps_cm_init_flag == 0` column for
-/// the slice's initType ([`MainCtxTable::cm0_ctx_idx_offset`]: 0 for
-/// initType 0, a small per-element constant for initType 1). Distinct
-/// syntax elements therefore **share** ctxTable-0 variables whenever
-/// their ranges overlap — that sharing is normative, arbitrated against
-/// the ISO/IEC 23094-4 conformance streams (the pre-round-437 crate
-/// collapsed every element to a single `(0, 0)` slot instead, which
-/// self-round-trips but mis-decodes every conformant stream).
-///
-/// Every ctxTable-0 variable initialises to the §9.3.2.2 case-1 default
-/// `(256, 0)`.
+/// With `sps_cm_init_flag == 0`, §9.3.2.2 initializes all variables
+/// to (256, 0). The literal `ctxTable = 0` in §9.3.4.2.1 is ambiguous.
+/// ISO/IEC 23094-4 streams require independent adaptation by syntax
+/// element, even when two elements have the same reduced Table 39
+/// offset and Table 95 increment. Keep the table number as the element
+/// identity for both initialization modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CtxSel {
     /// `sps_cm_init_flag` (§7.4.3.1).
@@ -722,7 +708,10 @@ impl CtxSel {
                 table.ctx_idx_offset(self.init_type) + cm1_inc,
             )
         } else {
-            (0, table.cm0_ctx_idx_offset(self.init_type) + cm0_inc)
+            (
+                table.as_usize(),
+                table.cm0_ctx_idx_offset(self.init_type) + cm0_inc,
+            )
         }
     }
 }
@@ -970,6 +959,19 @@ pub fn ctx_inc_ats_cu_inter_horizontal_flag(n_cb_w: u32, n_cb_h: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_contexts_adapt_independently() {
+        let sel = CtxSel::baseline();
+        let (cb, i) = sel.ctx(MainCtxTable::CbfCb, 0);
+        let (cr, j) = sel.ctx(MainCtxTable::CbfCr, 0);
+        let mut eng = CabacEngine::new(&[0; 8]).unwrap();
+        let initial = eng.context(cb, i).val_state;
+        assert_eq!(eng.context(cr, j).val_state, initial);
+        assert_eq!(eng.decode_decision(cb, i).unwrap(), 0);
+        assert_ne!(eng.context(cb, i).val_state, initial);
+        assert_eq!(eng.context(cr, j).val_state, initial);
+    }
 
     // --- Spot-checks against the printed Tables 40-90 ---
     //

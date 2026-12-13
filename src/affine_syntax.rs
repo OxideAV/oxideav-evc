@@ -20,10 +20,8 @@
 //! | `affine_mvd_flag_l0`   | FL, cMax = 1              | ctxInc 0 (Table 59)                   |
 //! | `affine_mvd_flag_l1`   | FL, cMax = 1              | ctxInc 0 (Table 60)                   |
 //!
-//! Under `sps_cm_init_flag == 0` (Baseline-style context collapse) every
-//! regular bin routes to `(0, 0)`, mirroring [`crate::eipd_syntax`] and
-//! [`crate::ats`]. The §9.3.4.2.4 neighbour-derived `affine_flag` ctxInc
-//! still applies under `sps_cm_init_flag == 1`.
+//! Only the `sps_cm_init_flag == 1` shape uses the §9.3.4.2.4
+//! neighbour-derived `affine_flag` increment.
 //!
 //! All clause / equation / table numbers cite ISO/IEC 23094-1:2020(E).
 
@@ -122,9 +120,7 @@ pub struct AffineSyntaxStats {
 
 /// `(ctxTable, ctxIdx)` for an affine element whose Table-95
 /// `sps_cm_init_flag == 0` row is the single ctxInc 0 (`affine_flag`
-/// drops its §9.3.4.2.4 neighbour ctxInc under the shared-ctxTable-0
-/// Baseline shape; the mode/mvp/mvd flags are single-context in both
-/// shapes).
+/// drops its §9.3.4.2.4 neighbour increment in this mode).
 fn ctx1(ctx: EipdCtx, table: MainCtxTable, ctx_inc: usize) -> (usize, usize) {
     ctx.resolve(table, ctx_inc, 0)
 }
@@ -277,33 +273,7 @@ pub fn read_affine_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cabac::CabacEncoder;
-
-    /// Encode `(ctxIdx, bin)` pairs on the shared ctxTable 0 (the
-    /// baseline §9.3.4.2.1 mapping), terminate, and return the RBSP.
-    fn regular_bins_ctx(bins: &[(usize, u8)]) -> Vec<u8> {
-        let mut enc = CabacEncoder::new();
-        for &(idx, b) in bins {
-            enc.encode_decision(0, idx, b);
-        }
-        enc.encode_terminate(true);
-        enc.finish()
-    }
-
-    fn regular_bins(bins: &[u8]) -> Vec<u8> {
-        let mut enc = CabacEncoder::new();
-        for &b in bins {
-            enc.encode_decision(0, 0, b);
-        }
-        enc.encode_terminate(true);
-        let mut out = enc.finish();
-        // The §9.3.4.3 range coder may renormalise past the committed
-        // bytes during the final bin reads; the flush guarantees any
-        // over-read sees 1-bits, so pad with 0xFF tail bytes so the
-        // bitreader never hits a hard end-of-stream for short streams.
-        out.extend_from_slice(&[0xFF; 4]);
-        out
-    }
+    use crate::cabac::regular_bins;
 
     /// §9.3.4.2.4 eq. 1438 — ctxInc is Min(Σ available-and-affine, 1).
     #[test]
@@ -359,7 +329,7 @@ mod tests {
     /// affine_flag reads a single bin and reflects it.
     #[test]
     fn read_flag_one_bin() {
-        let bs = regular_bins(&[1]);
+        let bs = regular_bins(&[(55, 0, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let f = read_affine_flag(
@@ -376,7 +346,7 @@ mod tests {
     /// affine_merge_idx (TR cMax=5): a leading 0 bin → value 0, one bin.
     #[test]
     fn read_merge_idx_zero() {
-        let bs = regular_bins(&[0]);
+        let bs = regular_bins(&[(56, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let v = read_affine_merge_idx(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
@@ -387,7 +357,7 @@ mod tests {
     /// affine_merge_idx (TR cMax=5): `1 1 0` → value 2, three bins.
     #[test]
     fn read_merge_idx_two() {
-        let bs = regular_bins(&[1, 1, 0]);
+        let bs = regular_bins(&[(56, 0, 1), (56, 1, 1), (56, 2, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let v = read_affine_merge_idx(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
@@ -399,8 +369,7 @@ mod tests {
     /// 0 once the prefix is full).
     #[test]
     fn read_merge_idx_saturates() {
-        // Per-bin ctxIdx = binIdx on the shared ctxTable 0 (baseline).
-        let bs = regular_bins_ctx(&[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
+        let bs = regular_bins(&[(56, 0, 1), (56, 1, 1), (56, 2, 1), (56, 3, 1), (56, 4, 1)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let v = read_affine_merge_idx(&mut eng, EipdCtx::new(false), &mut stats).unwrap();
@@ -411,7 +380,7 @@ mod tests {
     /// Merge branch of the full group: only affine_merge_idx is read.
     #[test]
     fn group_merge_branch() {
-        let bs = regular_bins_ctx(&[(0, 1), (1, 0)]); // merge_idx = 1 (TR: "1 0")
+        let bs = regular_bins(&[(56, 0, 1), (56, 1, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let d = read_affine_group(&mut eng, EipdCtx::new(false), true, true, false, &mut stats)
@@ -426,7 +395,7 @@ mod tests {
     #[test]
     fn group_amvp_bipred() {
         // mode_flag=1, L0:(mvp=0, mvd=1), L1:(mvp=1, mvd=0).
-        let bs = regular_bins(&[1, 0, 1, 1, 0]);
+        let bs = regular_bins(&[(57, 0, 1), (58, 0, 0), (59, 0, 1), (58, 0, 1), (60, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let d = read_affine_group(&mut eng, EipdCtx::new(false), false, true, true, &mut stats)
@@ -465,7 +434,7 @@ mod tests {
     /// AMVP branch, L0-only: no L1 flags consumed.
     #[test]
     fn group_amvp_l0_only() {
-        let bs = regular_bins(&[0, 1, 0]); // mode=0, L0:(mvp=1, mvd=0)
+        let bs = regular_bins(&[(57, 0, 0), (58, 0, 1), (59, 0, 0)]);
         let mut eng = CabacEngine::new(&bs).unwrap();
         let mut stats = AffineSyntaxStats::default();
         let d = read_affine_group(

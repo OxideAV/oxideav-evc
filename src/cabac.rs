@@ -1,11 +1,9 @@
 //! EVC CABAC parsing process (ISO/IEC 23094-1 §9.3).
 //!
 //! This module implements the binary arithmetic decoding engine and the
-//! binarization helpers used by `slice_data()` (§7.3.8). The Baseline
-//! `sps_cm_init_flag == 0` path uses a single ctxTable=0 / ctxIdx=0
-//! context per Annex A.3.2; the Main-profile `sps_cm_init_flag == 1`
-//! per-syntax-element initValue tables (Tables 40-90) live in
-//! [`crate::cabac_init`] alongside the §9.3.4.2 ctxInc helpers.
+//! binarization helpers used by `slice_data()` (§7.3.8). The context
+//! selector and the optional QP-dependent initialization tables live in
+//! [`crate::cabac_init`].
 //!
 //! ## Engine state (§9.3.4.3)
 //!
@@ -50,12 +48,8 @@ use crate::bitreader::BitReader;
 /// initType union, so 96 is a comfortable bound.
 pub const MAX_CTX_PER_TABLE: usize = 96;
 
-/// Maximum number of distinct `ctxTable` values referenced by the
-/// `sps_cm_init_flag == 1` path. The Main-profile tables 40 through 90
-/// of §9.3.5 are addressed by their spec table number, so we need
-/// indices 0..=90 — bumped to 91 here. With `sps_cm_init_flag == 0`
-/// every syntax element shares ctxTable 0, so the lower indices remain
-/// untouched in the Baseline path.
+/// The syntax-element tables are addressed by their ISO table
+/// numbers (40 through 90) in both initialization modes.
 pub const MAX_CTX_TABLES: usize = 91;
 
 /// One CABAC context variable (§9.3.2.2 outputs).
@@ -91,11 +85,7 @@ pub struct CabacEngine<'a> {
     br: BitReader<'a>,
     ivl_curr_range: u32,
     ivl_offset: u32,
-    /// `[ctxTable][ctxIdx]` — context variables. With `sps_cm_init_flag == 0`
-    /// only `[0][0]` is used (every regular bin lands on a single context).
-    /// The Main-profile path
-    /// ([`crate::cabac_init::init_main_profile_contexts`]) populates
-    /// `[40..=90][·]` from the §9.3.5 init tables.
+    /// Contexts indexed by syntax-element table and context index.
     ctx: Vec<Vec<ContextVar>>,
 }
 
@@ -856,6 +846,17 @@ pub fn init_contexts_from_init_value(init_value: u16, slice_qp: i32) -> ContextV
         (512 - pre) as u16
     };
     ContextVar { val_state, val_mps }
+}
+
+/// Encode a test sequence of (ISO table, context index, bin) triples.
+#[cfg(test)]
+pub(crate) fn regular_bins(bins: &[(usize, usize, u8)]) -> Vec<u8> {
+    let mut enc = CabacEncoder::new();
+    for &(table, idx, bin) in bins {
+        enc.encode_decision(table, idx, bin);
+    }
+    enc.encode_terminate(true);
+    enc.finish()
 }
 
 #[cfg(test)]
