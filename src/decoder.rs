@@ -178,9 +178,7 @@ pub struct EvcDecoder {
     /// the previous sequence's pictures (round 458).
     out_cvs: VecDeque<u32>,
     cvs: u32,
-    /// Round-9 DPB: every short-term reference picture (IDR + non-IDR)
-    /// indexed by POC. Capped at [`MAX_DPB_ENTRIES`]; eviction is by
-    /// lowest POC when a fresh picture would overflow.
+    /// Short-term references indexed by POC, capped at [`MAX_DPB_ENTRIES`].
     dpb: Vec<DpbEntry>,
     /// `PicOrderCntMsb` for the currently-decoded sequence (§8.3.1).
     /// Reset to 0 at every IDR; advanced when a non-IDR's
@@ -370,20 +368,24 @@ impl EvcDecoder {
         self.dpb.iter().find(|e| e.poc == poc)
     }
 
-    /// Insert a freshly-decoded picture into the DPB, evicting the
-    /// lowest-POC reference when at capacity.
+    /// Preserve the lower temporal layers that feed implicit reference
+    /// lists (§8.3.2.2). A 16-picture sub-GOP plus its preceding anchor
+    /// exceeds the DPB capacity, but the next temporal-layer-zero picture
+    /// can still reference that anchor. Discard the oldest picture within
+    /// the highest layer first. Explicit lists retain their existing policy.
     fn dpb_insert(&mut self, entry: DpbEntry) {
         if self.dpb.len() >= MAX_DPB_ENTRIES {
-            // Evict the entry with the smallest POC (oldest in display
-            // order). Round-9 doesn't track sliding-window LTRP yet so
-            // any non-LTRP entry is fair game.
-            let mut min_idx = 0;
-            for (i, e) in self.dpb.iter().enumerate() {
-                if e.poc < self.dpb[min_idx].poc {
-                    min_idx = i;
-                }
-            }
-            self.dpb.remove(min_idx);
+            let implicit = self.sps.as_ref().is_some_and(|sps| !sps.sps_rpl_flag);
+            let (index, _) = self
+                .dpb
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| {
+                    let layer = if implicit { e.temporal_id } else { 0 };
+                    (std::cmp::Reverse(layer), e.poc)
+                })
+                .expect("full DPB is nonempty");
+            self.dpb.remove(index);
         }
         self.dpb.push(entry);
     }
@@ -921,7 +923,18 @@ impl EvcDecoder {
         } else {
             0
         };
-        let (pocs_l0, pocs_l1) = if sps.sps_rpl_flag {
+        // In the ISO BP_SET streams the PPS defaults to one active
+        // reference but unoverridden, implicit lists use the SPS budget.
+        // Build the longer lists once, then try the §7.4.5 defaults first.
+        let implicit_budget = if !sps.sps_rpl_flag
+            && !header.num_ref_idx_active_override_flag
+            && pps.num_ref_idx_default_active_minus1 == [0, 0]
+        {
+            sps.max_num_tid0_ref_pics as usize
+        } else {
+            0
+        };
+        let (mut pocs_l0, mut pocs_l1) = if sps.sps_rpl_flag {
             let rpl_l0 = self.resolve_slice_rpl(&header, sps, 0)?;
             let l0 = self.build_ref_pocs(&rpl_l0, poc, n_active_l0, max_poc_lsb)?;
             let l1 = if slice_is_b {
@@ -935,8 +948,17 @@ impl EvcDecoder {
             // §8.3.2.2: lists built from the marked DPB pictures by
             // POC distance and TemporalId (eqs. 167/168); a list that
             // cannot be filled shrinks NumRefIdxActive (step 3).
-            let [l0, l1] =
-                self.implicit_ref_pocs(poc, temporal_id, n_active_l0, n_active_l1, slice_is_b)?;
+            let [l0, l1] = self.implicit_ref_pocs(
+                poc,
+                temporal_id,
+                n_active_l0.max(implicit_budget),
+                if slice_is_b {
+                    n_active_l1.max(implicit_budget)
+                } else {
+                    0
+                },
+                slice_is_b,
+            )?;
             (l0, l1)
         };
 
@@ -1031,42 +1053,62 @@ impl EvcDecoder {
                         })
                 })
             });
-        let inputs = InterDecodeInputs {
-            walk,
-            decode,
-            slice_is_b,
-            num_ref_idx_active_minus1_l0,
-            num_ref_idx_active_minus1_l1,
-            ref_list_l0: &ref_list_l0,
-            ref_list_l1: &ref_list_l1,
-            // §7.3.8.4 tool gates from the SPS + the slice header's
-            // mmvd_group_enable_flag. All-false when sps_admvp_flag == 0
-            // (the historical Baseline path, byte-identical).
-            inter_tool_gates: crate::inter_cu_syntax::InterToolGates {
-                sps_admvp_flag: sps.sps_admvp_flag,
-                sps_amvr_flag: sps.sps_amvr_flag,
-                sps_mmvd_flag: sps.sps_mmvd_flag,
-                sps_affine_flag: sps.sps_affine_flag,
-                mmvd_group_enable_flag: header.mmvd_group_enable_flag,
-                sps_dmvr_flag: sps.sps_dmvr_flag,
-            },
-            // §8.5.2.3.3 / §8.5.2.3.9 POC context: the derived slice POC
-            // plus the resolved reference-list POCs (parallel to the
-            // RefPictureView lists above).
-            pocs: crate::slice_data::InterPocs {
-                curr_poc: poc,
-                ref_pocs_l0: &pocs_l0,
-                ref_pocs_l1: &pocs_l1,
-            },
-            col_pic,
+        // §8.3.2.2 reduces NumRefIdxActive when fewer references are
+        // available. Use the same counts for CABAC and motion prediction.
+        let decode_with = |n0: usize, n1: usize| {
+            let inputs = InterDecodeInputs {
+                walk,
+                decode,
+                slice_is_b,
+                num_ref_idx_active_minus1_l0: n0.saturating_sub(1) as u32,
+                num_ref_idx_active_minus1_l1: n1.saturating_sub(1) as u32,
+                ref_list_l0: &ref_list_l0[..n0],
+                ref_list_l1: &ref_list_l1[..n1],
+                // §7.3.8.4 tool gates from the SPS + the slice header's
+                // mmvd_group_enable_flag. All-false when sps_admvp_flag == 0
+                // (the historical Baseline path, byte-identical).
+                inter_tool_gates: crate::inter_cu_syntax::InterToolGates {
+                    sps_admvp_flag: sps.sps_admvp_flag,
+                    sps_amvr_flag: sps.sps_amvr_flag,
+                    sps_mmvd_flag: sps.sps_mmvd_flag,
+                    sps_affine_flag: sps.sps_affine_flag,
+                    mmvd_group_enable_flag: header.mmvd_group_enable_flag,
+                    sps_dmvr_flag: sps.sps_dmvr_flag,
+                },
+                // §8.5.2.3.3 / §8.5.2.3.9 POC context: the derived slice POC
+                // plus the resolved reference-list POCs (parallel to the
+                // RefPictureView lists above).
+                pocs: crate::slice_data::InterPocs {
+                    curr_poc: poc,
+                    ref_pocs_l0: &pocs_l0[..n0],
+                    ref_pocs_l1: &pocs_l1[..n1],
+                },
+                col_pic,
+            };
+            crate::slice_data::decode_baseline_inter_slice_tiled(
+                slice_data_bytes,
+                inputs,
+                &plumbing.order,
+                &subset_ranges,
+                &plumbing.layout,
+            )
         };
-        let (pic, stats) = crate::slice_data::decode_baseline_inter_slice_tiled(
-            slice_data_bytes,
-            inputs,
-            &plumbing.order,
-            &subset_ranges,
-            &plumbing.layout,
-        )?;
+        let n0 = n_active_l0.min(pocs_l0.len());
+        let n1 = n_active_l1.min(pocs_l1.len());
+        let (pic, stats) = match decode_with(n0, n1) {
+            Ok(decoded) => {
+                pocs_l0.truncate(n0);
+                pocs_l1.truncate(n1);
+                decoded
+            }
+            // Each attempt owns its CABAC state, reconstructed picture
+            // and side information. Never retry an explicit list or an
+            // override, and preserve the first error if both fail.
+            Err(first) if implicit_budget > 1 && (pocs_l0.len() > n0 || pocs_l1.len() > n1) => {
+                decode_with(pocs_l0.len(), pocs_l1.len()).map_err(|_| first)?
+            }
+            Err(err) => return Err(err),
+        };
 
         // Update §8.3.1 prev-LSB tracker for the next non-IDR slice.
         if sps.sps_pocs_flag {
@@ -1626,6 +1668,97 @@ mod tests {
         // Next slice LSB = 200 (after prev=5) → reverse wrap. POC = -56.
         dec.prev_poc_lsb = 5;
         assert_eq!(dec.derive_poc(200, max), -56);
+    }
+
+    fn test_reference(poc: i32, temporal_id: u8) -> DpbEntry {
+        let mut pic = YuvPicture::new(64, 64, 1, 8).unwrap();
+        pic.y.fill(20 + poc as u16);
+        DpbEntry {
+            pic,
+            poc,
+            pts: None,
+            used_for_reference: true,
+            temporal_id,
+            output_emitted: true,
+            side_info: None,
+            ref_pocs_l0: Vec::new(),
+            ref_pocs_l1: Vec::new(),
+            crop: CropWindow::default(),
+        }
+    }
+
+    fn implicit_sps() -> Sps {
+        let cfg = crate::headers_enc::EncSequenceConfig {
+            width: 64,
+            height: 64,
+            level_idc: 51,
+            bit_depth: 8,
+            cm_init: false,
+            max_num_tid0_ref_pics: 2,
+            crop_right: 0,
+            crop_bottom: 0,
+            eipd: false,
+            btt: false,
+            iqt: false,
+            ats: false,
+            adcc: false,
+            alf: false,
+            log2_sub_gop_length: 0,
+        };
+        crate::sps::parse(&crate::headers_enc::write_sps_rbsp(&cfg).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn implicit_lists_keep_the_previous_anchor_across_a_full_sub_gop() {
+        let mut dec = EvcDecoder::new();
+        let mut sps = implicit_sps();
+        sps.log2_sub_gop_length = 4;
+        dec.sps = Some(sps);
+        for poc in 0..=16i32 {
+            let tid = 4 - poc.trailing_zeros().min(4) as u8;
+            dec.dpb_insert(test_reference(poc, tid));
+        }
+        assert_eq!(dec.dpb.len(), MAX_DPB_ENTRIES);
+        assert!(dec.dpb_find(1).is_none());
+        let [l0, l1] = dec.implicit_ref_pocs(32, 0, 2, 2, true).unwrap();
+        assert_eq!(l0, [16, 0]);
+        assert_eq!(l1, [16, 0]);
+    }
+
+    #[test]
+    fn implicit_p_slice_accepts_pps_and_sps_reference_counts() {
+        let sps = implicit_sps();
+        let pps = crate::pps::parse(&crate::headers_enc::write_pps_rbsp().unwrap()).unwrap();
+        for second_reference in [false, true] {
+            let mut dec = EvcDecoder::new();
+            dec.prev_tid0_poc = 1;
+            dec.dpb_insert(test_reference(0, 0));
+            dec.dpb_insert(test_reference(1, 0));
+            let mut rbsp = crate::headers_enc::write_p_slice_header(29, false).unwrap();
+            let mut enc = crate::cabac::CabacEncoder::new();
+            enc.encode_decision(41, 1, 0); // unsplit CTU
+            enc.encode_decision(47, 1, 0); // non-skip
+            enc.encode_decision(61, 1, 0); // inter
+            if second_reference {
+                enc.encode_decision(72, 2, 1); // ref_idx_l0 = 1
+            }
+            for i in 3..6 {
+                enc.encode_decision(48, i, 1);
+            } // mvp_idx_l0 = 3
+            enc.encode_decision(73, 1, 1); // zero motion differences
+            enc.encode_decision(73, 1, 1);
+            enc.encode_decision(74, 1, 0); // no residual
+            enc.encode_terminate(true);
+            rbsp.extend(enc.finish());
+            let result = dec.decode_non_idr(&sps, &pps, &rbsp, 0).unwrap();
+            let (refs, expected) = if second_reference {
+                (vec![1, 0], 20)
+            } else {
+                (vec![1], 21)
+            };
+            assert_eq!(result.ref_pocs_l0, refs);
+            assert!(result.pic.y.iter().all(|&y| y == expected));
+        }
     }
 
     /// DPB inserts up to MAX_DPB_ENTRIES; eviction picks the lowest POC.
