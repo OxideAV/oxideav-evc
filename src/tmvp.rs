@@ -202,7 +202,7 @@ pub fn constrain_scaled_mv(
     y_cb: i32,
     bounds: PicBounds,
 ) -> MotionVector {
-    clip_scaled_mv(mv, x_cb, y_cb, bounds, -PIC_PADDING_SIZE)
+    clip_scaled_mv(mv, x_cb, y_cb, bounds, -PIC_PADDING_SIZE, PIC_PADDING_SIZE)
 }
 
 fn clip_scaled_mv(
@@ -211,9 +211,10 @@ fn clip_scaled_mv(
     y_cb: i32,
     bounds: PicBounds,
     lower_target: i32,
+    upper_padding: i32,
 ) -> MotionVector {
     let clip = |component: i32, origin: i32, size: i32| {
-        let end = size.saturating_add(PIC_PADDING_SIZE);
+        let end = size.saturating_add(upper_padding);
         let pos = origin.saturating_add(component);
         if pos < -PIC_PADDING_SIZE {
             lower_target.saturating_sub(origin)
@@ -280,8 +281,9 @@ pub struct CollocatedResult {
 ///
 /// The §8.5.2.3.5 boundary test applies after scaling. ISO/IEC 23094-4
 /// ADMVP_B, MMVD_B and MMVD_C place a component below the lower edge
-/// at +144 relative to the picture origin. The printed equations 508
-/// and 509 instead target −144, as implemented by [`constrain_scaled_mv`].
+/// at +144 relative to the picture origin. ADMVP_B and ADMVP_G clip
+/// positive overruns to the last sample of the padded width or height.
+/// [`constrain_scaled_mv`] retains the printed limits in equations 508–511.
 pub fn tmvp_collocated_mv(
     col: CollocatedMv,
     poc: PocContext,
@@ -313,7 +315,14 @@ pub fn tmvp_collocated_mv(
             x: scale_component(sf, mv.x),
             y: scale_component(sf, mv.y),
         };
-        Some(clip_scaled_mv(scaled, x_cb, y_cb, bounds, PIC_PADDING_SIZE))
+        Some(clip_scaled_mv(
+            scaled,
+            x_cb,
+            y_cb,
+            bounds,
+            PIC_PADDING_SIZE,
+            PIC_PADDING_SIZE - 1,
+        ))
     };
 
     let mvp_l0 = derive(
@@ -939,6 +948,29 @@ mod tests {
         // L0 lands one unit outside on both axes. L1 hits the edge exactly.
         assert_eq!(res.mvp_l0, MotionVector::quarter_pel(-8, -144));
         assert_eq!(res.mvp_l1, MotionVector::quarter_pel(-296, -432));
+    }
+
+    #[test]
+    fn collocated_motion_stops_at_the_last_padded_sample() {
+        // At 1920×1080 the final padded coordinates are (2063, 1223).
+        // These origins exercise the ADMVP_B right and bottom limits.
+        let poc = PocContext {
+            curr_poc_diff_l0: 16,
+            curr_poc_diff_l1: 16,
+            col_poc_diff_l0: 16,
+            col_poc_diff_l1: 16,
+        };
+        let col = CollocatedMv {
+            pred_flag_l0: true,
+            pred_flag_l1: true,
+            ref_idx_l0: 0,
+            ref_idx_l1: 0,
+            mv_l0: MotionVector::quarter_pel(2048, 968),
+            mv_l1: MotionVector::quarter_pel(2046, 966),
+        };
+        let res = tmvp_collocated_mv(col, poc, 16, 256, bounds());
+        assert_eq!(res.mvp_l0, MotionVector::quarter_pel(2047, 967));
+        assert_eq!(res.mvp_l1, col.mv_l1);
     }
 
     /// §8.5.2.3.3 central position succeeds first — bottom/side never
