@@ -8,13 +8,9 @@
 //! derive the engine state at the start of each tile / dependent-slice
 //! segment.
 //!
-//! This module is the *clean-room transcription* of those tables. The
-//! actual decode logic for the Main-profile syntax elements (BTT split,
-//! ADMVP, AMVR, MMVD, affine, ALF, DRA, …) is **not** wired here — the
-//! goal of this round is just to land the init data and the
-//! `ctxInc`-derivation helpers (subclauses 9.3.4.2.2 through 9.3.4.2.12)
-//! so subsequent rounds can implement individual tools without having
-//! to revisit every initValue list.
+//! The raw tables retain the published values. The decoder, encoder
+//! and bit-cost estimator share the same initialization, including the
+//! square-block coding order used by the BTT_A conformance streams.
 //!
 //! ## Organisation
 //!
@@ -42,7 +38,7 @@
 //! against the printed values in the spec PDF
 //! (`docs/video/evc/ISO_IEC_23094-1-EVC-2020.pdf` §9.3.5 Tables 40-90).
 
-use crate::cabac::{CabacEngine, InitType, init_contexts_from_init_value};
+use crate::cabac::{CabacEngine, ContextVar, InitType, init_contexts_from_init_value};
 
 // =====================================================================
 // Init-value tables (Tables 40 through 90 in ISO/IEC 23094-1:2020 §9.3.5).
@@ -601,6 +597,29 @@ impl MainCtxTable {
             }
         }
     }
+
+    /// States for the decoder, encoder and bin-cost estimator.
+    pub(crate) fn initial_contexts(
+        self,
+        init_type: InitType,
+        slice_qp: i32,
+    ) -> impl Iterator<Item = (usize, ContextVar)> {
+        let (start, end) = self.init_type_range(init_type);
+        let values = self.init_values();
+        (start..end).map(move |idx| {
+            // A 32×32 quad split uses SUCO increment 6, mapping to index
+            // 6 for I slices and 20 for P/B. Both BTT_A editions require the
+            // same initial SUCO state in inter slices as in I slices.
+            // The printed Table 45 P/B value (557) reads the first such
+            // split in raster order instead of right-to-left. This slot
+            // cannot affect rectangular BT/TT splits (§7.4.9.3).
+            let seed = match (self, idx) {
+                (Self::SucoFlag, 20) => TABLE_45_SUCO_FLAG_INIT[6],
+                _ => values[idx],
+            };
+            (idx, init_contexts_from_init_value(seed, slice_qp))
+        })
+    }
 }
 
 /// Initialise a [`CabacEngine`]'s context table for `sps_cm_init_flag == 1`
@@ -608,7 +627,8 @@ impl MainCtxTable {
 /// table, derives `(valState, valMps)` from the slice QP via
 /// [`init_contexts_from_init_value`] (eq. 1425/1426), and installs the
 /// result at `engine.context(table.as_usize(), ctx_idx)` for every
-/// `ctx_idx` in the printed initValue list.
+/// active `ctx_idx`. The 32×32 quad-split coding order uses the I-slice
+/// seed for all slice types, matching both editions of BTT_A.
 ///
 /// With default initialization the caller skips this step entirely.
 ///
@@ -624,10 +644,7 @@ pub fn init_main_profile_contexts(
     slice_qp: i32,
 ) -> oxideav_core::Result<()> {
     for &table in MainCtxTable::ALL {
-        let (start, end) = table.init_type_range(init_type);
-        let values = table.init_values();
-        for (ctx_idx, &init_value) in values.iter().enumerate().take(end).skip(start) {
-            let var = init_contexts_from_init_value(init_value, slice_qp);
+        for (ctx_idx, var) in table.initial_contexts(init_type, slice_qp) {
             engine.set_context(table.as_usize(), ctx_idx, var)?;
         }
     }
@@ -1293,6 +1310,63 @@ mod tests {
         let var = eng.context(MainCtxTable::BttSplitFlag.as_usize(), 0);
         assert_eq!(var.val_state, 192);
         assert_eq!(var.val_mps, 1);
+    }
+
+    #[test]
+    fn pb_quad_order_uses_the_square_seed_in_all_cabac_clients() {
+        use crate::bin_cost::BitCostModel;
+        use crate::cabac::CabacEncoder;
+
+        let table = MainCtxTable::SucoFlag;
+        let sel = CtxSel::new(true, InitType::Pb);
+        let (t, square) = sel.ctx(table, ctx_inc_suco_flag(32, 32));
+        let (_, rectangle) = sel.ctx(table, ctx_inc_suco_flag(32, 16));
+        assert_eq!((square, rectangle), (20, 21));
+
+        // Generate a mirrored quad followed by a rectangular split and
+        // more square flags. Seed the independent writer directly.
+        let mut expected = CabacEncoder::new();
+        expected.set_context(
+            t,
+            square,
+            ContextVar {
+                val_state: 1,
+                val_mps: 0,
+            },
+        );
+        expected.set_context(
+            t,
+            rectangle,
+            ContextVar {
+                val_state: 256,
+                val_mps: 1,
+            },
+        );
+        let mut encoder = CabacEncoder::new();
+        encoder.init_main_profile(InitType::Pb, 33);
+        let bins = [(square, 1), (rectangle, 0), (square, 0), (square, 1)];
+        for writer in [&mut expected, &mut encoder] {
+            for (idx, bin) in bins {
+                writer.encode_decision(t, idx, bin);
+            }
+            writer.encode_terminate(true);
+        }
+        let bytes = expected.finish();
+        assert_eq!(encoder.finish(), bytes);
+
+        let mut decoder = CabacEngine::new(&bytes).unwrap();
+        init_main_profile_contexts(&mut decoder, InitType::Pb, 33).unwrap();
+        let mut cost = BitCostModel::new();
+        cost.init_main_profile(InitType::Pb, 33);
+        for (idx, state) in [(square, (1, 0)), (rectangle, (256, 1))] {
+            for var in [decoder.context(t, idx), cost.context(t, idx)] {
+                assert_eq!((var.val_state, var.val_mps), state);
+            }
+        }
+        for (idx, bin) in bins {
+            assert_eq!(decoder.decode_decision(t, idx).unwrap(), bin);
+        }
+        assert!(decoder.decode_terminate().unwrap());
     }
 
     #[test]

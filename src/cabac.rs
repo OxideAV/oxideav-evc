@@ -709,10 +709,7 @@ impl CabacEncoder {
     pub fn init_main_profile(&mut self, init_type: InitType, slice_qp: i32) {
         use crate::cabac_init::MainCtxTable;
         for &table in MainCtxTable::ALL {
-            let (start, end) = table.init_type_range(init_type);
-            let values = table.init_values();
-            for (ctx_idx, &init_value) in values.iter().enumerate().take(end).skip(start) {
-                let var = init_contexts_from_init_value(init_value, slice_qp);
+            for (ctx_idx, var) in table.initial_contexts(init_type, slice_qp) {
                 self.set_context(table.as_usize(), ctx_idx, var);
             }
         }

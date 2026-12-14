@@ -22,10 +22,7 @@
 //! on every platform. This is what keeps the MD5-pinned stream fixtures
 //! honest across CI hosts.
 
-use crate::cabac::{
-    BinSink, ContextVar, InitType, MAX_CTX_PER_TABLE, MAX_CTX_TABLES,
-    init_contexts_from_init_value, next_state,
-};
+use crate::cabac::{BinSink, ContextVar, InitType, MAX_CTX_PER_TABLE, MAX_CTX_TABLES, next_state};
 use crate::cabac_init::MainCtxTable;
 
 /// Fixed-point (Q16) `−log2( s / 512 )` for `s ∈ 1..=512`; entry 0 is
@@ -104,11 +101,8 @@ impl BitCostModel {
     /// same table set `CabacEncoder::init_main_profile` installs.
     pub fn init_main_profile(&mut self, init_type: InitType, slice_qp: i32) {
         for &table in MainCtxTable::ALL {
-            let (start, end) = table.init_type_range(init_type);
-            let values = table.init_values();
-            for (ctx_idx, &init_value) in values.iter().enumerate().take(end).skip(start) {
-                self.ctx[table.as_usize()][ctx_idx] =
-                    init_contexts_from_init_value(init_value, slice_qp);
+            for (ctx_idx, var) in table.initial_contexts(init_type, slice_qp) {
+                self.ctx[table.as_usize()][ctx_idx] = var;
             }
         }
     }
