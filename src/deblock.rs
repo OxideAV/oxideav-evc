@@ -963,6 +963,51 @@ fn addb_filter_strong(
     q[2] = q2n.clamp(0, max_val);
 }
 
+/// A dual-tree chroma block spans multiple luma leaves. Mark edges
+/// inside it on the same 4×4 grid used for boundary strength.
+#[derive(Default)]
+pub(crate) struct ChromaBlocks {
+    interior: Vec<u8>,
+}
+
+impl ChromaBlocks {
+    const VERTICAL: u8 = 1;
+    const HORIZONTAL: u8 = 2;
+
+    pub(crate) fn record(&mut self, grid: &SideInfoGrid, x: u32, y: u32, log2_w: u32, log2_h: u32) {
+        if self.interior.is_empty() {
+            self.interior.resize(grid.cells.len(), 0);
+        }
+        let (left, top) = ((x >> 2) as usize, (y >> 2) as usize);
+        let right = (left + (1 << (log2_w - 2))).min(grid.w_cells);
+        let bottom = (top + (1 << (log2_h - 2))).min(grid.h_cells);
+        for row in top..bottom {
+            for col in left..right {
+                self.interior[row * grid.w_cells + col] =
+                    if col > left { Self::VERTICAL } else { 0 }
+                        | if row > top { Self::HORIZONTAL } else { 0 };
+            }
+        }
+    }
+
+    fn internal(&self, grid: &SideInfoGrid, x: u32, y: u32, vertical: bool) -> bool {
+        let index = (y >> 2) as usize * grid.w_cells + (x >> 2) as usize;
+        let mask = if vertical {
+            Self::VERTICAL
+        } else {
+            Self::HORIZONTAL
+        };
+        self.interior.get(index).is_some_and(|v| v & mask != 0)
+    }
+}
+
+pub(crate) struct AddbChroma<'a> {
+    pub offsets: [i32; 2],
+    pub iqt: bool,
+    pub table: Option<&'a crate::dra::ChromaQpTable>,
+    pub blocks: &'a ChromaBlocks,
+}
+
 /// §8.8.3.3 — filter one coding-block boundary edge (the left edge for
 /// EDGE_VER, the top edge for EDGE_HOR) of the CB at luma `(x_cb,
 /// y_cb)` with the given **luma** log2 dimensions, on plane `c_idx`.
@@ -979,8 +1024,7 @@ fn addb_filter_cb_edge(
     log2_cb_height: u32,
     c_idx: u32,
     vertical: bool,
-    cb_qp_offset: i32,
-    cr_qp_offset: i32,
+    chroma: &AddbChroma<'_>,
 ) -> u32 {
     // 4:2:0 only (ChromaArrayType == 1): chroma runs the
     // chromaStyleFilteringFlag == 1 branch.
@@ -1039,18 +1083,27 @@ fn addb_filter_cb_edge(
         if bs == 0 {
             continue;
         }
-        // Per-CU QP (§8.8.3.5): chroma edges take the co-located luma
-        // CU's QpY plus the slice chroma offset (the crate's chroma-QP
-        // simplification, mirroring the §8.8.2 path).
-        let qp_off = match c_idx {
-            1 => cb_qp_offset,
-            2 => cr_qp_offset,
-            _ => 0,
+        if chroma_style && chroma.blocks.internal(grid, xq_l, yq_l, vertical) {
+            continue;
+        }
+        // §8.8.3.5 uses the component QP on each side of the edge.
+        // Remove the bit-depth offset from Qp′ before averaging (1233).
+        let component_qp = |x: u32, y: u32| {
+            let qp_y = i32::from(grid.at((x >> 2) as usize, (y >> 2) as usize).qp_y);
+            if c_idx == 0 {
+                return qp_y;
+            }
+            let table = chroma.table.map(|t| if c_idx == 1 { &t.cb } else { &t.cr });
+            crate::dequant::qp_prime_c_with_table(
+                qp_y,
+                chroma.offsets[(c_idx - 1) as usize],
+                bit_depth,
+                chroma.iqt,
+                table,
+            ) - 6 * (bit_depth as i32 - 8)
         };
-        let qp_p =
-            (grid.at((xp_l >> 2) as usize, (yp_l >> 2) as usize).qp_y as i32 + qp_off).clamp(0, 51);
-        let qp_q =
-            (grid.at((xq_l >> 2) as usize, (yq_l >> 2) as usize).qp_y as i32 + qp_off).clamp(0, 51);
+        let qp_p = component_qp(xp_l, yp_l);
+        let qp_q = component_qp(xq_l, yq_l);
         for d in 0..group {
             // Component-domain line coordinates.
             let (line_x, line_y) = if vertical {
@@ -1172,7 +1225,9 @@ fn addb_filter_cb_edge(
 /// grid's covering-CU geometry), with the §8.8.3.2 `splitTH` split for
 /// blocks wider/taller than the maximum transform size. Only edges on
 /// the 8×8 luma grid are filtered (§8.8.3.1). Returns the number of
-/// filtered sample lines.
+/// filtered sample lines. This helper assumes Table 6 chroma QP
+/// mapping and a common partition for all three planes. The decoder
+/// also passes the signalled QP mapping and dual-tree partitions.
 #[allow(clippy::too_many_arguments)]
 pub fn addb_deblock_picture(
     pic: &mut crate::picture::YuvPicture,
@@ -1182,6 +1237,29 @@ pub fn addb_deblock_picture(
     max_tb_log2_size_y: u32,
     cb_qp_offset: i32,
     cr_qp_offset: i32,
+) -> u32 {
+    addb_deblock_picture_with_chroma(
+        pic,
+        grid,
+        offsets,
+        ctb_log2_size_y,
+        max_tb_log2_size_y,
+        &AddbChroma {
+            offsets: [cb_qp_offset, cr_qp_offset],
+            iqt: true,
+            table: None,
+            blocks: &ChromaBlocks::default(),
+        },
+    )
+}
+
+pub(crate) fn addb_deblock_picture_with_chroma(
+    pic: &mut crate::picture::YuvPicture,
+    grid: &SideInfoGrid,
+    offsets: AddbOffsets,
+    ctb_log2_size_y: u32,
+    max_tb_log2_size_y: u32,
+    chroma_params: &AddbChroma<'_>,
 ) -> u32 {
     let chroma = pic.chroma_format_idc != 0;
     let mut filtered = 0u32;
@@ -1216,20 +1294,17 @@ pub fn addb_deblock_picture(
                     planes.push(2);
                 }
                 for c_idx in planes {
-                    // §8.8.3.2 splitTH: split over-wide/tall blocks into
-                    // two boundary invocations.
-                    let split_th = if c_idx == 0 {
-                        max_tb_log2_size_y
-                    } else {
-                        max_tb_log2_size_y - 1
-                    };
+                    // §8.8.3.2 compares the component size against its
+                    // transform limit. For 4:2:0 both lose one bit, so
+                    // both planes split at the same luma coordinates.
+                    let split_th = max_tb_log2_size_y;
                     let mut calls: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(2);
                     if vertical && log2_w > split_th {
-                        calls.push((x0, y0, log2_w >> 1, log2_h));
-                        calls.push((x0 + (1 << split_th), y0, log2_w >> 1, log2_h));
+                        calls.push((x0, y0, log2_w - 1, log2_h));
+                        calls.push((x0 + (1 << split_th), y0, log2_w - 1, log2_h));
                     } else if !vertical && log2_h > split_th {
-                        calls.push((x0, y0, log2_w, log2_h >> 1));
-                        calls.push((x0, y0 + (1 << split_th), log2_w, log2_h >> 1));
+                        calls.push((x0, y0, log2_w, log2_h - 1));
+                        calls.push((x0, y0 + (1 << split_th), log2_w, log2_h - 1));
                     } else {
                         calls.push((x0, y0, log2_w, log2_h));
                     }
@@ -1255,8 +1330,7 @@ pub fn addb_deblock_picture(
                             lh,
                             c_idx,
                             vertical,
-                            cb_qp_offset,
-                            cr_qp_offset,
+                            chroma_params,
                         );
                     }
                 }
@@ -1376,6 +1450,79 @@ mod tests {
                     "tile-boundary chroma edge must stay unfiltered at ({i}, {j})"
                 );
             }
+        }
+    }
+
+    fn addb_chroma_step(width: u32, step: u16, split: bool) -> (YuvPicture, SideInfoGrid) {
+        let mut pic = YuvPicture::new(width, 8, 1, 8).unwrap();
+        let mut grid = SideInfoGrid::new(width, 8);
+        for (i, sample) in pic.cb.iter_mut().enumerate() {
+            *sample = if i % (width as usize / 2) < width as usize / 4 {
+                90
+            } else {
+                90 + step
+            };
+        }
+        pic.cr.clone_from(&pic.cb);
+        let block = if split { width / 2 } else { width };
+        for x in (0..width).step_by(block as usize) {
+            grid.stamp_block(
+                x,
+                0,
+                block,
+                8,
+                CuSideInfo {
+                    cu_x0: x as u16,
+                    cu_log2_w: block.ilog2() as u8,
+                    cu_log2_h: 3,
+                    qp_y: 40,
+                    ..Default::default()
+                },
+            );
+        }
+        (pic, grid)
+    }
+
+    #[test]
+    fn addb_maps_chroma_qp_before_threshold_selection() {
+        // Table 6 maps QpY 40 to 38 (alpha 63). The +2 Cr offset
+        // maps to 40 (alpha 80). Only Cr can filter a step of 70.
+        let (mut pic, grid) = addb_chroma_step(16, 70, true);
+        let before = pic.cb.clone();
+        addb_deblock_picture(&mut pic, &grid, AddbOffsets::default(), 5, 5, 0, 2);
+        assert_eq!(pic.cb, before);
+        assert_ne!(pic.cr, before);
+    }
+
+    #[test]
+    fn addb_chroma_split_uses_component_dimensions() {
+        // A 32-wide luma block has a 16-wide chroma block. Both
+        // fit one transform when MaxTbLog2SizeY is 5.
+        let (mut pic, grid) = addb_chroma_step(32, 6, false);
+        let before = pic.cb.clone();
+        addb_deblock_picture(&mut pic, &grid, AddbOffsets::default(), 5, 5, 0, 0);
+        assert_eq!(pic.cb, before);
+        assert_eq!(pic.cr, before);
+    }
+
+    #[test]
+    fn addb_dual_tree_excludes_interior_luma_edges_from_chroma() {
+        let (mut pic, grid) = addb_chroma_step(16, 6, true);
+        let before = pic.cb.clone();
+        let mut blocks = ChromaBlocks::default();
+        // Only the top half has one chroma block spanning both
+        // luma leaves. The bottom edge segments still filter.
+        blocks.record(&grid, 0, 0, 4, 2);
+        let chroma = AddbChroma {
+            offsets: [0, 0],
+            iqt: true,
+            table: None,
+            blocks: &blocks,
+        };
+        addb_deblock_picture_with_chroma(&mut pic, &grid, AddbOffsets::default(), 5, 5, &chroma);
+        for plane in [&pic.cb, &pic.cr] {
+            assert_eq!(plane[..16], before[..16]);
+            assert_ne!(plane[16..], before[16..]);
         }
     }
 
