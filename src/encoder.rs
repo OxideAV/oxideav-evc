@@ -45,7 +45,8 @@
 //!   on flush. Use `pass=2` with the same `stats` path and a `bitrate`
 //!   to plan QPs for the second pass. The optional `vbv` capacity is
 //!   measured in bits and defaults to one second of the target rate.
-//!   Extra frames use the last planned QP.
+//!   The encoder may try a second QP on the last planned frame to
+//!   reduce the final rate error. Extra frames use the last planned QP.
 
 use std::collections::VecDeque;
 
@@ -851,6 +852,39 @@ impl EvcEncoder {
         Ok(())
     }
 
+    /// The last planned picture has no successor to absorb a rate error.
+    /// Try one correction using the measured access-unit size and the
+    /// current slope. Keep the bytes and reconstruction together, before
+    /// committing either candidate to the DPB or rate-control history.
+    fn encode_with_budget<T>(
+        &self,
+        qp: i32,
+        encode: impl Fn(i32) -> Result<(Vec<u8>, T)>,
+    ) -> Result<(i32, Vec<u8>, T)> {
+        let (data, recon) = encode(qp)?;
+        if let Some(tp) = &self.two_pass
+            && self.frame_idx.checked_add(1) == Some(tp.stats.len() as u64)
+        {
+            let budget = (tp.target_total - tp.actual_so_far)
+                .min(tp.fullness)
+                .max(8.0);
+            let bits = data.len() as f64 * 8.0;
+            // Bound the correction to one quantizer step doubling or halving.
+            let delta = (log2_ratio(bits / budget) / tp.slope).round() as i32;
+            let retry_qp = (qp + delta.clamp(-6, 6)).clamp(0, 51);
+            if retry_qp != qp {
+                let (retry_data, retry_recon) = encode(retry_qp)?;
+                let retry_bits = retry_data.len() as f64 * 8.0;
+                if retry_bits <= tp.fullness.max(bits)
+                    && (retry_bits - budget).abs() < (bits - budget).abs()
+                {
+                    return Ok((retry_qp, retry_data, retry_recon));
+                }
+            }
+        }
+        Ok((qp, data, recon))
+    }
+
     /// Code one picture (IDR or inter at `temporal_id`) and queue its
     /// packet: the QP pick (rate control, then the TemporalId cascade),
     /// the encode, the rate-control feedback and the first-pass record.
@@ -868,25 +902,28 @@ impl EvcEncoder {
             (None, None) => self.qp,
         };
         let frame_qp = (base_qp + i32::from(temporal_id)).min(51);
-        let data = if is_idr {
-            let (data, recon, _stats) = encode_idr_au_coded_gop(
-                src,
-                frame_qp,
-                IntraToolset {
-                    deblock: self.deblock,
-                    cm_init: self.cm_init,
-                    eipd: self.eipd,
-                    btt: self.btt,
-                    iqt: self.iqt,
-                    ats: self.ats,
-                    adcc: self.adcc,
-                    alf: self.alf,
-                    aq: self.aq,
-                },
-                self.refs,
-                self.sub_gop_log2,
-                (self.coded_w - self.width, self.coded_h - self.height),
-            )?;
+        let (frame_qp, data) = if is_idr {
+            let (qp, data, recon) = self.encode_with_budget(frame_qp, |frame_qp| {
+                let (data, recon, _stats) = encode_idr_au_coded_gop(
+                    src,
+                    frame_qp,
+                    IntraToolset {
+                        deblock: self.deblock,
+                        cm_init: self.cm_init,
+                        eipd: self.eipd,
+                        btt: self.btt,
+                        iqt: self.iqt,
+                        ats: self.ats,
+                        adcc: self.adcc,
+                        alf: self.alf,
+                        aq: self.aq,
+                    },
+                    self.refs,
+                    self.sub_gop_log2,
+                    (self.coded_w - self.width, self.coded_h - self.height),
+                )?;
+                Ok((data, recon))
+            })?;
             // §8.3.1 eqs. 155/156 + the IDR DPB flush.
             self.dpb.clear();
             if let Some(log) = &mut self.recon_log {
@@ -901,7 +938,7 @@ impl EvcEncoder {
             });
             self.poc_anchor = 0;
             self.prev_doc_offset = -1;
-            data
+            (qp, data)
         } else {
             self.encode_inter_picture(src, pts, frame_qp, temporal_id)?
         };
@@ -940,7 +977,7 @@ impl EvcEncoder {
         pts: Option<i64>,
         frame_qp: i32,
         temporal_id: u8,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(i32, Vec<u8>)> {
         let sub_gop_len = 1i32 << self.sub_gop_log2;
         let (poc, doc_offset, next_anchor) = derive_poc_with_anchor(
             self.poc_anchor,
@@ -1018,45 +1055,58 @@ impl EvcEncoder {
             find(pocs_l0[0])?.side_info.as_ref(),
             col.as_ref().map(|c| c.grid),
         ];
-        let out = encode_inter_slice_with_grids(
-            src,
-            InterEncInputs {
-                refs_l0: &refs_l0,
-                refs_l1: &refs_l1,
-                slice_is_b: is_b,
-                curr_poc: poc,
-                col,
-                slice_qp: frame_qp,
-                deblock: self.deblock,
-                cm_init: self.cm_init,
-                eipd: self.eipd,
-                btt: self.btt,
-                iqt: self.iqt,
-                ats: self.ats,
-                adcc: self.adcc,
-                alf: self.alf,
-                aq: self.aq,
-            },
-            temporal,
-        )?;
-        let off = iqt_chroma_qp_offset(frame_qp, self.iqt);
-        let alf_fields = out.alf.as_ref().and_then(SliceAlfFields::of);
-        let mut slice_rbsp = write_inter_slice_header_alf(
-            is_b,
-            [refs_l0.len() as u32, refs_l1.len() as u32],
-            frame_qp as u32,
-            self.deblock,
-            off,
-            off,
-            self.alf,
-            alf_fields,
-        )?;
-        slice_rbsp.extend_from_slice(&out.payload);
-        let mut data = Vec::new();
-        if let Some(p) = &out.alf {
-            append_length_prefixed_nal_tid(&mut data, NalUnitType::Aps, temporal_id, &p.aps_rbsp);
-        }
-        append_length_prefixed_nal_tid(&mut data, NalUnitType::NonIdr, temporal_id, &slice_rbsp);
+        let (qp, data, out) = self.encode_with_budget(frame_qp, |frame_qp| {
+            let out = encode_inter_slice_with_grids(
+                src,
+                InterEncInputs {
+                    refs_l0: &refs_l0,
+                    refs_l1: &refs_l1,
+                    slice_is_b: is_b,
+                    curr_poc: poc,
+                    col,
+                    slice_qp: frame_qp,
+                    deblock: self.deblock,
+                    cm_init: self.cm_init,
+                    eipd: self.eipd,
+                    btt: self.btt,
+                    iqt: self.iqt,
+                    ats: self.ats,
+                    adcc: self.adcc,
+                    alf: self.alf,
+                    aq: self.aq,
+                },
+                temporal,
+            )?;
+            let off = iqt_chroma_qp_offset(frame_qp, self.iqt);
+            let alf_fields = out.alf.as_ref().and_then(SliceAlfFields::of);
+            let mut slice_rbsp = write_inter_slice_header_alf(
+                is_b,
+                [refs_l0.len() as u32, refs_l1.len() as u32],
+                frame_qp as u32,
+                self.deblock,
+                off,
+                off,
+                self.alf,
+                alf_fields,
+            )?;
+            slice_rbsp.extend_from_slice(&out.payload);
+            let mut data = Vec::new();
+            if let Some(p) = &out.alf {
+                append_length_prefixed_nal_tid(
+                    &mut data,
+                    NalUnitType::Aps,
+                    temporal_id,
+                    &p.aps_rbsp,
+                );
+            }
+            append_length_prefixed_nal_tid(
+                &mut data,
+                NalUnitType::NonIdr,
+                temporal_id,
+                &slice_rbsp,
+            );
+            Ok((data, out))
+        })?;
         if let Some(log) = &mut self.recon_log {
             log.push((pts, out.recon.clone()));
         }
@@ -1069,7 +1119,7 @@ impl EvcEncoder {
         });
         self.poc_anchor = next_anchor;
         self.prev_doc_offset = doc_offset;
-        Ok(data)
+        Ok((qp, data))
     }
 }
 
@@ -2432,6 +2482,12 @@ mod tests {
     /// decoder, and the option surface refuses inconsistent requests.
     #[test]
     fn two_pass_hits_target_and_round_trips() {
+        for trained in [false, true] {
+            check_two_pass(trained);
+        }
+    }
+
+    fn check_two_pass(trained: bool) {
         let (w, h) = (96u32, 64u32);
         let frames = 24usize;
         let stats =
@@ -2441,6 +2497,9 @@ mod tests {
         let run = |extra: &[(&'static str, &'static str)]| -> usize {
             let mut p = params(w, h);
             p.options.insert("gop", "8");
+            if trained {
+                p.options.insert("cm_init", "1");
+            }
             p.options.insert("refs", "2");
             p.options.insert("qp", "18"); // leave headroom for both half and double rate
             for (k, v) in extra {
