@@ -1137,9 +1137,14 @@ pub fn derive_alf_classification_with(
             };
 
             // hvd1 / hvd0 and the diagonal-vs-HV branch (eq. 1310-1314).
-            // Use i64 for the cross products to avoid i32 overflow on large
-            // CTBs / high bit depths.
-            let diag_dominant = (d1 as i64) * (hv0 as i64) > (hv1 as i64) * (d0 as i64);
+            // BOUNDARY_E uses signed 32-bit products for Main profile.
+            // Overflow changes the selected direction on steep edges.
+            // Keep the widened comparison for higher sample depths.
+            let diag_dominant = if bit_depth == 10 {
+                d1.wrapping_mul(hv0) > hv1.wrapping_mul(d0)
+            } else {
+                i64::from(d1) * i64::from(hv0) > i64::from(hv1) * i64::from(d0)
+            };
             let (hvd1, hvd0) = if diag_dominant { (d1, d0) } else { (hv1, hv0) };
             let dir1 = if diag_dominant { dir_d } else { dir_hv };
             let dir2 = if diag_dominant { dir_hv } else { dir_d };
@@ -2566,6 +2571,19 @@ mod tests {
                 derive_alf_classification_with(|x, y| 128 + (x & 1) * h + (y & 1) * v, 4, 4, 10);
             assert_eq!(cls.filt_idx_at(0, 0) / 5, group, "h={h} v={v}");
         }
+    }
+
+    #[test]
+    fn main_profile_classification_uses_signed_32_bit_products() {
+        // Alternating rows give vertical and diagonal sums of 51,200
+        // and horizontal sum zero. The second cross product exceeds
+        // i32::MAX. The signed comparison selects equal diagonals.
+        let classify = |depth| {
+            derive_alf_classification_with(|_, y| 300 + 400 * (y & 1), 4, 4, depth)
+                .filt_idx_at(0, 0)
+        };
+        assert_eq!(classify(10), 4);
+        assert_eq!(classify(12), 24);
     }
 
     #[test]
