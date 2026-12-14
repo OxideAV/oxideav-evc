@@ -11,8 +11,10 @@
 //! `1 / s` QP steps). The second pass starts with [`DEFAULT_SLOPE`]
 //! and refines the estimate online. Each frame coded at a different
 //! QP from the first pass provides a direct slope observation
-//! `log2(bits_1 / bits_2) / (qp_2 − qp_1)`. The updated estimate
-//! determines the QPs of the remaining frames.
+//! `log2(bits_1 / bits_2) / (qp_2 − qp_1)`. The encoder weights each
+//! observation by the absolute QP difference and decays accumulated
+//! weight by 1/8 per observation. This limits the influence of noisy
+//! single-step estimates on the remaining frames.
 //!
 //! ## Plan
 //!

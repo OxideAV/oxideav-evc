@@ -526,7 +526,7 @@ pub fn make_evc_encoder(params: &CodecParameters) -> Result<EvcEncoder> {
                     actual_so_far: 0.0,
                     fullness: buf.vbv,
                     slope: DEFAULT_SLOPE,
-                    slope_obs: 0,
+                    slope_weight: 0.0,
                     last_qp: qp,
                 }),
             )
@@ -663,7 +663,7 @@ struct TwoPass {
     actual_so_far: f64,
     fullness: f64,
     slope: f64,
-    slope_obs: u32,
+    slope_weight: f64,
     last_qp: i32,
 }
 
@@ -706,9 +706,14 @@ impl TwoPass {
             if dq != 0 && bits > 0.0 && st.bits > 0.0 {
                 let obs = (log2_ratio(st.bits / bits) / f64::from(dq))
                     .clamp(SLOPE_RANGE.0, SLOPE_RANGE.1);
-                self.slope_obs += 1;
-                let k = f64::from(self.slope_obs.min(8));
-                self.slope = ((k - 1.0) * self.slope + obs) / k;
+                // A one-step QP change amplifies rounding and prediction
+                // noise in the log ratio. Weight observations by their QP
+                // span and decay earlier evidence at the former 1/8 rate.
+                let weight = f64::from(dq.abs());
+                let previous = self.slope_weight * (7.0 / 8.0);
+                self.slope_weight = previous + weight;
+                self.slope = ((previous * self.slope + weight * obs) / self.slope_weight)
+                    .clamp(SLOPE_RANGE.0, SLOPE_RANGE.1);
             }
         }
     }
@@ -1631,10 +1636,18 @@ mod tests {
     /// recon exactly as the decoder's DPB serves it).
     #[test]
     fn registry_gop_p_frames_round_trip_exact() {
+        check_p_chain(false);
+        check_p_chain(true);
+    }
+
+    fn check_p_chain(trained: bool) {
         let (w, h) = (64u32, 48u32);
         let mut p = params(w, h);
         p.options.insert("gop", "4");
         p.options.insert("qp", "30");
+        if trained {
+            p.options.insert("cm_init", "1");
+        }
         let mut enc = make_encoder(&p).unwrap();
         // Moving scene: shift a bright block per frame.
         let mk = |t: usize| -> VideoFrame {
@@ -1658,12 +1671,17 @@ mod tests {
             let src = video_frame_to_picture(&mk(t), w, h, w, h, 8).unwrap();
             let is_idr = t % 4 == 0;
             let recon = if is_idr {
-                let (_d, r, _s) = encode_idr_access_unit_opts(&src, 30, false, true).unwrap();
+                let (_d, r, _s) = encode_idr_access_unit_opts(&src, 30, false, trained).unwrap();
                 r
             } else {
-                let (_d, r, _s) =
-                    encode_p_access_unit_opts(&src, ref_recon.as_ref().unwrap(), 30, false, true)
-                        .unwrap();
+                let (_d, r, _s) = encode_p_access_unit_opts(
+                    &src,
+                    ref_recon.as_ref().unwrap(),
+                    30,
+                    false,
+                    trained,
+                )
+                .unwrap();
                 r
             };
             let y8: Vec<u8> = recon.y.iter().map(|&v| v as u8).collect();
