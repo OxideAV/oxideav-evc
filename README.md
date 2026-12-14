@@ -6,11 +6,11 @@ Pure-Rust encoder and decoder for MPEG-5 Essential Video Coding (EVC,
 ISO/IEC 23094-1). The crate can run standalone or register with
 [OxideAV](https://github.com/OxideAV/oxideav-workspace).
 
-**Interoperability is partial.** The decoder passes 77 of the 223
-external conformance cases tested, including 36 with multiple pictures.
-Expect some inputs to fail during entropy decoding or produce incorrect
-samples. An independent decoder matched our Baseline encoder fixture
-but produced different samples for two fixtures using Main tools.
+**Interoperability is partial.** The decoder passes 105 of the 223
+external conformance cases tested, including 41 with multiple pictures.
+Some streams still produce incorrect samples. An independent decoder
+matched the default inter fixtures at 8 and 10 bits. Enabling
+QP-dependent initialization can still cause inter pictures to diverge.
 
 ## Usage
 
@@ -45,8 +45,8 @@ The implementation includes Baseline intra prediction and motion
 compensation, binary and ternary splits, advanced motion prediction,
 extended intra prediction, intra block copy, adaptive transforms,
 deblocking and loop filters. These tools still have interoperability
-gaps. Many Main streams produce incorrect samples in the first picture.
-Another 79 cases match the first picture but diverge later.
+gaps. Some streams diverge in the first picture.
+Another 112 cases match the first picture but diverge later.
 
 For implementation details, start with `src/decoder.rs` for the picture
 queue, `src/slice_data.rs` for coding units, and `src/cabac_init.rs` for
@@ -57,14 +57,19 @@ syntax element, including when default initialization is selected.
 
 | Corpus | All pictures matched | First picture matched |
 | --- | ---: | ---: |
-| First edition | 23 / 99 | 36 / 99 |
-| Amendment 1 | 54 / 124 | 120 / 124 |
+| First edition | 49 / 99 | 97 / 99 |
+| Amendment 1 | 56 / 124 | 120 / 124 |
 
-Each edition counts separately, including cases present in both. A case
-passes when decoding finishes with the expected picture count and all
+Each edition counts separately, including cases present in both.
+The first-edition run uses `decoder::EvcDecoder::new_with_legacy_htdf()`
+for the original lower-corner padding of the Hadamard filter. Amendment 1
+uses the default decoder. Choose the legacy constructor only for known
+first-edition material. NAL length byte order alone cannot identify it.
+
+A case passes when decoding finishes with the expected picture count and all
 Y, Cb and Cr hashes match in output order. The first-picture column
-includes complete passes. Of those passes, 14 in the first edition and
-22 in Amendment 1 contain multiple pictures.
+includes complete passes. Of those passes, 17 in the first edition and
+24 in Amendment 1 contain multiple pictures.
 
 The external corpus is distributed separately. Set `EVC_CONFORMANCE_DIR`
 to the directory containing `streams` and `streams-amd1`, or use the
@@ -92,7 +97,8 @@ pictures use the encoder's reconstructed reference pictures.
 | `gop` | 1 | Frames per GOP. The default encodes every frame as an IDR. |
 | `refs` | 1 | Number of references from 1 to 5. |
 | `b`, `sub_gop` | 0 | Enable B pictures with `b=1`. Hierarchical B pictures use `sub_gop=1` through `3`. |
-| `cm_init`, `eipd`, `btt`, `alf` | 1 | Context initialization, extended intra modes, binary and ternary splits, adaptive loop filter. |
+| `cm_init` | automatic | QP-dependent CABAC initialization defaults to on for intra-only GOPs and `adcc=1`. Other GOPs use a common initial state. |
+| `eipd`, `btt`, `alf` | 1 | Extended intra modes, binary and ternary splits, adaptive loop filter. |
 | `ats`, `iqt` | 1 | Adaptive transforms require improved quantization. By default `iqt` follows `ats`. |
 | `adcc`, `deblock` | 0 | Advanced coefficient coding requires `cm_init=1`. Deblocking is independent. |
 | `aq` | 0 | Adaptive quantization strength from 0 to 4. |
@@ -115,15 +121,22 @@ cargo test --release
 
 ### Independent encoder checks
 
-We compared the three generated streams in `tests/encoder_streams.rs`
-with the prebuilt `xevd_app` 0.8.0 decoder. We also repeated each case
-with the input samples scaled to 10 bits. We compared sample values
-using the decoder's 16-bit output storage for both input depths.
+We compared every output plane from the prebuilt `xevd_app` 0.8.0
+decoder with our reconstructions of the synthetic scenes from
+`tests/encoder_streams.rs`. We repeated the 8-bit cases with input
+samples scaled to 10 bits.
 
-All five frames of the Baseline B-picture stream with deblocking
-matched at both depths. In the multiple-reference P and low-delay B
-streams using Main tools, the initial picture matched at both depths.
-The following inter pictures differed.
+| Fixture | Matching frames at each depth |
+| --- | ---: |
+| Multiple-reference P, default initialization | 6 / 6 |
+| Low-delay B, default initialization | 6 / 6 |
+| Baseline B with deblocking | 5 / 5 |
+| Multiple-reference P, `cm_init=1` | 1 / 6 |
+| Low-delay B, `cm_init=1` | 1 / 6 |
+
+For the default 10-bit B fixture the independent decoder reported a
+one-byte discrepancy in the sequence parameter set length. Its decoded
+samples matched. These checks cover the listed fixtures only.
 
 ## Clean-room provenance
 
