@@ -6,8 +6,8 @@ Pure-Rust encoder and decoder for MPEG-5 Essential Video Coding (EVC,
 ISO/IEC 23094-1). The crate can run standalone or register with
 [OxideAV](https://github.com/OxideAV/oxideav-workspace).
 
-**Interoperability is partial.** The decoder passes 50 of the 223
-external conformance cases tested, including 33 with multiple pictures.
+**Interoperability is partial.** The decoder passes 72 of the 223
+external conformance cases tested, including 35 with multiple pictures.
 Expect some inputs to fail during entropy decoding or produce incorrect
 samples. An independent decoder matched our Baseline encoder fixture
 but produced different samples for two fixtures using Main tools.
@@ -34,8 +34,9 @@ B slices, multiple references, output reordering and tiled pictures.
 Picture reconstruction uses 16-bit sample storage. Most testing covers
 4:2:0 video, including 10-bit input.
 
-IDR, P and B pictures can contain multiple slices sent in separate
-packets. The decoder emits one picture after all tiles arrive and uses
+Intra pictures can start a new sequence (IDR) or preserve the existing
+picture order and reference buffer. I, P and B pictures can each span
+multiple packets. The decoder emits one picture after all tiles arrive and uses
 the timestamp of the first slice. Slices must share a type, reference
 list signalling and loop filter settings. Parameter set changes between
 slices are unsupported.
@@ -45,7 +46,7 @@ compensation, binary and ternary splits, advanced motion prediction,
 extended intra prediction, intra block copy, adaptive transforms,
 deblocking and loop filters. These tools still have interoperability
 gaps. Many Main streams produce incorrect samples in the first picture.
-Another 31 cases match the first picture but diverge later.
+Another 75 cases match the first picture but diverge later.
 
 For implementation details, start with `src/decoder.rs` for the picture
 queue, `src/slice_data.rs` for coding units, and `src/cabac_init.rs` for
@@ -56,14 +57,14 @@ syntax element, including when default initialization is selected.
 
 | Corpus | All pictures matched | First picture matched |
 | --- | ---: | ---: |
-| First edition | 22 / 99 | 34 / 99 |
-| Amendment 1 | 28 / 124 | 47 / 124 |
+| First edition | 23 / 99 | 36 / 99 |
+| Amendment 1 | 49 / 124 | 111 / 124 |
 
 Each edition counts separately, including cases present in both. A case
 passes when decoding finishes with the expected picture count and all
 Y, Cb and Cr hashes match in output order. The first-picture column
 includes complete passes. Of those passes, 14 in the first edition and
-19 in Amendment 1 contain multiple pictures.
+21 in Amendment 1 contain multiple pictures.
 
 The external corpus is distributed separately. Set `EVC_CONFORMANCE_DIR`
 to the directory containing `streams` and `streams-amd1`, or use the
@@ -107,20 +108,22 @@ QP compared with earlier releases. To measure rate, PSNR and luma SSIM
 on synthetic video, run the example below. Ordinary release-mode tests
 also check generated stream hashes and decoded samples.
 
-### Independent encoder checks
-
-We compared the three synthetic scenes from `tests/encoder_streams.rs`
-against the prebuilt `xevd_app` 0.8.0 decoder. All five frames of the
-Baseline B-picture stream with deblocking matched sample for sample.
-The multiple-reference P and low-delay B streams using Main tools
-differed. Repeating both with 10-bit input produced matching initial
-pictures, followed by mismatches on the inter pictures. Use the
-Baseline options in the test when interoperability matters.
-
 ```sh
 cargo run --release --example rd_curve -- qps=22,27,32,37 frames=8 sizes=96x64
 cargo test --release
 ```
+
+### Independent encoder checks
+
+We compared the three generated streams in `tests/encoder_streams.rs`
+with the prebuilt `xevd_app` 0.8.0 decoder. We also repeated each case
+with the input samples scaled to 10 bits. We compared sample values
+using the decoder's 16-bit output storage for both input depths.
+
+All five frames of the Baseline B-picture stream with deblocking
+matched at both depths. In the multiple-reference P and low-delay B
+streams using Main tools, the initial picture matched at both depths.
+The following inter pictures differed.
 
 ## Clean-room provenance
 
