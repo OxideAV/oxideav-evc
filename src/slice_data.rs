@@ -3702,6 +3702,9 @@ fn decode_transform_unit(
             // post-reconstruction filter runs on the intra luma CB —
             // NOT gated on cbf_luma (unlike the inter step 7); the
             // §8.7.6.1 applicability gates do the rest.
+            // HTDF uses slice_qp for both the §8.7.6.1 gate and the
+            // §8.7.6.3 table, as confirmed by streams with a CU delta
+            // crossing either threshold. Residuals keep their CU QP.
             // §8.6 defines no HTDF step, so an IBC luma
             // partner is excluded.
             if decode.sps_htdf_flag && !luma_cu_is_ibc {
@@ -3710,7 +3713,7 @@ fn decode_transform_unit(
                     y0,
                     1usize << log2_cb_width,
                     1usize << log2_cb_height,
-                    cu_qp,
+                    decode.slice_qp,
                     true,
                     log2_cb_width == log2_cb_height && log2_cb_width >= 5,
                     side_info.cur_tile,
@@ -6835,7 +6838,7 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
             y0,
             n_cb_w as usize,
             n_cb_h as usize,
-            cu_qp,
+            inputs.decode.slice_qp,
             false,
             false,
             side_info.cur_tile,
@@ -7894,7 +7897,7 @@ fn decode_inter_intra_cu(
                 y0,
                 1usize << log2_cb_width,
                 1usize << log2_cb_height,
-                cu_qp,
+                decode.slice_qp,
                 true,
                 log2_cb_width == log2_cb_height && log2_cb_width >= 5,
                 side_info.cur_tile,
@@ -11128,29 +11131,32 @@ mod tests {
     #[test]
     fn htdf_intra_applies_after_reconstruct() {
         use crate::cabac::CabacEncoder;
-        let encode = |cbf: u8| -> Vec<u8> {
+        let encode = |delta: i32| -> Vec<u8> {
             let mut enc = CabacEncoder::new();
             enc.encode_decision(41, 0, 0); // split_cu_flag = 0 → 32×32 leaf
             enc.encode_decision(62, 0, 0); // intra_pred_mode = 0 (DC)
             enc.encode_decision(76, 0, 0); // cbf_cb = 0
             enc.encode_decision(77, 0, 0); // cbf_cr = 0
-            enc.encode_decision(75, 0, cbf); // cbf_luma
-            if cbf != 0 {
-                // Use a small high-frequency coefficient so the HTDF
-                // threshold acts on the reconstructed texture.
-                enc.encode_decision(84, 0, 1);
-                for _ in 1..24 {
-                    enc.encode_decision(84, 1, 1);
-                }
-                enc.encode_decision(84, 1, 0);
-                enc.encode_decision(85, 0, 1); // coeff_abs_level_minus1 bin 0
-                for _ in 1..3 {
-                    enc.encode_decision(85, 1, 1);
-                }
-                enc.encode_decision(85, 1, 0); // U terminator → level 4
-                enc.encode_bypass(0); // sign = +
-                enc.encode_decision(86, 0, 1); // coeff_last_flag = 1
+            enc.encode_decision(75, 0, 1); // cbf_luma
+            if delta != 0 {
+                enc.encode_decision(78, 0, 1);
+                enc.encode_decision(78, 0, 0); // cu_qp_delta_abs = 1
+                enc.encode_bypass(u8::from(delta < 0)); // sign
             }
+            // Use a small high-frequency coefficient so the HTDF
+            // threshold acts on the reconstructed texture.
+            enc.encode_decision(84, 0, 1);
+            for _ in 1..24 {
+                enc.encode_decision(84, 1, 1);
+            }
+            enc.encode_decision(84, 1, 0);
+            enc.encode_decision(85, 0, 1); // coeff_abs_level_minus1 bin 0
+            for _ in 1..3 {
+                enc.encode_decision(85, 1, 1);
+            }
+            enc.encode_decision(85, 1, 0); // U terminator → level 4
+            enc.encode_bypass(0); // sign = +
+            enc.encode_decision(86, 0, 1); // coeff_last_flag = 1
             enc.encode_terminate(true);
             enc.finish()
         };
@@ -11175,7 +11181,7 @@ mod tests {
                 sps_htdf_flag: htdf,
                 ..Default::default()
             };
-            let rbsp = encode(1);
+            let rbsp = encode(0);
             let (pic_off, stats_off) =
                 decode_baseline_idr_slice(&rbsp, walk, mk_decode(false)).unwrap();
             assert_eq!(stats_off.htdf_blocks, 0, "flag off → no HTDF");
@@ -11196,6 +11202,41 @@ mod tests {
             // Chroma is untouched by the luma-only filter.
             assert_eq!(pic_on.cb, pic_off.cb);
             assert_eq!(pic_on.cr, pic_off.cr);
+        }
+
+        // A ±1 CU delta can cross either the gate at QP 17/18
+        // or a large-square table boundary such as QP 39/40.
+        let walk = SliceWalkInputs {
+            cu_qp_delta_enabled: true,
+            ..walk
+        };
+        for (slice_qp, delta) in [(17, 1), (18, -1), (39, 1), (40, -1)] {
+            let rbsp = encode(delta);
+            let decode = SliceDecodeInputs {
+                slice_qp,
+                bit_depth_luma: 10,
+                bit_depth_chroma: 10,
+                enable_deblock: false,
+                ..Default::default()
+            };
+            let (unfiltered, stats) = decode_baseline_idr_slice(&rbsp, walk, decode).unwrap();
+            assert_eq!(stats.cu_qp_delta_abs_bins, 1);
+            let (filtered, stats) = decode_baseline_idr_slice(
+                &rbsp,
+                walk,
+                SliceDecodeInputs {
+                    sps_htdf_flag: true,
+                    ..decode
+                },
+            )
+            .unwrap();
+            let mut expected = unfiltered.clone();
+            let mut with_delta = unfiltered;
+            let applied = expected.apply_htdf_luma(0, 0, 32, 32, slice_qp, true, true);
+            assert_eq!(stats.htdf_blocks, u32::from(applied));
+            with_delta.apply_htdf_luma(0, 0, 32, 32, slice_qp + delta, true, true);
+            assert_ne!(with_delta.y, expected.y, "QP {slice_qp}, delta {delta}");
+            assert_eq!(filtered.y, expected.y, "QP {slice_qp}, delta {delta}");
         }
     }
 
