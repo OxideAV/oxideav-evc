@@ -8,6 +8,7 @@
 - Keep temporal side candidates within their CTB column, correct motion at the lower clipping boundary and permit combined predictors for 16×4 and 4×16 blocks.
 - Read the intra block copy flag on the inter branch in P and B slices. Both IBC_B and IBC_C now decode to the end.
 - Use signed 32-bit activity products for 10-bit luma classification. The high-contrast edges of BOUNDARY_E now match in Amendment 1.
+- Keep the adaptive loop filter inside the tile when an adjacent row ends at a tile boundary. All four Amendment 1 PIC_SLICE_TILE_E through H streams now match on all three planes.
 - Use each component's quantizer and block boundaries for advanced chroma deblocking. Both editions of CTU_H and the Amendment 1 EIPD_E stream now match.
 - Consume the final zero of a small-block merge index of three while keeping the four-candidate limit.
 - Restore strong directional classes in adaptive luma filtering and mirror the padded rows at picture corners. The CTU_H and EIPD_E luma planes in Amendment 1 now match in full.

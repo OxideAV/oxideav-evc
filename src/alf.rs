@@ -1418,7 +1418,8 @@ impl AlfPaddedInput {
 ///   availability probes back to luma locations (1/1 for luma).
 /// * Mirror an unavailable top or bottom edge after padding the
 ///   horizontal edges. The corner samples contribute to classification
-///   as well as filtering. Clamp reads from available rows to the plane.
+///   as well as filtering. Clamp reads from available rows to the
+///   picture or tile when a side edge is unavailable.
 /// * The chroma top strip (eq. 1362) prints an extra
 ///   "`loop_filter_across_tiles_enabled_flag` is equal to FALSE"
 ///   conjunct that would leave the `(availableT == FALSE, flag == 1)`
@@ -1500,17 +1501,26 @@ pub fn derive_alf_input(
     // Top strip (eqs. 1337-1342 / 1362-1367): full −3..blk+2 width.
     // An unavailable top or bottom edge reflects the padded row,
     // including its horizontal extensions. An available edge reads
-    // directly from the adjacent block (eqs. 1337–1348).
+    // directly from the adjacent block (eqs. 1337–1348). The
+    // adjacent row may end at a tile boundary. Extend its last
+    // available column there, as at the edge of the picture.
+    let first_x = if available_l { -3 } else { 0 };
+    let last_x = if available_r {
+        blk_w as i32 + 2
+    } else {
+        blk_w.saturating_sub(1) as i32
+    };
     for x in -3..(blk_w as i32 + 3) {
+        let src_x = xb + i64::from(x.clamp(first_x, last_x));
         for k in 1..=3i32 {
             let top = if available_t {
-                rec(xb + x as i64, yb - k as i64)
+                rec(src_x, yb - k as i64)
             } else {
                 out.at(x, k.min(blk_h as i32 - 1))
             };
             let last = blk_h as i32 - 1;
             let bottom = if available_b {
-                rec(xb + x as i64, yb + i64::from(last + k))
+                rec(src_x, yb + i64::from(last + k))
             } else {
                 out.at(x, (last - k).max(0))
             };
@@ -1760,6 +1770,42 @@ mod tests {
         for y in 0..8 {
             assert_eq!(pad_open.at(-1, y), rec(7, y as usize));
             assert_eq!(pad_open.at(-3, y), rec(5, y as usize));
+        }
+    }
+
+    #[test]
+    fn alf_adjacent_rows_stop_at_the_tile_edge_for_luma_and_chroma() {
+        // Two columns of tiles, each three CTBs high. The centre
+        // CTBs can read above and below, but not into the other tile.
+        let layout =
+            crate::tiles::PicTileLayout::from_ctb_bounds(&[0, 1, 2], &[0, 3], 3, 16, 24, false)
+                .unwrap();
+        let avail = AlfInputAvailability {
+            pic_width: 16,
+            pic_height: 24,
+            loop_filter_across_tiles_enabled: false,
+            layout: Some(&layout),
+            grid: None,
+        };
+        for sub in [1, 2] {
+            let n = 8 / sub;
+            let stride = 2 * n;
+            let plane: Vec<u16> = (0..stride * 3 * n).map(|v| v as u16).collect();
+            let sample = |x: usize, y: usize| i32::from(plane[y * stride + x]);
+            let pad =
+                |x| derive_alf_input(&plane, stride, stride, 3 * n, x, n, n, n, sub, sub, &avail);
+            let left = pad(0);
+            let right = pad(n);
+            for k in 1..=3 {
+                for y in [-k, n as i32 - 1 + k] {
+                    let row = (n as i32 + y) as usize;
+                    assert_eq!(left.at(n as i32 - 1 + k, y), sample(n - 1, row));
+                    assert_eq!(right.at(-k, y), sample(n, row));
+                }
+                // Interior side strips still use mirrored samples.
+                assert_eq!(left.at(n as i32 - 1 + k, 0), sample(n - 1 - k as usize, n));
+                assert_eq!(right.at(-k, 0), sample(n + k as usize, n));
+            }
         }
     }
 
