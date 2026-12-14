@@ -1326,7 +1326,7 @@ pub struct AlfInputAvailability<'a> {
     pub pic_height: u32,
     /// §7.4.4.2 `loop_filter_across_tiles_enabled_flag`.
     pub loop_filter_across_tiles_enabled: bool,
-    /// The picture tile layout (consulted only when the flag is 0).
+    /// Tile geometry for availability and edge extension.
     pub layout: Option<&'a crate::tiles::PicTileLayout>,
     /// The decoded picture's side-info grid (consulted only when the
     /// flag is 1, for the §6.4.4 intra/IBC bullet).
@@ -1440,9 +1440,33 @@ pub fn derive_alf_input(
     sub_h: usize,
     avail: &AlfInputAvailability<'_>,
 ) -> AlfPaddedInput {
+    let x_luma = (x_blk * sub_w) as u32;
+    let y_luma = (y_blk * sub_h) as u32;
+    // For an explicit multi-tile picture with across-tile filtering,
+    // the ISO BF streams use reconstructed rows and columns within the
+    // tile, independent of prediction mode. The source plane is extended
+    // by repeating its tile-edge samples. At the picture origin only,
+    // the unavailable left/top strips are mirrored as in §8.8.4.5–6.
+    // This differs from the standalone §6.4.4 motion-neighbour test.
+    let tile = avail
+        .layout
+        .filter(|layout| avail.loop_filter_across_tiles_enabled && layout.is_multi_tile())
+        .map(|layout| {
+            layout
+                .tile_rect_at(x_luma, y_luma)
+                .component(sub_w as u32, sub_h as u32)
+        });
+    let (left, top, right, bottom) = tile.map_or((0, 0, plane_w as i64, plane_h as i64), |r| {
+        (
+            i64::from(r.x0),
+            i64::from(r.y0),
+            i64::from(r.x1),
+            i64::from(r.y1),
+        )
+    });
     let rec = |px: i64, py: i64| -> i32 {
-        let cx = px.clamp(0, plane_w as i64 - 1) as usize;
-        let cy = py.clamp(0, plane_h as i64 - 1) as usize;
+        let cx = px.clamp(left, right - 1) as usize;
+        let cy = py.clamp(top, bottom - 1) as usize;
         plane[cy * stride + cx] as i32
     };
     let pad_stride = blk_w + 6;
@@ -1453,9 +1477,12 @@ pub fn derive_alf_input(
     let xb = x_blk as i64;
     let yb = y_blk as i64;
     // The §8.8.4.5/.6 availability probes are issued at luma locations.
-    let x_luma = (x_blk * sub_w) as u32;
-    let y_luma = (y_blk * sub_h) as u32;
     let avail_at = |nb_x: i64, nb_y: i64| -> bool {
+        if tile.is_some() {
+            // The right and bottom strips read the extended plane,
+            // including the corners where an adjacent row meets x = 0.
+            return nb_x >= 0 && nb_y >= 0;
+        }
         avail.edge_available(x_luma, y_luma, nb_x * sub_w as i64, nb_y * sub_h as i64)
     };
     let available_l = avail_at(xb - 1, yb);
@@ -1805,6 +1832,42 @@ mod tests {
                 // Interior side strips still use mirrored samples.
                 assert_eq!(left.at(n as i32 - 1 + k, 0), sample(n - 1 - k as usize, n));
                 assert_eq!(right.at(-k, 0), sample(n + k as usize, n));
+            }
+        }
+    }
+
+    #[test]
+    fn across_tiles_alf_extends_tile_edges_and_reads_internal_ctbs() {
+        let layout =
+            crate::tiles::PicTileLayout::from_ctb_bounds(&[0, 2, 3], &[0, 1, 2], 3, 24, 16, true)
+                .unwrap();
+        let avail = AlfInputAvailability {
+            pic_width: 24,
+            pic_height: 16,
+            loop_filter_across_tiles_enabled: true,
+            layout: Some(&layout),
+            grid: None,
+        };
+        for sub in [1, 2] {
+            let n = 8 / sub;
+            let stride = 3 * n;
+            let plane: Vec<u16> = (0..stride * 2 * n).map(|v| v as u16).collect();
+            let pad = |x, y| {
+                derive_alf_input(&plane, stride, stride, 2 * n, x, y, n, n, sub, sub, &avail)
+            };
+            let top_left = pad(0, 0);
+            let middle = pad(n, 0);
+            let last = pad(2 * n, n);
+            let sample = |x: usize, y: usize| i32::from(plane[y * stride + x]);
+            let end = n as i32 - 1;
+            for k in 1..=3 {
+                assert_eq!(top_left.at(-k, 0), sample(k as usize, 0));
+                assert_eq!(top_left.at(0, -k), sample(0, k as usize));
+                assert_eq!(top_left.at(-k, end + k), sample(0, n - 1));
+                assert_eq!(top_left.at(end + k, 0), sample(n - 1 + k as usize, 0));
+                assert_eq!(middle.at(end + k, 0), sample(2 * n - 1, 0));
+                assert_eq!(last.at(-k, -k), sample(2 * n, n));
+                assert_eq!(last.at(end + k, end + k), sample(3 * n - 1, 2 * n - 1));
             }
         }
     }
