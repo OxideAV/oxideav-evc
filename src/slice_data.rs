@@ -4833,11 +4833,12 @@ fn merged_motion_to_pair(m: crate::merge::MergedMotion) -> InterMotionPair {
     (l0, l1)
 }
 
-/// One reference list's affine motion for a CU: the resolved reference
-/// index plus the §8.5.3.7 dense per-subblock motion field, and the
-/// §8.5.2.7 centre MV (1/4-pel) used for the HMVP update and the
-/// side-info grid stamp.
+/// An affine reference list retains its control points for later
+/// neighbours, its sampling field for prediction and its centre motion
+/// vector for the §8.5.2.7 HMVP update.
 struct AffineListMotion {
+    /// Quarter-sample vectors for the control-point subblocks (eqs. 693–695).
+    control_points: [MotionVector; 3],
     ref_idx: u32,
     field: crate::affine::AffineMvField,
     center: MotionVector,
@@ -4886,6 +4887,7 @@ impl AffineCuMotion {
         let [l0, l1] = [0, 1].map(|i| {
             let (ref_idx, cp) = lists[i]?;
             Some(AffineListMotion {
+                control_points: cp,
                 ref_idx,
                 field: field_for_geometry(models[i]?, geom, sub_w, sub_h),
                 center: affine_center_mv(width, height, num_cp, &cp),
@@ -7102,9 +7104,9 @@ fn apply_dmvr_inter_prediction(
     Ok(())
 }
 
-/// Stamp an affine CU's per-subblock motion into the side-info grid —
-/// each subblock cell carries its own §8.5.3.7 field vector rounded from
-/// 1/16-pel to the grid's 1/4-pel unit.
+/// Store a quarter-sample motion field for subsequent CUs. Control-point
+/// subblocks retain the original vectors and other subblocks use the
+/// rounded §8.5.3.7 sampling vectors.
 #[allow(clippy::too_many_arguments)]
 fn stamp_affine_side_info(
     side_info: &mut SideInfoGrid,
@@ -7137,15 +7139,24 @@ fn stamp_affine_side_info(
     };
     for sy in 0..num_sb_y {
         for sx in 0..num_sb_x {
-            let quarter = |mv: MotionVector| crate::inter::round_motion_vector(mv, 2, 0);
-            let (mv0, r0) =
-                a.l0.as_ref()
-                    .map(|l| (quarter(l.field.at(sx, sy).luma), l.ref_idx as i8))
-                    .unwrap_or((MotionVector::default(), -1));
-            let (mv1, r1) =
-                a.l1.as_ref()
-                    .map(|l| (quarter(l.field.at(sx, sy).luma), l.ref_idx as i8))
-                    .unwrap_or((MotionVector::default(), -1));
+            // §8.5.3.1 eqs. 693–695 distinguish the stored motion
+            // field from the subblock-centre vectors used for sampling.
+            // The top-left rule takes precedence for single-column grids.
+            let motion = |list: &AffineListMotion| {
+                let mv = if sx == 0 && sy == 0 {
+                    list.control_points[0]
+                } else if sx == num_sb_x - 1 && sy == 0 {
+                    list.control_points[1]
+                } else if a.motion_model_idc == 2 && sx == 0 && sy == num_sb_y - 1 {
+                    list.control_points[2]
+                } else {
+                    crate::inter::round_motion_vector(list.field.at(sx, sy).luma, 2, 0)
+                };
+                (mv, list.ref_idx as i8)
+            };
+            let absent = (MotionVector::default(), -1);
+            let (mv0, r0) = a.l0.as_ref().map_or(absent, motion);
+            let (mv1, r1) = a.l1.as_ref().map_or(absent, motion);
             side_info.stamp_block(
                 x0 + sx * size_sb_x,
                 y0 + sy * size_sb_y,
@@ -15915,15 +15926,8 @@ mod tests {
             MotionVector { x: 16, y: 4 },
             MotionVector::default(),
         ];
-        let motion = AffineCuMotion {
-            l0: Some(AffineListMotion {
-                ref_idx: 0,
-                field: crate::affine::affine_subblock_mvs(16, 16, 2, &cp_mv, 2, 2),
-                center: crate::affine::affine_center_mv(16, 16, 2, &cp_mv),
-            }),
-            l1: None,
-            motion_model_idc: 1,
-        };
+        let motion =
+            AffineCuMotion::from_control_points(16, 16, 2, 1, [Some((0, cp_mv)), None]).unwrap();
         stamp_affine_side_info(&mut grid, &motion, 0, 0, 16, 16, 0, 22);
         grid
     }
@@ -15996,13 +16000,47 @@ mod tests {
         assert!(!nb.pred_flag_l1);
         assert_eq!((nb.src_l0.x_nb, nb.src_l0.y_nb), (0, 0));
         assert_eq!((nb.src_l0.n_nb_w, nb.src_l0.n_nb_h), (16, 16));
-        // The stored corner MVs are the §8.5.3.7 subblock-field values
-        // (grid cells (0,0) / (3,0)); an x-growing 4-param model keeps
-        // mv_tr.x > mv_tl.x.
-        assert!(nb.src_l0.mv_tr.x > nb.src_l0.mv_tl.x);
+        assert_eq!(nb.src_l0.mv_tl, MotionVector { x: 8, y: 4 });
+        assert_eq!(nb.src_l0.mv_tr, MotionVector { x: 16, y: 4 });
+        // With only two control points, use the rounded centre of the
+        // bottom-left 4×4 subblock at (2, 14).
+        assert_eq!(nb.src_l0.mv_bl, MotionVector { x: 9, y: 11 });
         // A translational (or unstamped) cell is not an affine neighbour.
         assert!(!affine_neighbour_from_grid(&grid, 40, 40).available_flag);
         assert!(!affine_neighbour_from_grid(&grid, -1, 0).available_flag);
+    }
+
+    #[test]
+    fn affine_control_points_cover_whole_subblocks_in_both_lists() {
+        // Steep vertical gradients force 8×8 subblocks, each spanning
+        // four motion-grid cells. Nonzero slopes on both axes make
+        // the subblock centres differ from the control points.
+        let p = MotionVector::quarter_pel;
+        let l0 = [p(1, 2), p(9, 2), p(1, 18)];
+        let l1 = [p(-5, 3), p(-13, 3), p(-5, 19)];
+        let motion =
+            AffineCuMotion::from_control_points(16, 16, 3, 1, [Some((0, l0)), Some((1, l1))])
+                .unwrap();
+        let field = &motion.l0.as_ref().unwrap().field;
+        assert_eq!((field.size_sb_x, field.size_sb_y), (8, 8));
+        let mut grid = SideInfoGrid::new(16, 16);
+        stamp_affine_side_info(&mut grid, &motion, 0, 0, 16, 16, 0, 22);
+        for y in 0..4 {
+            for x in 0..4 {
+                let cell = grid.at(x, y);
+                let expected = match (x / 2, y / 2) {
+                    (0, 0) => (l0[0], l1[0]),
+                    (1, 0) => (l0[1], l1[1]),
+                    (0, 1) => (l0[2], l1[2]),
+                    // The bottom-right centre is (12, 12).
+                    _ => (p(7, 14), p(-11, 15)),
+                };
+                assert_eq!(
+                    (p(cell.mv_l0_x, cell.mv_l0_y), p(cell.mv_l1_x, cell.mv_l1_y)),
+                    expected
+                );
+            }
+        }
     }
 
     /// §8.5.3.2 — an affine-merge CU at (16, 0) inherits the stored
@@ -16449,19 +16487,9 @@ mod tests {
             MotionVector { x: -8, y: 8 },
             MotionVector::default(),
         ];
-        let motion0 = AffineCuMotion {
-            l0: Some(AffineListMotion {
-                ref_idx: 0,
-                field: crate::affine::affine_subblock_mvs(16, 16, 2, &cp_l0, 2, 2),
-                center: crate::affine::affine_center_mv(16, 16, 2, &cp_l0),
-            }),
-            l1: Some(AffineListMotion {
-                ref_idx: 1,
-                field: crate::affine::affine_subblock_mvs(16, 16, 2, &cp_l1, 2, 2),
-                center: crate::affine::affine_center_mv(16, 16, 2, &cp_l1),
-            }),
-            motion_model_idc: 1,
-        };
+        let motion0 =
+            AffineCuMotion::from_control_points(16, 16, 2, 1, [Some((0, cp_l0)), Some((1, cp_l1))])
+                .unwrap();
         stamp_affine_side_info(&mut grid, &motion0, 0, 0, 16, 16, 0, 22);
         let mut inputs = cpmv_store_inputs();
         inputs.slice_is_b = true;
