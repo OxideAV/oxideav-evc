@@ -380,8 +380,8 @@ fn grid8(v: i32) -> i32 {
     (v >> 3) << 3
 }
 
-/// Centre, bottom, then side, subject to the §8.5.2.3.3 picture and
-/// CTB-row bounds. Snap each position only after checking availability.
+/// Centre, bottom, then side in §8.5.2.3.3 order. Check picture and CTB
+/// bounds before snapping positions to the motion grid.
 fn collocated_positions(
     x: i32,
     y: i32,
@@ -397,7 +397,13 @@ fn collocated_positions(
     let side_x = if right_first { x - 1 } else { x + w };
     let bottom =
         bottom_y < bounds.pic_height_in_luma_samples && (y >> ctb_log2) == (bottom_y >> ctb_log2);
-    let side = side_x > 0 && side_x < bounds.pic_width_in_luma_samples;
+    // §8.5.2.3.3 spells out the CTB-row check for the bottom probe.
+    // ISO/IEC 23094-4 ADMVP_D and ADMVP_J also require its horizontal
+    // counterpart. A side probe in the next CTB would displace a
+    // combined or zero-motion candidate after a duplicate centre.
+    let side = side_x > 0
+        && side_x < bounds.pic_width_in_luma_samples
+        && (x >> ctb_log2) == (side_x >> ctb_log2);
     [
         Some((x + (w >> 1), y + (h >> 1))),
         bottom.then_some((bottom_x, bottom_y)),
@@ -417,14 +423,15 @@ fn collocated_positions(
 /// `availableFlagCol`. Returns the resulting [`MergeCand`], or `None`
 /// when every position is unavailable.
 ///
-/// Position fallbacks are gated exactly as the spec:
+/// Position fallbacks follow these availability rules.
 ///
 /// * **bottom** is consulted only when the central position was
 ///   unavailable, `yColBot < pic_height_in_luma_samples`, and the bottom
 ///   sample lies in the same CTB row as the CU (`yCb >> CtbLog2SizeY ==
 ///   yColBot >> CtbLog2SizeY`).
 /// * **side** is consulted only when both earlier positions failed,
-///   `xColSide > 0`, and `xColSide < pic_width_in_luma_samples`.
+///   `0 < xColSide < pic_width_in_luma_samples`, and the side sample lies
+///   in the same CTB column as the CU.
 ///
 /// This single-candidate helper has no spatial context. The decoder
 /// tries the positions lazily so a duplicate can trigger another probe.
@@ -1010,6 +1017,26 @@ mod tests {
         assert_eq!(cand.mv_l0, MotionVector::quarter_pel(7, 7));
         // center (8, 24) then side (16, 24) — bottom (8, 32) skipped.
         assert_eq!(consulted, vec![(8, 24), (16, 24)]);
+    }
+
+    #[test]
+    fn side_probe_stays_in_the_current_ctb_column() {
+        // The bottom probe is still available at either vertical edge.
+        let probes =
+            |x, lr| collocated_positions(x, 16, 16, 16, lr, bounds(), 6).collect::<Vec<_>>();
+        assert_eq!(probes(48, AvailLr::Lr10), [(56, 24), (56, 32)]);
+        assert_eq!(probes(64, AvailLr::Lr01), [(72, 24), (64, 32)]);
+        // Away from the edge, preserve both ordinary and mirrored fallback.
+        assert_eq!(probes(32, AvailLr::Lr10), [(40, 24), (40, 32), (48, 24)]);
+        assert_eq!(probes(80, AvailLr::Lr01), [(88, 24), (80, 32), (72, 24)]);
+    }
+
+    #[test]
+    fn lower_ctb_corner_only_probes_the_centre() {
+        // The first differing skip CU in ADMVP_D, picture 3, has a centre
+        // candidate already present in the spatial list.
+        let positions = collocated_positions(352, 288, 32, 32, AvailLr::Lr10, bounds(), 6);
+        assert_eq!(positions.collect::<Vec<_>>(), [(368, 304)]);
     }
 
     /// The SideInfoGrid bridge maps an inter-coded cell's motion onto a
