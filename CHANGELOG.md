@@ -2,6 +2,91 @@
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/OxideAV/oxideav-evc/compare/v0.0.5...v0.0.6) - 2026-12-14
+
+### Other
+
+- Document all 223 matching first pictures and condense the release notes
+- Select HTDF activity and strength from the slice quantizer
+- Refine the final two-pass picture against the remaining bit budget
+- Extend multi-tile ALF input at tile edges and preserve internal CTB reads
+- Store EVC affine control vectors throughout their corner subblocks
+- Record 105 strict matches and document the EVC compatibility settings
+- Weight two-pass slope updates by the observed QP span and verify both GOP modes
+- Initialize the EVC 32×32 quad split order consistently across slices
+- Clip EVC temporal motion to the last padded sample
+- Use common CABAC initialization by default in inter GOPs without ADCC
+- Support the first-edition EVC Hadamard filter through explicit decoder selection
+- Record tiled ALF and temporal predictor conformance gains
+- Resolve implicit EVC temporal scales in collocated L0 order
+- Keep EVC ALF corner samples inside the tile
+- Record 72 complete ISO matches and the updated encoder comparisons
+- Resolve right-hand EIPD projections and rectangular planar gradients
+- Read EVC ibc_flag after inter prediction in P and B slices
+- Combine EVC bi-prediction candidates for 16×4 and 4×16 blocks
+- Match EVC collocated motion below the padded picture edge
+- Keep EVC side TMVP probes in the current CTB column
+- Match signed Main profile ALF activity products at steep edges
+- Decode EVC non-IDR intra pictures without resetting picture order
+- Document EVC filter coverage and independent encoder comparisons
+- Use component QPs and chroma block boundaries in advanced deblocking
+- Restore strong ALF directions and reflect padded rows at EVC picture corners
+- Consume the terminating zero after EVC small-block merge index three
+- Decode EVC affine zero flags, relative vertex deltas and five-candidate merge indices
+- Preserve the EVC list context on small ADMVP blocks
+- Read the complemented EVC bi_pred_idx prefix
+- Assemble tiled P and B slices before filtering, reference storage and output
+- Select EVC Hadamard filter tables from the unshifted QP and intra block size
+- Test both EVC bidirectional MVD omission cases with a signed vector
+- Assemble tiled EVC IDR slices before filtering and display
+- Widen EVC affine corner completion before rounding
+- Use actual neighbour availability for EVC affine merge
+- Mark EVC references from both complete explicit lists
+- Honor the assigned motion source in EVC temporal prediction
+- Exercise mirrored EVC temporal and spatial merge fallback
+- Retry EVC temporal motion candidates after spatial duplicates
+- Honour PPS intra constraints for IBC neighbours in EVC IDR pictures
+- Apply decoding order and inter-slice prediction constraints to EVC Hadamard filter padding
+- Use fixed-size row views in EVC ALF fixture tests
+- Restore EVC ALF luma taps and single-tile CTB neighbourhoods
+- Derive omitted EVC bipred references from each list's motion predictor
+- Respect the SPS history flag in EVC inter prediction
+- Derive EVC affine flag contexts from available neighbours and report ISO coverage
+- Use causal EVC intra references and match remaining EIPD mode ranks
+- Clarify EVC merge inference and bidirectional MVD signalling
+- Carry the inferred EVC picture-order anchor through short sub-GOPs
+- Start EVC delta-QP groups at implicit picture-edge splits
+- Honor EVC constrained intra prediction in P and B slices
+- Bound EVC coefficient escape shifts and reconstruction magnitudes
+- Match EVC Baseline motion prediction, chroma phases and deblocking to ISO streams
+- Use size and plane-specific ADCC contexts and the Rice-order escape suffix
+- Keep EVC temporal anchors and decode implicit reference lists at their usable depth
+- Use EVC inter residual geometry for transform orientation and position
+- Explain EVC frame draining and reference header ambiguity
+- Decode EVC reference indices used by ISO conformance streams
+- Document EVC conformance and separate syntax walking from picture reconstruction
+- Document verified EVC coverage, remaining gaps and encoder options
+- Use the centre luma mode for separate chroma trees
+- Use zero-run prefixes and two regular bins for EVC motion differences
+- Apply SPS chroma QP pivots during EVC reconstruction and deblocking
+- Terminate the EVC explicit chroma mode suffix at its maximum value
+- Report how far each EVC conformance stream matches before a failure
+- Use both affine predictors to select a common EVC subblock grid
+- Pin both entropy models against corrected EVC stream fixtures
+- Signal the root split in 32-pixel IDR and P test pictures
+- Map B-slice direction indices per Table 12 on input and output
+- Filter actual intra boundaries and normalize the default chroma QP table
+- Code both ADCC last-position prefixes before the bypass suffixes
+- Read EVC delta QP areas on quad splits as well as BTT
+- Read Baseline edge split bins and resolve intra ranks from adjacent blocks
+- Adapt default CABAC contexts by syntax element in EVC encoding and decoding
+- Use frequency rows and normalized coefficient gain in EVC inverse transforms
+- Split CABAC bypass intervals before refilling the arithmetic window
+- Require complete ISO stream sets on explicit EVC conformance runs and document failures
+- Use iterator-based loops for strict Clippy on Rust 1.100
+- Repair rustdoc links and mark literal notation as code
+- API hygiene: EvcFileInfo and the encoder stats records are non_exhaustive
+
 ### Changed
 
 - Inter GOPs now default to common CABAC initialization. Intra-only GOPs and `adcc=1` retain QP-dependent initialization. Explicit `cm_init=1` can still produce different inter samples in an independent decoder.
