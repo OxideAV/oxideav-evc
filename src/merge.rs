@@ -443,9 +443,8 @@ pub fn select_merge_candidate(
 ///   passes an empty slice when HMVP is off.
 ///
 /// The spatial sub-derivation's `mv_at` neighbour lookup is supplied by
-/// the caller (the decoder's MV store). The combined-bipred step runs
-/// only for B slices with both dimensions > 4 (step-4 gate); the zero
-/// step always fills the tail.
+/// the caller (the decoder's MV store). Combined B-slice candidates and
+/// zero-motion padding use the same block-size rule for bi-prediction.
 #[allow(clippy::too_many_arguments)]
 pub fn build_merge_cand_list<F>(
     x_cb: i32,
@@ -496,16 +495,15 @@ where
         }
     }
 
-    // Step 4: combined bi-predictive (B slices, both dims > 4).
-    if slice_type == MergeSliceType::B && n_cb_w > 4 && n_cb_h > 4 && n < m_l_size {
+    // The step 4 wording of §8.5.2.3.1 excludes four-sample sides.
+    // Both AFF_B editions combine spatial candidates even for 16×4
+    // blocks. Use the same size test as Table 12 and §8.5.2.3.8.
+    let bi_pred_allowed = slice_type == MergeSliceType::B && n_cb_w + n_cb_h > 12;
+    if bi_pred_allowed && n < m_l_size {
         n = combined_bipred_candidates(m_l_size, out, n);
     }
 
     // Step 5: zero motion vector fill.
-    let bi_pred_allowed = match slice_type {
-        MergeSliceType::P => false,
-        MergeSliceType::B => (n_cb_w + n_cb_h) > 12,
-    };
     n = zero_mv_candidates(m_l_size, bi_pred_allowed, out, n);
 
     Ok(n)
@@ -694,6 +692,39 @@ mod tests {
         assert_eq!(comb.ref_idx_l1, 1);
         assert_eq!(comb.mv_l0, MotionVector::quarter_pel(4, 0));
         assert_eq!(comb.mv_l1, MotionVector::quarter_pel(0, 8));
+    }
+
+    #[test]
+    fn combine_bipred_for_thin_blocks_only_above_the_size_threshold() {
+        for (w, h, allowed) in [(16, 4, true), (4, 16, true), (8, 4, false), (4, 8, false)] {
+            let mut out = [MergeCand::default(); 6];
+            build_merge_cand_list(
+                0,
+                0,
+                w,
+                h,
+                AvailLr::Lr10,
+                MergeSliceType::B,
+                |x, y| match (x, y) {
+                    (-1, y) if y == h - 1 => avail(true, 0, (6, -1), false, -1, (0, 0)),
+                    (x, -1) if x == w - 1 => avail(false, -1, (0, 0), true, 0, (-2, 3)),
+                    _ => unavail(),
+                },
+                None,
+                &[],
+                &mut out,
+            )
+            .unwrap();
+            let combined = &out[2];
+            assert!(combined.pred_flag_l0);
+            assert_eq!(combined.pred_flag_l1, allowed);
+            if allowed {
+                assert_eq!(combined.mv_l0, MotionVector::quarter_pel(6, -1));
+                assert_eq!(combined.mv_l1, MotionVector::quarter_pel(-2, 3));
+            } else {
+                assert_eq!(combined.mv_l0, MotionVector::default());
+            }
+        }
     }
 
     #[test]
