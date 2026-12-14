@@ -2034,7 +2034,7 @@ pub(crate) fn decode_idr_tiled_with_constraints(
         constrained_intra,
         None,
     )?;
-    finish_idr(surface, walk, decode)
+    finish_intra(surface, walk, decode).map(|(pic, stats, _)| (pic, stats))
 }
 
 /// Picture-wide working state for slices that own disjoint sets of tiles.
@@ -2244,11 +2244,11 @@ pub(crate) fn decode_idr_tiles(
 
 /// §8.8 deblocks the reconstructed picture after all slices have supplied
 /// their samples and per-CU side information.
-pub(crate) fn finish_idr(
+pub(crate) fn finish_intra(
     surface: IdrSurface,
     walk: SliceWalkInputs,
     decode: SliceDecodeInputs,
-) -> Result<(YuvPicture, SliceDecodeStats)> {
+) -> Result<(YuvPicture, SliceDecodeStats, SideInfoGrid)> {
     let IdrSurface {
         mut pic,
         mut stats,
@@ -2256,7 +2256,7 @@ pub(crate) fn finish_idr(
         chroma_blocks,
     } = surface;
     stats.deblock_edges = deblock_picture(&mut pic, &side_info, &chroma_blocks, walk, decode)?;
-    Ok((pic, stats))
+    Ok((pic, stats, side_info))
 }
 
 /// Both intra and inter deblocking need all reconstructed edge samples.

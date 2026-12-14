@@ -155,11 +155,17 @@ pub fn make_decoder(_params: &CodecParameters) -> Result<Box<dyn Decoder>> {
     Ok(Box::new(EvcDecoder::new()))
 }
 
+// Open GOPs can carry intra pictures without refreshing the DPB.
+enum NonIdrSurface {
+    Intra(Box<crate::slice_data::IdrSurface>),
+    Inter(Box<crate::slice_data::InterSurface>),
+}
+
 /// §8.3.1 and §8.3.3 apply once per picture. Later slices keep the
 /// first slice's POC, reference lists and partially reconstructed planes.
-struct PendingInter {
+struct PendingNonIdr {
     slices: crate::PictureSlices,
-    surface: crate::slice_data::InterSurface,
+    surface: NonIdrSurface,
     order: (i32, i32, i32),
     references: [Vec<i32>; 2],
 }
@@ -174,7 +180,7 @@ pub struct EvcDecoder {
     sps: Option<Sps>,
     pps: Option<Pps>,
     pending_idr: Option<Box<crate::PendingIdr>>,
-    pending_inter: Option<Box<PendingInter>>,
+    pending_non_idr: Option<PendingNonIdr>,
     /// Frames waiting to be emitted, sorted by ascending POC.
     out: VecDeque<VideoFrame>,
     /// The output shape of each queued frame (parallel to `out`).
@@ -276,7 +282,7 @@ impl EvcDecoder {
             sps: None,
             pps: None,
             pending_idr: None,
-            pending_inter: None,
+            pending_non_idr: None,
             out: VecDeque::new(),
             out_shapes: VecDeque::new(),
             shown_shape: None,
@@ -450,20 +456,20 @@ impl Decoder for EvcDecoder {
             .map_err(|e| Error::invalid(format!("evc decoder: NAL framing: {e}")))?;
         for nal in nals {
             let kind = nal.header.nal_unit_type;
-            if (self.pending_idr.is_some() || self.pending_inter.is_some())
+            if (self.pending_idr.is_some() || self.pending_non_idr.is_some())
                 && kind.is_parameter_set()
             {
                 self.pending_idr = None;
-                self.pending_inter = None;
+                self.pending_non_idr = None;
                 return Err(Error::unsupported(
                     "evc decoder: parameter sets between slices",
                 ));
             }
             if (kind == NalUnitType::NonIdr && self.pending_idr.is_some())
-                || (kind == NalUnitType::Idr && self.pending_inter.is_some())
+                || (kind == NalUnitType::Idr && self.pending_non_idr.is_some())
             {
                 self.pending_idr = None;
-                self.pending_inter = None;
+                self.pending_non_idr = None;
                 return Err(Error::invalid("evc decoder: interrupted picture"));
             }
             match nal.header.nal_unit_type {
@@ -737,7 +743,7 @@ impl Decoder for EvcDecoder {
     }
 
     fn flush(&mut self) -> Result<()> {
-        if self.pending_idr.take().is_some() || self.pending_inter.take().is_some() {
+        if self.pending_idr.take().is_some() || self.pending_non_idr.take().is_some() {
             return Err(Error::invalid("evc decoder: incomplete picture on flush"));
         }
         // Round-10 drain: every DPB entry that hasn't yet been pushed
@@ -822,7 +828,7 @@ impl EvcDecoder {
         temporal_id: u8,
         pts: Option<i64>,
     ) -> Result<Option<(NonIdrDecodeResult, Option<i64>)>> {
-        let previous = self.pending_inter.take();
+        let previous = self.pending_non_idr.take();
         // Round 384: sps_admvp_flag is lifted from the unsupported gate —
         // P/B slices route each coding unit through the §7.3.8.4
         // Main-profile syntax drivers (merge/MMVD/affine/explicit-AMVP)
@@ -903,19 +909,8 @@ impl EvcDecoder {
             &plumbing.order,
         )?;
         let header = &slices.header;
-        let slice_is_b = match header.slice_type {
-            crate::slice_header::SliceType::B => true,
-            crate::slice_header::SliceType::P => false,
-            crate::slice_header::SliceType::I => {
-                return Err(Error::invalid(
-                    "evc decoder: NonIDR slice cannot be slice_type == I",
-                ));
-            }
-        };
-        // §7.4.5: with `num_ref_idx_active_override_flag == 0`
-        // NumRefIdxActive[ i ] is the PPS default
-        // (`num_ref_idx_default_active_minus1[ i ] + 1`); a P slice
-        // infers NumRefIdxActive[ 1 ] = 0.
+        let slice_is_b = header.slice_type == crate::slice_header::SliceType::B;
+        let slice_is_i = header.slice_type == crate::slice_header::SliceType::I;
         let (num_ref_idx_active_minus1_l0, num_ref_idx_active_minus1_l1) =
             if header.num_ref_idx_active_override_flag {
                 (
@@ -990,7 +985,13 @@ impl EvcDecoder {
             self.dpb.retain(|e| e.used_for_reference);
         }
 
-        let n_active_l0 = (num_ref_idx_active_minus1_l0 + 1) as usize;
+        // Non-IDR I slices can mark prior references in the RPL, but
+        // need no active prediction lists to reconstruct their samples.
+        let n_active_l0 = if slice_is_i {
+            0
+        } else {
+            (num_ref_idx_active_minus1_l0 + 1) as usize
+        };
         let n_active_l1 = if slice_is_b {
             (num_ref_idx_active_minus1_l1 + 1) as usize
         } else {
@@ -1182,36 +1183,81 @@ impl EvcDecoder {
         };
         let n0 = n_active_l0.min(pocs_l0.len());
         let n1 = n_active_l1.min(pocs_l1.len());
-        let surface = if surface.is_some() {
-            // Use exactly the counts that worked on the first slice,
-            // including an implicit list extended to the SPS budget.
-            decode_with(pocs_l0.len(), pocs_l1.len(), surface)?
-        } else {
-            match decode_with(n0, n1, None) {
-                Ok(decoded) => {
-                    pocs_l0.truncate(n0);
-                    pocs_l1.truncate(n1);
-                    decoded
-                }
-                // Each attempt owns its CABAC state, reconstructed picture
-                // and side information. Never retry an explicit list or an
-                // override, and preserve the first error if both fail.
-                Err(first) if implicit_budget > 1 && (pocs_l0.len() > n0 || pocs_l1.len() > n1) => {
-                    decode_with(pocs_l0.len(), pocs_l1.len(), None).map_err(|_| first)?
-                }
-                Err(err) => return Err(err),
-            }
+        let pending = |slices, surface, references| PendingNonIdr {
+            slices,
+            surface,
+            order: (poc, doc_offset, next_anchor),
+            references,
         };
-        if !slices.complete() {
-            self.pending_inter = Some(Box::new(PendingInter {
-                slices,
-                surface,
-                order: (poc, doc_offset, next_anchor),
-                references: [pocs_l0, pocs_l1],
-            }));
-            return Ok(None);
-        }
-        let (pic, stats) = crate::slice_data::finish_inter(surface, walk, decode)?;
+        let (pic, side_info, alf_ctb_map) = if slice_is_i {
+            let previous = match surface {
+                Some(NonIdrSurface::Intra(prev)) => Some(*prev),
+                None => None,
+                _ => {
+                    return Err(Error::invalid(
+                        "evc decoder: inter slice before intra slice",
+                    ));
+                }
+            };
+            let surface = crate::slice_data::decode_idr_tiles(
+                slice_data_bytes,
+                walk,
+                decode,
+                &plumbing.order,
+                &subset_ranges,
+                &plumbing.layout,
+                pps.constrained_intra_pred_flag,
+                previous,
+            )?;
+            if !slices.complete() {
+                self.pending_non_idr = Some(pending(
+                    slices,
+                    NonIdrSurface::Intra(Box::new(surface)),
+                    [pocs_l0, pocs_l1],
+                ));
+                return Ok(None);
+            }
+            let (pic, stats, grid) = crate::slice_data::finish_intra(surface, walk, decode)?;
+            (pic, grid, stats.alf_ctb_map)
+        } else {
+            let surface = match surface {
+                Some(NonIdrSurface::Inter(prev)) => {
+                    // Reuse the working list sizes from the first slice.
+                    decode_with(pocs_l0.len(), pocs_l1.len(), Some(*prev))?
+                }
+                Some(NonIdrSurface::Intra(_)) => {
+                    return Err(Error::invalid(
+                        "evc decoder: intra slice before inter slice",
+                    ));
+                }
+                None => match decode_with(n0, n1, None) {
+                    Ok(decoded) => {
+                        pocs_l0.truncate(n0);
+                        pocs_l1.truncate(n1);
+                        decoded
+                    }
+                    // Each attempt owns its CABAC state, reconstructed picture
+                    // and side information. Never retry an explicit list or an
+                    // override, and preserve the first error if both fail.
+                    Err(first)
+                        if implicit_budget > 1 && (pocs_l0.len() > n0 || pocs_l1.len() > n1) =>
+                    {
+                        decode_with(pocs_l0.len(), pocs_l1.len(), None).map_err(|_| first)?
+                    }
+                    Err(err) => return Err(err),
+                },
+            };
+            if !slices.complete() {
+                self.pending_non_idr = Some(pending(
+                    slices,
+                    NonIdrSurface::Inter(Box::new(surface)),
+                    [pocs_l0, pocs_l1],
+                ));
+                return Ok(None);
+            }
+            let (pic, stats) = crate::slice_data::finish_inter(surface, walk, decode)?;
+            (pic, stats.side_info, stats.alf_ctb_map)
+        };
 
         // Update §8.3.1 prev-LSB tracker for the next non-IDR picture.
         if sps.sps_pocs_flag {
@@ -1227,10 +1273,10 @@ impl EvcDecoder {
             NonIdrDecodeResult {
                 pic,
                 poc,
-                side_info: stats.side_info,
+                side_info,
                 ref_pocs_l0: pocs_l0,
                 ref_pocs_l1: pocs_l1,
-                alf_ctb_map: stats.alf_ctb_map,
+                alf_ctb_map,
                 // §8.9 chroma path (ChromaArrayType 1..2): the plane is filtered
                 // when the slice-level chroma ALF enable is set (the per-CTB
                 // chroma map flags are inferred 0 in the Baseline 4:2:0 case).

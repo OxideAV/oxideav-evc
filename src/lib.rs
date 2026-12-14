@@ -743,7 +743,7 @@ pub(crate) fn decode_idr_slice_part(
         return Ok(None);
     }
     let PictureSlices { header, pts, .. } = slices;
-    let (pic, stats) = slice_data::finish_idr(surface, walk, decode)?;
+    let (pic, stats, _) = slice_data::finish_intra(surface, walk, decode)?;
     Ok(Some((
         IdrDecodeResult {
             pic,
@@ -2411,32 +2411,35 @@ mod tests {
         (bs, subset_a, subset_b)
     }
 
+    fn intra_tile(tile: u32, subset: &[u8], idr: bool) -> Vec<u8> {
+        let mut h = BitEmitter::new();
+        h.ue(0); // slice_pps_id
+        h.u(1, 1); // single_tile_in_slice_flag
+        h.u(1, tile);
+        h.ue(2); // I
+        if idr {
+            h.u(1, 0);
+        } // no_output_of_prior_pics_flag
+        h.u(1, 0); // deblock
+        h.u(6, 51);
+        h.ue(0);
+        h.ue(0);
+        while !h.bit_position().is_multiple_of(8) {
+            h.u(1, 0);
+        }
+        let mut rbsp = h.into_bytes();
+        rbsp.extend_from_slice(subset);
+        tile_nal(u8::from(idr), &rbsp)
+    }
+
     /// Encode the same two-tile IDR in two slices, each with one tile.
     fn split_tile_packets() -> [Vec<u8>; 4] {
         let (whole, a, b) = build_two_tile_bitstream();
         let nals = nal::iter_length_prefixed(&whole).unwrap();
-        let idr = |tile: u32, subset: &[u8]| {
-            let mut h = BitEmitter::new();
-            h.ue(0); // slice_pps_id
-            h.u(1, 1); // single_tile_in_slice_flag
-            h.u(1, tile);
-            h.ue(2); // I
-            h.u(1, 0); // no_output_of_prior_pics_flag
-            h.u(1, 0); // deblock
-            h.u(6, 51);
-            h.ue(0);
-            h.ue(0);
-            while !h.bit_position().is_multiple_of(8) {
-                h.u(1, 0);
-            }
-            let mut rbsp = h.into_bytes();
-            rbsp.extend_from_slice(subset);
-            tile_nal(1, &rbsp)
-        };
         [
             [tile_nal(24, nals[0].rbsp()), tile_nal(25, nals[1].rbsp())].concat(),
-            idr(0, &a),
-            idr(1, &b),
+            intra_tile(0, &a, true),
+            intra_tile(1, &b, true),
             tile_nal(0, nals[3].rbsp()),
         ]
     }
@@ -2602,6 +2605,40 @@ mod tests {
                 }
             }
             assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+        }
+    }
+
+    #[test]
+    fn non_idr_intra_slices_keep_picture_order_and_supply_the_next_reference() {
+        use oxideav_core::{Decoder, Error, Frame, Packet, TimeBase};
+        let [params, left, right, skip] = split_tile_packets();
+        let (_, a, b) = build_two_tile_bitstream();
+        // Swap the two DC levels to distinguish the new reference from the IDR.
+        let mut decoder = decoder::EvcDecoder::new();
+        let pictures = [
+            [params, left, right].concat(),
+            intra_tile(0, &b, false),
+            intra_tile(1, &a, false),
+            skip,
+        ];
+        for (i, data) in pictures.into_iter().enumerate() {
+            decoder
+                .send_packet(&Packet::new(0, TimeBase::MILLIS, data).with_pts(i as i64))
+                .unwrap();
+        }
+        decoder.flush().unwrap();
+        let mut frames = Vec::new();
+        for pts in [0, 1, 3] {
+            let Frame::Video(pic) = decoder.receive_frame().unwrap() else {
+                panic!("expected picture")
+            };
+            assert_eq!(pic.pts, Some(pts));
+            frames.push(pic);
+        }
+        assert!(matches!(decoder.receive_frame(), Err(Error::NeedMore)));
+        assert_ne!(frames[0].planes[0].data, frames[1].planes[0].data);
+        for (i, p) in frames[1].planes.iter().zip(&frames[2].planes) {
+            assert_eq!(i.data, p.data);
         }
     }
 
