@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Restore strong directional classes in adaptive luma filtering and mirror the padded rows at picture corners. The CTU_H and EIPD_E luma planes in Amendment 1 now match in full.
 - Decode affine vector differences relative to the first control point. Read their zero flag with the polarity used in AFF_B and AFF_D, and stop the affine merge index at the fifth candidate.
 - Use the bidirectional prediction prefix from the ISO streams. Retain the list-selection context on blocks too small for bidirectional prediction.
 - Select the Hadamard filter table using the coding unit's unshifted luma QP and the block dimensions. Both editions of HTDF_B and HTDF_D now match every output picture.

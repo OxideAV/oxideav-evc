@@ -1143,10 +1143,12 @@ pub fn derive_alf_classification_with(
             let (hvd1, hvd0) = if diag_dominant { (d1, d0) } else { (hv1, hv0) };
             let dir1 = if diag_dominant { dir_d } else { dir_hv };
             let dir2 = if diag_dominant { dir_hv } else { dir_d };
-            let dir_s = if hvd1 > 2 * hvd0 {
-                1u8
-            } else if (hvd1 as i64) * 2 > 9 * (hvd0 as i64) {
+            // Check the larger ratio first. Testing the 2:1 threshold
+            // first in eq. 1314 makes both strong classes unreachable.
+            let dir_s = if hvd1 * 2 > 9 * hvd0 {
                 2u8
+            } else if hvd1 > 2 * hvd0 {
+                1u8
             } else {
                 0u8
             };
@@ -1409,10 +1411,9 @@ impl AlfPaddedInput {
 /// * `(x_blk, y_blk)` / `blk_w` / `blk_h` are in the *component*
 ///   domain of the supplied plane; `sub_w`/`sub_h` scale the §8.8.4.6
 ///   availability probes back to luma locations (1/1 for luma).
-/// * Every plane read is defensively clamped to the plane extent — the
-///   printed strip equations index `recPicture` beyond the picture at
-///   outer corners, where only the clamped column/row is ever
-///   consumed by the eq. 1286/1321 diamond taps.
+/// * Mirror an unavailable top or bottom edge after padding the
+///   horizontal edges. The corner samples contribute to classification
+///   as well as filtering. Clamp reads from available rows to the plane.
 /// * The chroma top strip (eq. 1362) prints an extra
 ///   "`loop_filter_across_tiles_enabled_flag` is equal to FALSE"
 ///   conjunct that would leave the `(availableT == FALSE, flag == 1)`
@@ -1492,26 +1493,24 @@ pub fn derive_alf_input(
         }
     }
     // Top strip (eqs. 1337-1342 / 1362-1367): full −3..blk+2 width.
+    // An unavailable top or bottom edge reflects the padded row,
+    // including its horizontal extensions. An available edge reads
+    // directly from the adjacent block (eqs. 1337–1348).
     for x in -3..(blk_w as i32 + 3) {
         for k in 1..=3i32 {
-            let v = if available_t {
+            let top = if available_t {
                 rec(xb + x as i64, yb - k as i64)
             } else {
-                rec(xb + x as i64, yb + k as i64)
+                out.at(x, k.min(blk_h as i32 - 1))
             };
-            set(&mut out.data, x, -k, v);
-        }
-    }
-    // Bottom strip (eqs. 1343-1348 / 1368-1373).
-    for x in -3..(blk_w as i32 + 3) {
-        for k in 1..=3i32 {
-            let y_out = blk_h as i32 - 1 + k;
-            let v = if available_b {
-                rec(xb + x as i64, yb + y_out as i64)
+            let last = blk_h as i32 - 1;
+            let bottom = if available_b {
+                rec(xb + x as i64, yb + i64::from(last + k))
             } else {
-                rec(xb + x as i64, yb + (blk_h as i32 - 1 - k) as i64)
+                out.at(x, (last - k).max(0))
             };
-            set(&mut out.data, x, y_out, v);
+            set(&mut out.data, x, -k, top);
+            set(&mut out.data, x, last + k, bottom);
         }
     }
     out
@@ -1731,9 +1730,15 @@ mod tests {
         }
         // Top: picture edge → mirror (eq. 1337-1339), full width.
         for x in -3..11 {
-            let px = (8 + x).clamp(0, 15) as usize;
-            assert_eq!(pad.at(x, -1), rec(px, 1));
-            assert_eq!(pad.at(x, -2), rec(px, 2));
+            let px = 8 + match x {
+                -3..=-1 => -x,
+                8..=10 => 14 - x,
+                _ => x,
+            } as usize;
+            for k in 1..=3 {
+                assert_eq!(pad.at(x, -k), rec(px, k as usize));
+                assert_eq!(pad.at(x, 7 + k), rec(px, 7 - k as usize));
+            }
         }
 
         // Same block with the tile boundary removed (single tile):
@@ -2438,13 +2443,7 @@ mod tests {
                 let (hvd1, hvd0) = if diag { (d1, d0) } else { (hv1, hv0) };
                 let dir1: i32 = if diag { dir_d } else { dir_hv };
                 let dir2: i32 = if diag { dir_hv } else { dir_d };
-                let dir_s = if hvd1 > 2 * hvd0 {
-                    1
-                } else if (hvd1 as i64) * 2 > 9 * (hvd0 as i64) {
-                    2
-                } else {
-                    0
-                };
+                let dir_s = i32::from(hvd1 > 2 * hvd0) + i32::from(2 * hvd1 > 9 * hvd0);
                 let var_tab = [0, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 4];
                 let var_in = ((sh + sv) >> (bd as i32 - 2)).clamp(0, 15) as usize;
                 let avg_var = var_tab[var_in];
@@ -2552,13 +2551,21 @@ mod tests {
         let cls = derive_alf_classification(&src, w, w, h, 0, 0, 16, 16, 8);
         // Sample on the strongest-activity row near the edge (y=15).
         let f = cls.filt_idx_at(0, 12);
-        assert!(
-            f >= 5,
-            "edge sample should land in a directional class: {f}"
-        );
+        assert_eq!(f, 24, "maximum activity in the strong vertical class");
         // filtIdx is always within range.
         assert!(cls.filt_idx.iter().all(|&v| (v as usize) < NUM_ALF_FILTERS));
         assert!(cls.transpose_idx.iter().all(|&v| v <= 3));
+    }
+
+    #[test]
+    fn classification_uses_both_direction_strength_thresholds() {
+        // Alternating columns and rows give a known horizontal to
+        // vertical activity ratio. Both diagonals have equal activity.
+        for (h, v, group) in [(4, 2, 0), (5, 2, 3), (9, 2, 3), (10, 2, 4)] {
+            let cls =
+                derive_alf_classification_with(|x, y| 128 + (x & 1) * h + (y & 1) * v, 4, 4, 10);
+            assert_eq!(cls.filt_idx_at(0, 0) / 5, group, "h={h} v={v}");
+        }
     }
 
     #[test]
