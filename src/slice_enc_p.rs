@@ -2311,7 +2311,7 @@ fn pred_mode_flag_ctx(
 ) -> (usize, usize) {
     if sel.cm_init {
         let inc = ctx_inc_neighbour_cells(grid, &ctx.walk, x0, y0, log2_w, log2_h, 3, |c| {
-            matches!(c.pred_mode, CuPredMode::Intra | CuPredMode::Ibc)
+            c.pred_mode == CuPredMode::Intra
         });
         sel.ctx(MainCtxTable::PredModeFlag, inc)
     } else {

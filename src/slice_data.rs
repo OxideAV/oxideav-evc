@@ -5822,17 +5822,15 @@ fn decode_inter_coding_unit(
         };
         (Some((mv_l0, 0u32)), mv_l1.map(|mv| (mv, 0u32)))
     } else {
-        // pred_mode_flag (FL cMax=1) — 1 = MODE_INTRA, 0 = MODE_INTER (per
-        // EVC convention: pred_mode_flag = 1 means INTRA). §7.3.8.4 lines
+        // pred_mode_flag distinguishes intra (1) from inter or IBC (0).
+        // §7.3.8.4 lines
         // 2843-2844: present only under PRED_MODE_NO_CONSTRAINT; a
         // CONSTRAINT_INTER subtree infers MODE_INTER without a bin
         // (§7.4.9.4 CuPredMode derivation).
         let pred_mode_flag = if constraint == ModeConstraint::NoConstraint {
             // Table 61; under `sps_cm_init_flag == 1` the ctxInc is the
             // §9.3.4.2.4 eq. 1438 neighbour-pred_mode_flag sum
-            // (Table 96, numCtx = 3). A neighbour's pred_mode_flag was 1
-            // for MODE_INTRA and MODE_IBC CUs (ibc_flag is only read
-            // after pred_mode_flag == 1 on this path).
+            // (Table 96, numCtx = 3). Only intra neighbours contribute.
             let (t, i) = if sel.cm_init {
                 let inc = ctx_inc_neighbour_cells(
                     side_info,
@@ -5842,7 +5840,7 @@ fn decode_inter_coding_unit(
                     log2_cb_width,
                     log2_cb_height,
                     3,
-                    |c| matches!(c.pred_mode, CuPredMode::Intra | CuPredMode::Ibc),
+                    |c| c.pred_mode == CuPredMode::Intra,
                 );
                 sel.ctx(crate::cabac_init::MainCtxTable::PredModeFlag, inc)
             } else {
@@ -5856,20 +5854,12 @@ fn decode_inter_coding_unit(
         } else {
             0
         };
-        // Round 95 / round 391: §7.3.8.4 lines 2845-2846 — the
-        // `ibc_flag` bin is read when `isIbcAllowed` holds. §7.4.9.4
-        // conditions: sps_ibc_flag = 1, CB ≤ log2MaxIbcCandSize on both
-        // dims, treeType != DUAL_TREE_CHROMA, predModeConstraint !=
-        // PRED_MODE_CONSTRAINT_INTER, and (predModeConstraint !=
-        // PRED_MODE_NO_CONSTRAINT or pred_mode_flag == 1) — on this
-        // (unconstrained / INTER-constrained) path that reduces to an
-        // unconstrained CU with pred_mode_flag == 1. Round 391 fixes the
-        // round-95 behaviour that read the bin for pred_mode_flag == 0
-        // CUs too. Table 90 column for `ibc_flag` → ctxTable = Table 66,
-        // ctxIdxOffset = 0; under sps_cm_init_flag = 0 the only
-        // available ctxIdx is 0 (Table 95).
+        // §7.4.9.4 assigns pred_mode_flag = 0 to both inter and IBC,
+        // although the final isIbcAllowed condition gives the opposite
+        // polarity. IBC_B and IBC_C require the bin on the inter branch.
+        // An INTER-constrained subtree still suppresses it entirely.
         let ibc_allowed = constraint == ModeConstraint::NoConstraint
-            && pred_mode_flag == 1
+            && pred_mode_flag == 0
             && crate::ibc::is_ibc_allowed_for_size(
                 inputs.decode.sps_ibc_flag,
                 inputs.decode.log2_max_ibc_cand_size,
@@ -9435,6 +9425,70 @@ mod tests {
             .sum::<f64>()
             / pic.y.len() as f64;
         assert_eq!(mse, 0.0);
+    }
+
+    #[test]
+    fn b_slice_ibc_flag_only_follows_the_inter_prediction_bin() {
+        use crate::cabac::CabacEncoder;
+        use crate::inter::RefPictureView;
+        let reference = RefPictureView {
+            y: &[91; 16 * 16],
+            cb: &[96; 8 * 8],
+            cr: &[99; 8 * 8],
+            width: 16,
+            height: 16,
+            y_stride: 16,
+            c_stride: 8,
+            chroma_format_idc: 1,
+        };
+        for intra in [false, true] {
+            let mut enc = CabacEncoder::new();
+            enc.encode_decision(41, 0, 1); // split at the picture edge
+            enc.encode_decision(47, 0, 0); // no skip
+            enc.encode_decision(61, 0, u8::from(intra));
+            if intra {
+                enc.encode_decision(62, 0, 0); // DC, no ibc_flag
+                for table in [76, 77, 75] {
+                    enc.encode_decision(table, 0, 0); // no residual
+                }
+            } else {
+                enc.encode_decision(66, 0, 0); // inter, no block copy
+                enc.encode_decision(68, 0, 1); // direct
+                enc.encode_decision(74, 0, 0); // no residual
+            }
+            enc.encode_terminate(true);
+            let inputs = InterDecodeInputs {
+                walk: SliceWalkInputs {
+                    pic_width: 16,
+                    pic_height: 16,
+                    ctb_log2_size_y: 5,
+                    min_cb_log2_size_y: 4,
+                    max_tb_log2_size_y: 5,
+                    chroma_format_idc: 1,
+                    sps_ibc_flag: true,
+                    log2_max_ibc_cand_size: 4,
+                    ..Default::default()
+                },
+                decode: SliceDecodeInputs {
+                    slice_qp: 22,
+                    sps_ibc_flag: true,
+                    log2_max_ibc_cand_size: 4,
+                    ..Default::default()
+                },
+                slice_is_b: true,
+                num_ref_idx_active_minus1_l0: 0,
+                num_ref_idx_active_minus1_l1: 0,
+                ref_list_l0: &[reference],
+                ref_list_l1: &[reference],
+                inter_tool_gates: Default::default(),
+                pocs: Default::default(),
+                col_pic: None,
+            };
+            let (pic, stats) = decode_baseline_inter_slice(&enc.finish(), inputs).unwrap();
+            assert_eq!(stats.ibc_flag_bins, if intra { 0 } else { 1 });
+            assert_eq!(stats.direct_cus, if intra { 0 } else { 1 });
+            assert!(pic.y.iter().all(|&v| v == if intra { 128 } else { 91 }));
+        }
     }
 
     /// Round 431 — §7.3.8.4 line 2881 `direct_mode_flag` on a Baseline
