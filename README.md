@@ -6,8 +6,8 @@ Pure-Rust encoder and decoder for MPEG-5 Essential Video Coding (EVC,
 ISO/IEC 23094-1). The crate can run standalone or register with
 [OxideAV](https://github.com/OxideAV/oxideav-workspace).
 
-**Interoperability is partial.** The decoder passes 72 of the 223
-external conformance cases tested, including 35 with multiple pictures.
+**Interoperability is partial.** The decoder passes 77 of the 223
+external conformance cases tested, including 36 with multiple pictures.
 Expect some inputs to fail during entropy decoding or produce incorrect
 samples. An independent decoder matched our Baseline encoder fixture
 but produced different samples for two fixtures using Main tools.
@@ -46,7 +46,7 @@ compensation, binary and ternary splits, advanced motion prediction,
 extended intra prediction, intra block copy, adaptive transforms,
 deblocking and loop filters. These tools still have interoperability
 gaps. Many Main streams produce incorrect samples in the first picture.
-Another 75 cases match the first picture but diverge later.
+Another 79 cases match the first picture but diverge later.
 
 For implementation details, start with `src/decoder.rs` for the picture
 queue, `src/slice_data.rs` for coding units, and `src/cabac_init.rs` for
@@ -58,13 +58,13 @@ syntax element, including when default initialization is selected.
 | Corpus | All pictures matched | First picture matched |
 | --- | ---: | ---: |
 | First edition | 23 / 99 | 36 / 99 |
-| Amendment 1 | 49 / 124 | 111 / 124 |
+| Amendment 1 | 54 / 124 | 120 / 124 |
 
 Each edition counts separately, including cases present in both. A case
 passes when decoding finishes with the expected picture count and all
 Y, Cb and Cr hashes match in output order. The first-picture column
 includes complete passes. Of those passes, 14 in the first edition and
-21 in Amendment 1 contain multiple pictures.
+22 in Amendment 1 contain multiple pictures.
 
 The external corpus is distributed separately. Set `EVC_CONFORMANCE_DIR`
 to the directory containing `streams` and `streams-amd1`, or use the

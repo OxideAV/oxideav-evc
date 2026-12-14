@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Resolve implicit temporal scales in collocated list order. All 50 pictures of AMVR_B now match in Amendment 1.
 - Decode non-IDR intra pictures while preserving display order and reference marking across open GOPs.
 - Keep temporal side candidates within their CTB column, correct motion at the lower clipping boundary and permit combined predictors for 16×4 and 4×16 blocks.
 - Read the intra block copy flag on the inter branch in P and B slices. Both IBC_B and IBC_C now decode to the end.
