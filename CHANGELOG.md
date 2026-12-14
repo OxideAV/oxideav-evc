@@ -7,6 +7,7 @@
 - Use each component's quantizer and block boundaries for advanced chroma deblocking. Both editions of CTU_H and the Amendment 1 EIPD_E stream now match.
 - Consume the final zero of a small-block merge index of three while keeping the four-candidate limit.
 - Restore strong directional classes in adaptive luma filtering and mirror the padded rows at picture corners. The CTU_H and EIPD_E luma planes in Amendment 1 now match in full.
+- Correct EIPD prediction from right-hand neighbours, scale planar gradients along each block axis and derive extended mode offsets from the corresponding candidate. These changes affect encoder mode selection and decoded samples, so the generated P and B stream and reconstruction hashes were updated. The Baseline fixture is unchanged.
 - Decode affine vector differences relative to the first control point. Read their zero flag with the polarity used in AFF_B and AFF_D, and stop the affine merge index at the fifth candidate.
 - Use the bidirectional prediction prefix from the ISO streams. Retain the list-selection context on blocks too small for bidirectional prediction.
 - Select the Hadamard filter table using the coding unit's unshifted luma QP and the block dimensions. Both editions of HTDF_B and HTDF_D now match every output picture.

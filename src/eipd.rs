@@ -354,14 +354,16 @@ fn predict_bi(
             }
         }
         AvailLr::Lr01 => {
-            // eqs. (298)-(304) — corner-anchored plane from right column.
+            // §8.4.4.8, LR_01. In the ISO streams the horizontal
+            // distance starts at the right column, so mirror x for
+            // both the side term and the corner correction.
             let i_a = refs.top_left() as i64; // p[-1][-1]
             let i_b = refs.right(n_cb_h as i32) as i64; // p[nCbW][nCbH]
             let i_c = bi_ic(i_a, i_b, n_cb_w, n_cb_h, log2_w, log2_h);
             for y in 0..n_cb_h {
                 let yi = y as i64;
                 for x in 0..n_cb_w {
-                    let xi = x as i64;
+                    let xi = w - 1 - (x as i64);
                     let p_t = refs.top(x as i32) as i64; // p[x][-1]
                     let p_r = refs.right(y as i32) as i64; // p[nCbW][y]
                     let val = ((((i_a - p_r) * (xi + 1)) << log2_h)
@@ -463,20 +465,28 @@ fn predict_pln(
         (refs.top(n_cb_w as i32 - 1) as i64 + refs.left(n_cb_h as i32 - 1) as i64) << 4
     };
 
-    // iB / iC (eqs. 317/318, identical form for both LR cases).
+    // §8.4.4.9. In the ISO rectangular-block streams the scale
+    // matches the axis used to accumulate the gradient. Equations
+    // 317/318 and 323/324 print the dimension indices transposed.
     let mult_h = PLN_MULT[idx_h];
     let shift_h = PLN_SHIFT[idx_h];
     let mult_w = PLN_MULT[idx_w];
     let shift_w = PLN_SHIFT[idx_w];
-    let i_b = ((i_h << 5) * mult_h + (1i64 << (shift_h - 1))) >> shift_h;
-    let i_c = ((i_v << 5) * mult_w + (1i64 << (shift_w - 1))) >> shift_w;
+    let i_b = ((i_h << 5) * mult_w + (1i64 << (shift_w - 1))) >> shift_w;
+    let i_c = ((i_v << 5) * mult_h + (1i64 << (shift_h - 1))) >> shift_h;
 
+    // The right-anchored iH scan runs in reverse, so its distance
+    // from the centre must be measured in the same direction.
     let off_x = (n_cb_w >> 1) as i64 - 1;
     let off_y = (n_cb_h >> 1) as i64 - 1;
     for y in 0..n_cb_h {
         let yi = y as i64;
         for x in 0..n_cb_w {
-            let xi = x as i64;
+            let xi = if right {
+                (n_cb_w - 1 - x) as i64
+            } else {
+                x as i64
+            };
             let val = (i_a + (xi - off_x) * i_b + (yi - off_y) * i_c + 16) >> 5;
             dst[y * n_cb_w + x] = clip3(0, max_val, val) as i32;
         }
@@ -623,6 +633,13 @@ fn dir_step1_lr_right(
     div_dyx: i64,
 ) -> (i64, RefPos, i64) {
     let i_tan_y = ((yi + 1) * div_dxy) >> 10;
+    // The right reference is a column. Its integer displacement and
+    // 1/32-sample phase both come from the vertical projection. Mixing
+    // divDxy and divDyx as printed in (339) and (345) would give phases
+    // outside 0..31 on non-diagonal modes.
+    let right_y = (w - xi) * div_dyx;
+    let dy = right_y >> 10;
+    let phase = (right_y >> 5) & 31;
 
     if pred_mode_intra < INTRA_VER {
         if xi < w - i_tan_y {
@@ -631,25 +648,21 @@ fn dir_step1_lr_right(
             let i_x = xi + i_tan_y;
             (i_offset, RefPos::Up, i_x)
         } else {
-            // eqs. 331-333 — right sample.
-            let i_offset = (((w - xi) * div_dyx) >> 5) - ((((w - xi) * div_dyx) >> 10) << 5);
-            let i_y = yi + (((w - xi) * div_dyx) >> 10);
-            (i_offset, RefPos::Right, i_y)
+            // (331–333) Cross the right edge before reaching the
+            // top row. As in (340), the projection goes upwards.
+            (phase, RefPos::Right, yi - dy)
         }
     } else if pred_mode_intra > INTRA_HOR {
         // eqs. 334/335 recompute iTanX/iTanY from (nCbW - x).
-        let i_tan_x = ((w - xi) * div_dyx) >> 10;
         let i_tan_y2 = ((w - xi) * div_dxy) >> 10;
-        if yi < i_tan_x {
+        if yi < dy {
             // eqs. 336-338 — upper sample.
             let i_offset = (((w - xi) * div_dxy) >> 5) - (i_tan_y2 << 5);
             let i_x = xi + i_tan_y2;
             (i_offset, RefPos::Up, i_x)
         } else {
             // eqs. 339-341 — right sample.
-            let i_offset = (((w - xi) * div_dxy) >> 5) - (i_tan_x << 5);
-            let i_y = yi - i_tan_x;
-            (i_offset, RefPos::Right, i_y)
+            (phase, RefPos::Right, yi - dy)
         }
     } else {
         // 3 <= predModeIntra <= INTRA_HOR (and >= INTRA_VER): the
@@ -662,9 +675,7 @@ fn dir_step1_lr_right(
             (i_offset, RefPos::Up, i_x)
         } else if avail_lr == AvailLr::Lr01 {
             // eqs. 345-347 — right sample.
-            let i_offset = (((w - xi) * div_dxy) >> 5) - ((((w - xi) * div_dyx) >> 10) << 5);
-            let i_y = yi + (((w - xi) * div_dyx) >> 10);
-            (i_offset, RefPos::Right, i_y)
+            (phase, RefPos::Right, yi + dy)
         } else {
             // eqs. 348-350 — left sample.
             let i_offset = (((xi + 1) * div_dyx) >> 5) - (i_tan_x << 5);
@@ -797,6 +808,60 @@ mod tests {
         assert_eq!(AvailLr::from_code(1), AvailLr::Lr10);
         assert_eq!(AvailLr::from_code(2), AvailLr::Lr01);
         assert_eq!(AvailLr::from_code(3), AvailLr::Lr11);
+    }
+
+    #[test]
+    fn planar_scales_a_rectangular_gradient_along_its_own_axis() {
+        // On an 8×4 block, iH=240 gives iB=128 at width index 3.
+        // A constant left edge makes iV=0, so every row is the ramp.
+        let mut refs = flat_refs(8, 4, 100);
+        for x in 0..8 {
+            refs.set_top(x, 104 + 4 * x);
+        }
+        let mut dst = [0; 32];
+        predict_eipd(INTRA_PLN, &refs, 8, 4, 8, AvailLr::Lr10, &mut dst);
+        for row in dst.as_chunks::<8>().0 {
+            assert_eq!(row, &[104, 108, 112, 116, 120, 124, 128, 132]);
+        }
+    }
+
+    #[test]
+    fn right_anchored_planes_mirror_the_left_prediction() {
+        let mut left = flat_refs(8, 4, 100);
+        let mut right = flat_refs(8, 4, 100);
+        for x in -1..=8 {
+            left.set_top(x, 120 + 6 * x);
+            right.set_top(7 - x, 120 + 6 * x);
+        }
+        for y in -1..=4 {
+            left.set_left(y, 114 + 5 * (y + 1));
+            right.set_right(y, left.left(y));
+        }
+        for mode in [INTRA_PLN, INTRA_BI] {
+            let mut a = [0; 32];
+            let mut b = [0; 32];
+            predict_eipd(mode, &left, 8, 4, 8, AvailLr::Lr10, &mut a);
+            predict_eipd(mode, &right, 8, 4, 8, AvailLr::Lr01, &mut b);
+            for row in b.as_chunks_mut::<8>().0 {
+                row.reverse();
+            }
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn right_column_uses_the_vertical_displacement_and_fraction() {
+        for (mode, x, y, expected_y, phase) in [
+            (11, 3, 15, 7, 0), // top-right ray, eight lines up
+            (25, 3, 2, 2, 4),  // one eighth of a sample up
+            (23, 3, 2, 2, 4),  // one eighth of a sample down
+        ] {
+            let (_, dx, dy) = DIR_TABLE[(mode - 3) as usize];
+            let (offset, reference, coord) =
+                dir_step1_lr_right(mode, AvailLr::Lr01, x, y, 4, dx, dy);
+            assert!(matches!(reference, RefPos::Right));
+            assert_eq!((coord, offset), (expected_y, phase));
+        }
     }
 
     /// All EIPD modes must reproduce a flat reference field exactly.

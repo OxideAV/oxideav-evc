@@ -465,11 +465,9 @@ fn derive_ext_with_c(cand0: i32, cand1: i32, cand_c: i32) -> [i32; 8] {
 /// `list[ 0..15 ]` of eqs. 263-278 (both-directional, validC == TRUE,
 /// candC >= 3). `list[ 6 ]` / `list[ 7 ]` are resolved inline.
 ///
-/// Note: eq. 266 as printed reads `candModeList[ 0 ] - 1 / + 2` inside a
-/// branch keyed on `candModeList[ 1 ]`; this is transcribed verbatim as
-/// the literal spec wording (a probable axis typo, flagged for the
-/// errata channel — see report). eq. 269's `condIntraPredModeC` is read
-/// as `candIntraPredModeC`.
+/// Equation 266 tests the second candidate but prints the first in
+/// both results. The ISO BTT and SUCO streams use the second throughout,
+/// pairing the two angular offsets around each of the three neighbours.
 fn list_263_278(cand0: i32, cand1: i32, cand_c: i32) -> Vec<i32> {
     let l6 = if cand_c < cand1 {
         (cand0 + cand_c + 1) >> 1
@@ -490,10 +488,10 @@ fn list_263_278(cand0: i32, cand1: i32, cand_c: i32) -> Vec<i32> {
         if cand0 == 31 { cand0 - 1 } else { cand0 + 2 }, // 264
         if cand1 == 4 { cand1 + 1 } else { cand1 - 2 },  // 265
         if cand1 == 32 || cand1 == 31 {
-            cand0 - 1
+            cand1 - 1
         } else {
-            cand0 + 2
-        }, // 266 (verbatim cand0 axis)
+            cand1 + 2
+        }, // 266
         if cand_c == 3 || cand_c == 4 {
             cand_c + 1
         } else {
@@ -606,6 +604,15 @@ fn derive_rem_list(cand_mode_list: [i32; 2], ext: [i32; 8]) -> [i32; 33] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_directional_candidates_include_both_offsets_of_the_second() {
+        let m = NeighbourMode::valid;
+        let middle = derive_mode_lists(m(6), m(12), m(20));
+        assert_eq!(middle.ext_cand_mode_list, [2, 0, 20, 4, 8, 10, 14, 18]);
+        let endpoint = derive_mode_lists(m(6), m(32), m(20));
+        assert_eq!(endpoint.ext_cand_mode_list, [2, 0, 20, 4, 8, 30, 31, 18]);
+    }
 
     #[test]
     fn remaining_modes_keep_diagonals_before_wide_axis_offsets() {

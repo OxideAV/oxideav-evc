@@ -79,8 +79,8 @@ const CASES: &[Case] = &[
         h: 48,
         frames: 6,
         options: &[("gop", "6"), ("refs", "3"), ("qp", "24")],
-        stream_md5: "29e615bb14ae42359bf5eb0a57188da5",
-        output_md5: "992aaa6499d65ffa3f788fb8d45c2546",
+        stream_md5: "63b20f6c6f11637b4faa4d27ec348a4e",
+        output_md5: "0b638b8a8aa975b98d73eb1bc08009db",
     },
     Case {
         name: "b_low_delay",
@@ -88,8 +88,8 @@ const CASES: &[Case] = &[
         h: 48,
         frames: 6,
         options: &[("gop", "6"), ("refs", "2"), ("b", "1"), ("qp", "24")],
-        stream_md5: "93cf37c1ce34cc2aed8ec8de8b311cb6",
-        output_md5: "43d25703dc7c1d390759d424ad757b09",
+        stream_md5: "28741a0eb3fdffe524f2800b0855c6a0",
+        output_md5: "ab53490cec481b6888500544dc30becc",
     },
     Case {
         // The one pure Baseline-profile stream (`cm_init=0 eipd=0 btt=0

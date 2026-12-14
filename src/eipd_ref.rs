@@ -127,9 +127,7 @@ where
         left_avail[(y + 1) as usize] = av;
     }
 
-    // SUCO right column p[ nCbW ][ y ], y = 0 .. nCbH + nCbW − 1
-    // (corner slot `−1` is unused on this column — §8.4.4.2 step 3 starts
-    // at y = 0).
+    // SUCO right column p[ nCbW ][ y ], y = 0 .. nCbH + nCbW − 1.
     if sps_suco_flag {
         for y in 0..span {
             let av = available(n_cb_w_i, y);
@@ -163,6 +161,11 @@ where
         }
     }
 
+    // The directional filter can reach y = −1. Its top-right tap
+    // aliases the top row even when that sample was substituted.
+    if sps_suco_flag {
+        refs.set_right(-1, refs.top(n_cb_w_i));
+    }
     ConstructedRefs {
         refs,
         substituted: any_missing,
@@ -385,6 +388,22 @@ mod tests {
         assert_eq!(r.top(3), 53);
     }
 
+    #[test]
+    fn top_right_tap_uses_the_substituted_top_row() {
+        let out = construct_eipd_refs(
+            4,
+            4,
+            8,
+            true,
+            true,
+            |x, y| y >= 0 || x < 4,
+            |x, y| if y < 0 { 90 + x } else { 50 },
+        );
+        assert_eq!(out.refs.top(4), 93);
+        assert_eq!(out.refs.right(-1), 93);
+        assert_eq!(out.refs.right(0), 50);
+    }
+
     /// SUCO path constructs and substitutes the right column.
     #[test]
     fn suco_right_column() {
@@ -410,6 +429,7 @@ mod tests {
         let r = &out.refs;
         // p[nCbW][-1] is part of the top row at x = nCbW = 4 → value 200.
         assert_eq!(r.top(4), 200);
+        assert_eq!(r.right(-1), 200);
         // Right column y=0 copies p[nCbW][-1] = top(4) = 200.
         assert_eq!(r.right(0), 200);
         // Subsequent right-column holes chain forward → still 200.
