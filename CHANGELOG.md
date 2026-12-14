@@ -2,51 +2,28 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Weight two-pass rate estimates by the observed QP difference to reduce noise from small changes.
-- Initialize the 32×32 quad split order consistently for inter and intra slices. Both editions of BTT_A now decode all 50 pictures, with inter sample differences remaining.
-- Clip temporal motion at the final padded sample. Both editions of ADMVP_B, ADMVP_G and AMVR_B now match in full.
-- Default to common CABAC initialization for inter GOPs unless ADCC is enabled. The previous default produced different inter samples in an independent decoder. The default P and B fixtures now pin the new streams and reconstructions. Explicit `cm_init=1` tests retain both previous pairs of hashes.
-- Add `EvcDecoder::new_with_legacy_htdf()` for the original first-edition Hadamard filter padding. The default constructor continues to use the Amendment 1 convention.
-- Resolve implicit temporal scales in collocated list order.
-- Decode non-IDR intra pictures while preserving display order and reference marking across open GOPs.
-- Keep temporal side candidates within their CTB column, correct motion at the lower clipping boundary and permit combined predictors for 16×4 and 4×16 blocks.
-- Read the intra block copy flag on the inter branch in P and B slices. Both IBC_B and IBC_C now decode to the end.
-- Use signed 32-bit activity products for 10-bit luma classification. The high-contrast edges of BOUNDARY_E now match in Amendment 1.
-- Keep the adaptive loop filter inside the tile when an adjacent row ends at a tile boundary. All four Amendment 1 PIC_SLICE_TILE_E through H streams now match on all three planes.
-- Use each component's quantizer and block boundaries for advanced chroma deblocking. Both editions of CTU_H and the Amendment 1 EIPD_E stream now match.
-- Consume the final zero of a small-block merge index of three while keeping the four-candidate limit.
-- Restore strong directional classes in adaptive luma filtering and mirror the padded rows at picture corners. The CTU_H and EIPD_E luma planes in Amendment 1 now match in full.
-- Correct EIPD prediction from right-hand neighbours, scale planar gradients along each block axis and derive extended mode offsets from the corresponding candidate. These changes affect encoder mode selection and decoded samples, so the generated P and B stream and reconstruction hashes were updated. The Baseline fixture is unchanged.
-- Decode affine vector differences relative to the first control point. Read their zero flag with the polarity used in AFF_B and AFF_D, and stop the affine merge index at the fifth candidate.
-- Use the bidirectional prediction prefix from the ISO streams. Retain the list-selection context on blocks too small for bidirectional prediction.
-- Select the Hadamard filter table using the coding unit's unshifted luma QP and the block dimensions. Both editions of HTDF_B and HTDF_D now match every output picture.
-- Assemble all slices of IDR, P and B pictures before loop filtering, reference insertion and display. Reject duplicate or missing tiles and out-of-order slices.
-- Keep inactive entries in both explicit reference lists for future pictures. This preserves the previous anchor across a 16-picture sub-GOP while releasing pictures absent from both lists.
-- Honour constrained intra prediction in IDR slices when an adjacent block uses intra block copy. Apply the same rule to luma, chroma and Hadamard padding.
-- Check coding order and constrained intra prediction before sampling neighbouring blocks for the Hadamard filter. Replicate unavailable borders from the current block.
-- Restore the adaptive loop filter's 12 symmetric luma pairs and unity-gain defaults. Use adjacent reconstructed blocks at internal edges in single-tile pictures, and keep partial classification groups inside their input halo.
-- Honor SPS motion-history selection for ADMVP merge and predictor candidates.
-- Select the affine motion flag context from available neighbours in the current tile for skip, merge and explicit motion prediction.
-- Correct the EIPD remaining-mode order, extend only reconstructed samples and use the first top sample when the corner is missing. Both editions of EIPD_B now match all 50 pictures. Updated the generated P and B stream and output hashes because these predictors affect encoder mode choices. The Baseline fixture is unchanged.
-- Select ADCC significance and magnitude contexts by block size and component, correct the luma last-position context initialization and decode the escape suffix at the active Rice order. Reject coefficient levels and shifts outside the supported range.
-- Start delta-QP groups at implicit picture-edge splits, so a partial group reads the same first delta as a complete one.
-- Keep temporal anchors in the decoded picture buffer and support implicit reference lists that use the SPS budget. Correct Baseline spatial and temporal motion predictors, the phase-20 chroma filter and inter deblocking thresholds. Updated all three generated P/B stream and reconstruction hashes because these predictors and filters affect both encoder choices and decoded samples.
-- Decode both reference index layouts found in the published syntax and the ISO conformance streams.
-- Resolve inter transform dimensions and offsets from the split direction and position. A quarter split of an 8×32 block now uses an 8×8 transform. Updated the P and B fixture hashes because the encoder evaluates residuals at the corrected positions. The fixture with ATS disabled is unchanged.
-- Applied signalled chroma QP tables during reconstruction and Baseline deblocking. Corrected interpolation between pivots and selected the centre luma mode for separate chroma trees.
-- Prevented an out-of-bounds access when the two affine predictors derive different subblock sizes.
-
-- Terminate the longest explicit chroma mode and code motion differences with a zero-run prefix. Updated the generated P/B stream hashes and two reconstructed video hashes because the new bin costs change encoder mode choices. The Baseline reconstruction is unchanged.
-- Corrected EVC CABAC bypass intervals and independent context adaptation, quad-tree edge flags, Baseline intra mode ranks, quad delta-QP signalling, ADCC prefix order and B-slice prediction directions.
-- Corrected transform orientation and coefficient gain, default chroma QPs and intra-picture deblocking. Replaced the synthetic encoder stream and reconstructed-frame MD5 pins because the matching writer and reconstruction changes alter both. QP values now give coarser quantization than earlier builds at the same setting.
-
 ### Changed
 
-- The ISO/IEC 23094-4 tests now report how many initial pictures matched before a failure. The full stream still has to match to pass.
+- Inter GOPs now default to common CABAC initialization. Intra-only GOPs and `adcc=1` retain QP-dependent initialization. Explicit `cm_init=1` can still produce different inter samples in an independent decoder.
+- Transform scaling, prediction, entropy coding and mode selection change encoded bytes and reconstructions. The encoder fixtures pin both outputs again, including the previous inter settings as explicit cases. The same QP can give coarser quantization than in 0.0.5.
+- `EvcFileInfo`, `EncStats` and `PEncStats` are now `#[non_exhaustive]`. Use `..` when matching their fields.
+- Conformance tests report the number of matching pictures before a difference. Passing still requires the expected picture count and every plane hash.
 
-- `#[non_exhaustive]`: the `probe` result `EvcFileInfo` and the encoder statistics records `EncStats` / `PEncStats`. The bitstream-level modules were already `#[doc(hidden)]`; nothing new is hidden.
+### Added
+
+- Use `EvcDecoder::new_with_legacy_htdf()` for the first-edition Hadamard filter padding convention. The default decoder follows Amendment 1.
+
+### Fixed
+
+- Assemble all slices before filtering, reference insertion and display. Reject missing, duplicate and out-of-order tiles. Preserve reference marking and display order across non-IDR intra pictures.
+- Retain inactive reference entries and temporal anchors. Handle implicit lists, both reference-index layouts and collocated list ordering. Correct temporal candidate availability, scaling and clipping.
+- Correct Baseline motion predictors, B-slice prediction directions, merge indices for small blocks, history selection and intra block copy syntax. Preserve affine control vectors at corner subblocks and handle different subblock sizes across reference lists.
+- Correct CABAC bypass intervals, context adaptation, motion differences, 32×32 quad split order and picture-edge splits. Both BTT_A editions now decode all 50 pictures. Inter samples still differ.
+- Correct extended intra prediction modes, right-hand samples, planar gradients and missing neighbours. Respect constrained intra prediction when neighbours use block copy.
+- Correct transform orientation, residual placement, coefficient gain, ADCC contexts and escape coding. Reject unsupported levels and shifts.
+- Apply chroma QP tables, delta-QP groups and component-specific deblocking. Correct chroma interpolation, chroma mode selection and inter deblocking thresholds.
+- Fix adaptive loop filter coefficients, directional classification, 10-bit arithmetic and tile-edge padding. Use the slice QP for Hadamard filter activation and strength while preserving per-block QPs for residuals.
+- Weight two-pass rate estimates by the observed QP difference. On the final planned picture, try one bounded QP adjustment and keep it only if it improves the remaining bit budget without increasing buffer overflow.
 
 ## [0.0.5](https://github.com/OxideAV/oxideav-evc/compare/v0.0.4...v0.0.5) - 2026-11-07
 

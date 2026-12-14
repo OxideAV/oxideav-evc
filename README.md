@@ -44,9 +44,9 @@ slices are unsupported.
 The implementation includes Baseline intra prediction and motion
 compensation, binary and ternary splits, advanced motion prediction,
 extended intra prediction, intra block copy, adaptive transforms,
-deblocking and loop filters. These tools still have interoperability
-gaps. Some streams diverge in the first picture.
-Another 112 cases match the first picture but diverge later.
+deblocking and loop filters. All 223 ISO cases produced the expected
+picture count and matched the first picture. In 118 cases, one or more
+later pictures differed from the reference.
 
 For implementation details, start with `src/decoder.rs` for the picture
 queue, `src/slice_data.rs` for coding units, and `src/cabac_init.rs` for
@@ -57,8 +57,8 @@ syntax element, including when default initialization is selected.
 
 | Corpus | All pictures matched | First picture matched |
 | --- | ---: | ---: |
-| First edition | 49 / 99 | 97 / 99 |
-| Amendment 1 | 56 / 124 | 120 / 124 |
+| First edition | 49 / 99 | 99 / 99 |
+| Amendment 1 | 56 / 124 | 124 / 124 |
 
 Each edition counts separately, including cases present in both.
 The first-edition run uses `decoder::EvcDecoder::new_with_legacy_htdf()`
