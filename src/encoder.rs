@@ -26,8 +26,9 @@
 //!   last picture as the anchor. A short tail uses anchors. Packets
 //!   carry presentation timestamps and leave in decoding order without
 //!   decoding timestamps.
-//! * `cm_init` selects QP-dependent CABAC initialization by default.
-//!   With `cm_init=0` the models start from a common initial state.
+//! * `cm_init=1` selects QP-dependent CABAC initialization. This is
+//!   the default for intra-only encoding and for `adcc=1`. Other GOPs
+//!   default to `cm_init=0`, starting models from a common state.
 //!   Each syntax element retains its own adaptive contexts in both
 //!   modes. Advanced coefficient coding (`adcc=1`) requires `cm_init=1`.
 //! * `btt`, `eipd` and `alf` enable binary and ternary splits, extended
@@ -360,10 +361,6 @@ pub fn make_evc_encoder(params: &CodecParameters) -> Result<EvcEncoder> {
         }
     };
     let deblock = parse_bool("deblock", false)?;
-    // Round 431: `sps_cm_init_flag` context modelling — default ON (the
-    // rate win; identical reconstruction). `cm_init=0` selects the
-    // default-initialized per-element models.
-    let cm_init = parse_bool("cm_init", true)?;
     // Round 452: low-delay B pictures for the non-key frames.
     let b_pictures = parse_bool("b", false)?;
     // EIPD enables the 33 intra modes and MPM syntax.
@@ -407,11 +404,6 @@ pub fn make_evc_encoder(params: &CodecParameters) -> Result<EvcEncoder> {
             "evc encoder: sub_gop>0 needs b=1 (the non-anchor pictures are B slices)",
         ));
     }
-    if adcc && !cm_init {
-        return Err(Error::invalid(
-            "evc encoder: adcc=1 requires cm_init=1 (§7.3.2.1 codes sps_adcc_flag under sps_cm_init_flag)",
-        ));
-    }
     let qp = match params.options.get("qp") {
         None => DEFAULT_QP,
         Some(s) => s
@@ -432,6 +424,15 @@ pub fn make_evc_encoder(params: &CodecParameters) -> Result<EvcEncoder> {
             .filter(|&g| g >= 1)
             .ok_or_else(|| Error::invalid(format!("evc encoder: gop option {s:?} not >= 1")))?,
     };
+    // Inter streams produced with trained contexts can diverge after
+    // the IDR in independent decoders. Keep them opt-in for inter GOPs
+    // unless ADCC requires them. Both modes still adapt per element.
+    let cm_init = parse_bool("cm_init", gop == 1 || adcc)?;
+    if adcc && !cm_init {
+        return Err(Error::invalid(
+            "evc encoder: adcc=1 requires cm_init=1 (§7.3.2.1 codes sps_adcc_flag under sps_cm_init_flag)",
+        ));
+    }
     // Round 452: frame-level rate control.
     let fps = match params.options.get("fps") {
         None => 30u32,
@@ -1250,6 +1251,21 @@ mod tests {
         p.options.insert("adcc", "0");
         p.options.insert("alf", "0");
         p
+    }
+
+    #[test]
+    fn context_defaults_follow_gop_and_adcc_without_overriding_explicit_choices() {
+        let mut p = params(32, 32);
+        assert!(make_evc_encoder(&p).unwrap().cm_init);
+        p.options.insert("gop", "4");
+        assert!(!make_evc_encoder(&p).unwrap().cm_init);
+        p.options.insert("adcc", "1");
+        assert!(make_evc_encoder(&p).unwrap().cm_init);
+        p.options.insert("cm_init", "0");
+        assert!(make_evc_encoder(&p).is_err());
+        p.options.insert("adcc", "0");
+        p.options.insert("cm_init", "1");
+        assert!(make_evc_encoder(&p).unwrap().cm_init);
     }
 
     /// Whole-loop pin through the *registry* surfaces: make_encoder →

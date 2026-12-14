@@ -1,4 +1,4 @@
-//! MD5-pinned encoder stream fixtures (round 452).
+//! Regression fixtures for default inter encoding and explicit tool selection.
 //!
 //! Each case drives the registered encoder over a deterministic
 //! synthetic scene, then (a) pins the RFC 1321 MD5 of the concatenated
@@ -79,8 +79,8 @@ const CASES: &[Case] = &[
         h: 48,
         frames: 6,
         options: &[("gop", "6"), ("refs", "3"), ("qp", "24")],
-        stream_md5: "63b20f6c6f11637b4faa4d27ec348a4e",
-        output_md5: "0b638b8a8aa975b98d73eb1bc08009db",
+        stream_md5: "289f0e2500d7a7177b2932df5a544cf4",
+        output_md5: "06fd180dd81fdd2016ed138f76c98ca8",
     },
     Case {
         name: "b_low_delay",
@@ -88,6 +88,31 @@ const CASES: &[Case] = &[
         h: 48,
         frames: 6,
         options: &[("gop", "6"), ("refs", "2"), ("b", "1"), ("qp", "24")],
+        stream_md5: "e9dfbfe7d3a601d70f2fedcb72f091d4",
+        output_md5: "6248e5e63b8b3d80d0caa13cb2e33afd",
+    },
+    // Preserve the original inter fixtures with QP-dependent initialization.
+    Case {
+        name: "p_multi_ref_trained",
+        w: 64,
+        h: 48,
+        frames: 6,
+        options: &[("gop", "6"), ("refs", "3"), ("qp", "24"), ("cm_init", "1")],
+        stream_md5: "63b20f6c6f11637b4faa4d27ec348a4e",
+        output_md5: "0b638b8a8aa975b98d73eb1bc08009db",
+    },
+    Case {
+        name: "b_low_delay_trained",
+        w: 64,
+        h: 48,
+        frames: 6,
+        options: &[
+            ("gop", "6"),
+            ("refs", "2"),
+            ("b", "1"),
+            ("qp", "24"),
+            ("cm_init", "1"),
+        ],
         stream_md5: "28741a0eb3fdffe524f2800b0855c6a0",
         output_md5: "ab53490cec481b6888500544dc30becc",
     },

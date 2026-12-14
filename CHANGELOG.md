@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Default to common CABAC initialization for inter GOPs unless ADCC is enabled. The previous default produced different inter samples in an independent decoder. The default P and B fixtures now pin the new streams and reconstructions. Explicit `cm_init=1` tests retain both previous pairs of hashes.
+- Add `EvcDecoder::new_with_legacy_htdf()` for the original first-edition Hadamard filter padding. The default constructor continues to use the Amendment 1 convention.
 - Resolve implicit temporal scales in collocated list order. All 50 pictures of AMVR_B now match in Amendment 1.
 - Decode non-IDR intra pictures while preserving display order and reference marking across open GOPs.
 - Keep temporal side candidates within their CTB column, correct motion at the lower clipping boundary and permit combined predictors for 16×4 and 4×16 blocks.
