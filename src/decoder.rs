@@ -120,6 +120,32 @@ struct DpbEntry {
     crop: CropWindow,
 }
 
+impl DpbEntry {
+    fn collocated_inputs(
+        &self,
+        sps: &Sps,
+        source: crate::tmvp::TmvpSource,
+    ) -> Option<crate::slice_data::ColPicInputs<'_>> {
+        // With implicit lists and no assigned predictor, the ADMVP_B,
+        // ADMVP_G and AMVR_B conformance streams use the collocated L0
+        // POC order for both temporal scale factors. Each motion field
+        // still supplies its own vector and reference index. At POC 4,
+        // for example, the collocated picture at 8 has L0 = [0, 16]
+        // and L1 = [16, 0]. Using L1's order reverses the scale sign.
+        let shared_order = !sps.sps_rpl_flag && matches!(source, crate::tmvp::TmvpSource::PerList);
+        Some(crate::slice_data::ColPicInputs {
+            grid: self.side_info.as_ref()?,
+            col_poc: self.poc,
+            ref_pocs_l0: &self.ref_pocs_l0,
+            ref_pocs_l1: if shared_order {
+                &self.ref_pocs_l0
+            } else {
+                &self.ref_pocs_l1
+            },
+        })
+    }
+}
+
 /// Result of decoding one non-IDR (P/B) slice. Round 113 threads the
 /// §7.3.8.2 per-CTU ALF applicability map (plus the slice-level chroma ALF
 /// enables) out of the decode so the §8.9 post-filter pass can mask the
@@ -1116,20 +1142,11 @@ impl EvcDecoder {
         } else {
             &pocs_l0
         };
+        let tmvp_source = crate::tmvp::TmvpSource::from_header(header);
         let col_pic = col_pocs_list
             .get(header.col_pic_ref_idx as usize)
-            .and_then(|&col_poc| {
-                self.dpb_find(col_poc).and_then(|e| {
-                    e.side_info
-                        .as_ref()
-                        .map(|grid| crate::slice_data::ColPicInputs {
-                            grid,
-                            col_poc,
-                            ref_pocs_l0: &e.ref_pocs_l0,
-                            ref_pocs_l1: &e.ref_pocs_l1,
-                        })
-                })
-            });
+            .and_then(|&poc| self.dpb_find(poc))
+            .and_then(|entry| entry.collocated_inputs(sps, tmvp_source));
         // §8.3.2.2 reduces NumRefIdxActive when fewer references are
         // available. Use the same counts for CABAC and motion prediction.
         let temporal = [&pocs_l0, &pocs_l1].map(|list| {
@@ -1176,7 +1193,7 @@ impl EvcDecoder {
                     temporal,
                     constrained_intra: pps.constrained_intra_pred_flag,
                     hmvp_enabled: sps.sps_hmvp_flag,
-                    tmvp_source: crate::tmvp::TmvpSource::from_header(header),
+                    tmvp_source,
                 },
                 previous,
             )
@@ -1849,6 +1866,31 @@ mod tests {
             ref_pocs_l1: Vec::new(),
             crop: CropWindow::default(),
         }
+    }
+
+    #[test]
+    fn implicit_temporal_scaling_uses_one_collocated_poc_order() {
+        use crate::tmvp::TmvpSource;
+        let mut sps = implicit_sps();
+        let mut entry = test_reference(8, 1);
+        entry.ref_pocs_l0 = vec![0, 16];
+        entry.ref_pocs_l1 = vec![16, 0];
+        entry.side_info = Some(crate::deblock::SideInfoGrid::new(64, 64));
+
+        let col = entry.collocated_inputs(&sps, TmvpSource::PerList).unwrap();
+        assert_eq!(col.ref_pocs_l0, &[0, 16]);
+        assert_eq!(col.ref_pocs_l1, &[0, 16]);
+
+        let assigned = TmvpSource::Assigned {
+            picture_list: 1,
+            source_list: 1,
+        };
+        let col = entry.collocated_inputs(&sps, assigned).unwrap();
+        assert_eq!(col.ref_pocs_l1, &[16, 0]);
+
+        sps.sps_rpl_flag = true;
+        let col = entry.collocated_inputs(&sps, TmvpSource::PerList).unwrap();
+        assert_eq!(col.ref_pocs_l1, &[16, 0]);
     }
 
     fn implicit_sps() -> Sps {
