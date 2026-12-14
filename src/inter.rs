@@ -985,18 +985,15 @@ pub fn amvr_idx_ctx_inc(bin_idx: u32) -> Result<usize> {
 // `sps_admvp_flag == 1` non-affine / non-MMVD merge path (spec lines
 // 2830 / 2908) and on the §7.3.8.4 cu_skip non-affine fall-through.
 //
-// §9.3.3 binarization: TR, `cMax = ( nCbW * nCbH <= 32 ) ? 3 : 5`,
-// `cRiceParam = 0`. The prefix-bin ctxInc (§9.3.4.2 table, `merge_idx`
-// row) is purely positional: bin `k` → ctxInc `k` for k ∈ {0,1,2,3,4}
-// (Table 49 carries 5 trained states per `initType`). There is no
-// neighbour-derived ctxInc term.
+// Table 91's size-dependent limit bounds the valid candidate index.
+// The AFF_D streams terminate index 3 with zero even on small blocks.
+// See amvr_syntax::read_merge_idx for the wire coding.
 
-/// Hard cap on `merge_idx` prefix bins — the larger of the two §9.3.3
-/// `cMax` branches (`cMax = 5` when `nCbW * nCbH > 32`).
+/// Largest regular merge index and maximum truncated unary prefix length.
 pub const MERGE_IDX_MAX: u32 = 5;
 
-/// §9.3.3 — `merge_idx` TR `cMax` as a function of the coding block area:
-/// `( nCbW * nCbH <= 32 ) ? 3 : 5`.
+/// Highest valid merge index for the candidate count in §8.5.2.3.1.
+/// A small block has four entries, a larger one has six.
 pub fn merge_idx_c_max(n_cb_w: u32, n_cb_h: u32) -> u32 {
     if n_cb_w.saturating_mul(n_cb_h) <= 32 {
         3

@@ -110,16 +110,13 @@ pub fn read_direct_mode_flag(
     Ok(v)
 }
 
-/// §7.3.8.4 + §9.3.3 + Table 49 — read `merge_idx` (TR `cMax =
-/// ( nCbW * nCbH <= 32 ) ? 3 : 5`, per-bin ctxInc 0,1,2,3,4 via
-/// [`crate::inter::merge_idx_ctx_inc`]).
+/// Read the regular merge index for a skip or merge CU (§7.3.8.4).
 ///
-/// This is the regular merging-candidate selector read on the
-/// `sps_admvp_flag == 1` non-affine / non-MMVD merge path (spec lines
-/// 2830 / 2908) and on the §7.3.8.4 cu_skip non-affine fall-through. The
-/// caller supplies the coding-block dimensions in luma samples so the
-/// area-dependent `cMax` matches §9.3.3. An absent `merge_idx` is
-/// inferred 0 (spec line 5726); the caller applies that presence gate.
+/// The block area limits the available candidates to four or six
+/// (§8.5.2.3.1). Both editions of AFF_D use the same five-bin truncated
+/// unary code for both sizes. In particular, index 3 on a 4×8 block
+/// consumes `1110`, including the final zero. Applying the smaller
+/// Table 91 limit to the bin string would leave that zero for the next CU.
 pub fn read_merge_idx(
     eng: &mut CabacEngine,
     ctx: EipdCtx,
@@ -129,13 +126,18 @@ pub fn read_merge_idx(
 ) -> Result<u32> {
     let table = ctx.table(MainCtxTable::MergeIdx);
     let off = ctx.offset(MainCtxTable::MergeIdx);
-    let c_max = merge_idx_c_max(n_cb_w, n_cb_h);
+    let max_index = merge_idx_c_max(n_cb_w, n_cb_h);
     let mut bins = 0u32;
-    let v = eng.decode_tr_regular(c_max, 0, table, |bin_idx| {
+    let v = eng.decode_tr_regular(crate::inter::MERGE_IDX_MAX, 0, table, |bin_idx| {
         bins += 1;
         off + merge_idx_ctx_inc(bin_idx).unwrap_or(0)
     })?;
     stats.merge_idx_bins += bins;
+    if v > max_index {
+        return Err(oxideav_core::Error::invalid(
+            "evc: merge index exceeds the candidate list for this block",
+        ));
+    }
     Ok(v)
 }
 
@@ -334,16 +336,34 @@ mod tests {
         assert_eq!(stats.merge_idx_bins, 5);
     }
 
-    /// On a 32-sample (4×8) block cMax saturates at 3: the all-ones
-    /// "1 1 1" string with no terminating 0 reads value 3 in three bins.
     #[test]
-    fn merge_idx_small_block_saturates_at_three() {
-        let bs = tr_bins_capped(3, 3, 4);
-        let mut eng = CabacEngine::new(&bs).unwrap();
-        let mut stats = InterModeGateStats::default();
-        let v = read_merge_idx(&mut eng, EipdCtx::new(false), 4, 8, &mut stats).unwrap();
-        assert_eq!(v, 3);
-        assert_eq!(stats.merge_idx_bins, 3);
+    fn small_block_merge_index_three_consumes_terminating_zero() {
+        for (w, h) in [(4, 8), (8, 4)] {
+            let mut enc = CabacEncoder::new();
+            for (idx, bin) in [1, 1, 1, 0].into_iter().enumerate() {
+                enc.encode_decision(49, idx, bin);
+            }
+            enc.encode_decision(47, 0, 1); // next cu_skip_flag
+            enc.encode_terminate(true);
+            let bs = enc.finish();
+            let mut eng = CabacEngine::new(&bs).unwrap();
+            let mut stats = InterModeGateStats::default();
+            let v = read_merge_idx(&mut eng, EipdCtx::new(false), w, h, &mut stats).unwrap();
+            assert_eq!(v, 3);
+            assert_eq!(stats.merge_idx_bins, 4);
+            assert_eq!(eng.decode_decision(47, 0).unwrap(), 1);
+            assert!(eng.decode_terminate().unwrap());
+        }
+    }
+
+    #[test]
+    fn small_block_rejects_regular_merge_indices_above_three() {
+        for index in [4, 5] {
+            let bs = tr_bins_capped(index, 5, 4);
+            let mut eng = CabacEngine::new(&bs).unwrap();
+            let mut stats = InterModeGateStats::default();
+            assert!(read_merge_idx(&mut eng, EipdCtx::new(false), 4, 8, &mut stats).is_err());
+        }
     }
 
     #[test]
