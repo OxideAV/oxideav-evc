@@ -189,6 +189,8 @@ fn dist_scale_factor(curr_poc_diff: i32, col_poc_diff: i32) -> i32 {
     ((curr_poc_diff as i64) << 5).wrapping_div(col_poc_diff as i64) as i32
 }
 
+const PIC_PADDING_SIZE: i32 = 144;
+
 /// §8.5.2.3.5 — constrained-scaled-motion clip (eqs. 506-511).
 ///
 /// Clips a single scaled `mvLXCol` so that `( xCb, yCb ) + mvLXCol`
@@ -200,28 +202,31 @@ pub fn constrain_scaled_mv(
     y_cb: i32,
     bounds: PicBounds,
 ) -> MotionVector {
-    const PIC_PADDING_SIZE: i32 = 144;
-    let padded_width = bounds.pic_width_in_luma_samples + PIC_PADDING_SIZE;
-    let padded_height = bounds.pic_height_in_luma_samples + PIC_PADDING_SIZE;
+    clip_scaled_mv(mv, x_cb, y_cb, bounds, -PIC_PADDING_SIZE)
+}
 
-    let mut x = mv.x;
-    let mut y = mv.y;
-
-    // eq. 508 / 509: clamp the lower (negative-overrun) boundary first.
-    if x_cb + x < -PIC_PADDING_SIZE {
-        x = -(x_cb + PIC_PADDING_SIZE);
+fn clip_scaled_mv(
+    mv: MotionVector,
+    x_cb: i32,
+    y_cb: i32,
+    bounds: PicBounds,
+    lower_target: i32,
+) -> MotionVector {
+    let clip = |component: i32, origin: i32, size: i32| {
+        let end = size.saturating_add(PIC_PADDING_SIZE);
+        let pos = origin.saturating_add(component);
+        if pos < -PIC_PADDING_SIZE {
+            lower_target.saturating_sub(origin)
+        } else if pos > end {
+            end.saturating_sub(origin)
+        } else {
+            component
+        }
+    };
+    MotionVector {
+        x: clip(mv.x, x_cb, bounds.pic_width_in_luma_samples),
+        y: clip(mv.y, y_cb, bounds.pic_height_in_luma_samples),
     }
-    if y_cb + y < -PIC_PADDING_SIZE {
-        y = -(y_cb + PIC_PADDING_SIZE);
-    }
-    // eq. 510 / 511: clamp the upper (positive-overrun) boundary.
-    if x_cb + x > padded_width {
-        x = padded_width - x_cb;
-    }
-    if y_cb + y > padded_height {
-        y = padded_height - y_cb;
-    }
-    MotionVector { x, y }
 }
 
 /// The joint §8.5.2.3.4 `availableFlagCol` code: 0 (neither list), 1 (L0
@@ -273,8 +278,10 @@ pub struct CollocatedResult {
 /// reference POC onto the available lists. The current picture's POC
 /// distances remain independent for L0 and L1.
 ///
-/// `bounds` + `( x_cb, y_cb )` drive the §8.5.2.3.5 boundary clip
-/// applied to each scaled vector before output.
+/// The §8.5.2.3.5 boundary test applies after scaling. ISO/IEC 23094-4
+/// ADMVP_B, MMVD_B and MMVD_C place a component below the lower edge
+/// at +144 relative to the picture origin. The printed equations 508
+/// and 509 instead target −144, as implemented by [`constrain_scaled_mv`].
 pub fn tmvp_collocated_mv(
     col: CollocatedMv,
     poc: PocContext,
@@ -306,7 +313,7 @@ pub fn tmvp_collocated_mv(
             x: scale_component(sf, mv.x),
             y: scale_component(sf, mv.y),
         };
-        Some(constrain_scaled_mv(scaled, x_cb, y_cb, bounds))
+        Some(clip_scaled_mv(scaled, x_cb, y_cb, bounds, PIC_PADDING_SIZE))
     };
 
     let mvp_l0 = derive(
@@ -910,6 +917,28 @@ mod tests {
         let clipped = constrain_scaled_mv(mv, 10, 10, b);
         assert_eq!(clipped.x, -(10 + 144)); // = -154
         assert_eq!(clipped.y, -(10 + 144));
+    }
+
+    #[test]
+    fn collocated_motion_uses_the_stream_target_only_below_the_lower_edge() {
+        let poc = PocContext {
+            curr_poc_diff_l0: 4,
+            curr_poc_diff_l1: 4,
+            col_poc_diff_l0: 8,
+            col_poc_diff_l1: 8,
+        };
+        let col = CollocatedMv {
+            pred_flag_l0: true,
+            pred_flag_l1: true,
+            ref_idx_l0: 0,
+            ref_idx_l1: 0,
+            mv_l0: MotionVector::quarter_pel(-594, -866),
+            mv_l1: MotionVector::quarter_pel(-592, -864),
+        };
+        let res = tmvp_collocated_mv(col, poc, 152, 288, bounds());
+        // L0 lands one unit outside on both axes. L1 hits the edge exactly.
+        assert_eq!(res.mvp_l0, MotionVector::quarter_pel(-8, -144));
+        assert_eq!(res.mvp_l1, MotionVector::quarter_pel(-296, -432));
     }
 
     /// §8.5.2.3.3 central position succeeds first — bottom/side never
