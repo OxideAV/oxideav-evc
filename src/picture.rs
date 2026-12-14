@@ -357,6 +357,7 @@ impl YuvPicture {
             large_square,
             tile_luma,
             None,
+            crate::htdf::HtdfPadding::PerSample,
         )
     }
 
@@ -374,6 +375,7 @@ impl YuvPicture {
         large_square: bool,
         tile_luma: Option<crate::tiles::TileRect>,
         availability: Option<(&crate::deblock::SideInfoGrid, bool)>,
+        padding: crate::htdf::HtdfPadding,
     ) -> bool {
         use crate::htdf::{
             BorderAvailability, InPictureBorder, derive_htdf_lut, filter_block, htdf_applies,
@@ -406,8 +408,23 @@ impl YuvPicture {
             }
         }
         let coded = intra_reference_gate(availability, 1, 1);
-        let border = CheckedBorder(|ox, oy| {
+        let available = |ox, oy| {
             border.border_available(ox, oy) && coded((x as i32 + ox) as u32, (y as i32 + oy) as u32)
+        };
+        let border = CheckedBorder(|ox, oy| {
+            if !available(ox, oy) {
+                return false;
+            }
+            // The original conformance streams use the lower corner
+            // only when the reference column is available through its
+            // final sample. The extra probe never supplies a pixel.
+            if padding == crate::htdf::HtdfPadding::ExtendedColumn
+                && oy == n_cb_h as i32
+                && (ox == -1 || ox == n_cb_w as i32)
+            {
+                return available(ox, (n_cb_h + n_cb_w - 1) as i32);
+            }
+            true
         });
         let pad = pad_rec_samples(
             x as i32,
@@ -1160,6 +1177,52 @@ mod tests {
     }
 
     #[test]
+    fn legacy_htdf_tests_both_extended_columns_before_using_the_lower_corners() {
+        use crate::deblock::{CuSideInfo, SideInfoGrid};
+        use crate::htdf::HtdfPadding::{ExtendedColumn, PerSample};
+
+        let run = |grid: &SideInfoGrid, padding| {
+            let mut pic = YuvPicture::new(24, 16, 1, 10).unwrap();
+            pic.y.fill(512);
+            // Lower corners of the 8×8 block at (8, 0) are coded,
+            // but their reference columns extend through row 15.
+            for x in [7, 16] {
+                pic.y[8 * 24 + x] = 535;
+                pic.y[15 * 24 + x] = 900;
+            }
+            assert!(pic.apply_htdf_luma_with_constraints(
+                8,
+                0,
+                8,
+                8,
+                40,
+                true,
+                false,
+                None,
+                Some((grid, false)),
+                padding
+            ));
+            [pic.y[7 * 24 + 8], pic.y[7 * 24 + 15]]
+        };
+        let mut grid = SideInfoGrid::new(24, 16);
+        let coded = CuSideInfo {
+            cu_log2_w: 2,
+            cu_log2_h: 2,
+            ..Default::default()
+        };
+        grid.stamp_block(0, 0, 24, 12, coded);
+        // Each corner changes one of four 2×2 windows to 517.
+        // The extended sample merely gates the corner and is never
+        // substituted for it.
+        assert_eq!(run(&grid, PerSample), [513, 513]);
+        assert_eq!(run(&grid, ExtendedColumn), [512, 512]);
+        grid.stamp_block(4, 12, 4, 4, coded);
+        assert_eq!(run(&grid, ExtendedColumn), [513, 512]);
+        grid.stamp_block(16, 12, 4, 4, coded);
+        assert_eq!(run(&grid, ExtendedColumn), [513, 513]);
+    }
+
+    #[test]
     fn htdf_only_uses_coded_permitted_neighbours() {
         use crate::deblock::{CuPredMode, CuSideInfo, SideInfoGrid};
         let mut grid = SideInfoGrid::new(16, 8);
@@ -1178,7 +1241,8 @@ mod tests {
                 true,
                 false,
                 None,
-                Some((grid, intra_only))
+                Some((grid, intra_only)),
+                crate::htdf::HtdfPadding::PerSample,
             ));
             pic.y[3 * 16 + 8]
         };

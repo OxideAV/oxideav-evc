@@ -2031,10 +2031,20 @@ pub(crate) fn decode_idr_tiled_with_constraints(
         order,
         subset_ranges,
         layout,
-        constrained_intra,
+        ReconstructionOptions {
+            constrained_intra,
+            ..Default::default()
+        },
         None,
     )?;
     finish_intra(surface, walk, decode).map(|(pic, stats, _)| (pic, stats))
+}
+
+/// Neighbour restrictions shared by intra and inter reconstruction.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReconstructionOptions {
+    pub constrained_intra: bool,
+    pub htdf_padding: crate::htdf::HtdfPadding,
 }
 
 /// Picture-wide working state for slices that own disjoint sets of tiles.
@@ -2057,7 +2067,7 @@ pub(crate) fn decode_idr_tiles(
     order: &SliceTileWalkOrder,
     subset_ranges: &[core::ops::Range<usize>],
     layout: &crate::tiles::PicTileLayout,
-    constrained_intra: bool,
+    options: ReconstructionOptions,
     previous: Option<IdrSurface>,
 ) -> Result<IdrSurface> {
     if walk.ctb_log2_size_y < 5 || walk.ctb_log2_size_y > 7 {
@@ -2212,7 +2222,7 @@ pub(crate) fn decode_idr_tiles(
                 &mut chroma_blocks,
                 &walk,
                 &decode,
-                constrained_intra,
+                options,
                 x_ctb,
                 y_ctb,
                 walk.ctb_log2_size_y,
@@ -2675,7 +2685,7 @@ fn decode_split_unit(
     chroma_blocks: &mut crate::deblock::ChromaBlocks,
     walk: &SliceWalkInputs,
     decode: &SliceDecodeInputs,
-    constrained_intra: bool,
+    options: ReconstructionOptions,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -2734,7 +2744,7 @@ fn decode_split_unit(
                 chroma_blocks,
                 walk,
                 decode,
-                constrained_intra,
+                options,
                 ch.x0,
                 ch.y0,
                 ch.log2_cb_width,
@@ -2769,7 +2779,7 @@ fn decode_split_unit(
                 chroma_blocks,
                 walk,
                 decode,
-                constrained_intra,
+                options,
                 ch.x0,
                 ch.y0,
                 ch.log2_cb_width,
@@ -2805,7 +2815,7 @@ fn decode_split_unit(
             side_info,
             walk,
             decode,
-            constrained_intra,
+            options,
             x0,
             y0,
             log2_cb_width,
@@ -2831,7 +2841,7 @@ fn decode_split_unit(
             side_info,
             walk,
             decode,
-            constrained_intra,
+            options,
             x0,
             y0,
             log2_cb_width,
@@ -2852,7 +2862,7 @@ fn decode_coding_unit(
     side_info: &mut SideInfoGrid,
     walk: &SliceWalkInputs,
     decode: &SliceDecodeInputs,
-    constrained_intra: bool,
+    options: ReconstructionOptions,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -3012,7 +3022,7 @@ fn decode_coding_unit(
         side_info,
         walk,
         decode,
-        constrained_intra,
+        options,
         x0,
         y0,
         log2_cb_width,
@@ -3398,7 +3408,7 @@ fn decode_transform_unit(
     side_info: &mut SideInfoGrid,
     walk: &SliceWalkInputs,
     decode: &SliceDecodeInputs,
-    constrained_intra: bool,
+    options: ReconstructionOptions,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -3668,7 +3678,7 @@ fn decode_transform_unit(
                     0,
                     &res_y,
                     side_info.cur_tile,
-                    constrained_intra.then_some(&*side_info),
+                    options.constrained_intra.then_some(&*side_info),
                 )?,
                 CuIntraMode::Eipd(m) => {
                     let right = eipd_right_available(side_info, walk, x0, y0, log2_cb_width);
@@ -3684,7 +3694,7 @@ fn decode_transform_unit(
                         right,
                         &res_y,
                         side_info.cur_tile,
-                        Some((&*side_info, constrained_intra)),
+                        Some((&*side_info, options.constrained_intra)),
                     )?
                 }
             }
@@ -3704,7 +3714,8 @@ fn decode_transform_unit(
                     true,
                     log2_cb_width == log2_cb_height && log2_cb_width >= 5,
                     side_info.cur_tile,
-                    Some((&*side_info, constrained_intra)),
+                    Some((&*side_info, options.constrained_intra)),
+                    options.htdf_padding,
                 ));
             }
         }
@@ -3757,7 +3768,7 @@ fn decode_transform_unit(
                                 1,
                                 &res_cb,
                                 side_info.cur_tile,
-                                constrained_intra.then_some(&*side_info),
+                                options.constrained_intra.then_some(&*side_info),
                             )?;
                             crate::picture::intra_reconstruct_cb_with_constraints(
                                 pic,
@@ -3769,7 +3780,7 @@ fn decode_transform_unit(
                                 2,
                                 &res_cr,
                                 side_info.cur_tile,
-                                constrained_intra.then_some(&*side_info),
+                                options.constrained_intra.then_some(&*side_info),
                             )?;
                         }
                         CuIntraMode::Eipd(m) => {
@@ -3787,7 +3798,7 @@ fn decode_transform_unit(
                                 right,
                                 &res_cb,
                                 side_info.cur_tile,
-                                Some((&*side_info, constrained_intra)),
+                                Some((&*side_info, options.constrained_intra)),
                             )?;
                             crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                                 pic,
@@ -3801,7 +3812,7 @@ fn decode_transform_unit(
                                 right,
                                 &res_cr,
                                 side_info.cur_tile,
-                                Some((&*side_info, constrained_intra)),
+                                Some((&*side_info, options.constrained_intra)),
                             )?;
                         }
                     }
@@ -4279,7 +4290,7 @@ pub fn decode_baseline_inter_slice_tiled(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InterReferences<'a> {
     pub temporal: [Option<&'a SideInfoGrid>; 2],
-    pub constrained_intra: bool,
+    pub options: ReconstructionOptions,
     pub hmvp_enabled: bool,
     pub tmvp_source: TmvpSource,
 }
@@ -4673,7 +4684,7 @@ fn decode_inter_split_unit(
         }
         stats.coding_units += 1;
         decode_inter_intra_cu(
-            references.constrained_intra,
+            references.options,
             eng,
             pic,
             stats,
@@ -4785,7 +4796,7 @@ fn decode_inter_constrained_intra_ibc_cu(
         }
     }
     decode_inter_intra_cu(
-        references.constrained_intra,
+        references.options,
         eng,
         pic,
         stats,
@@ -5784,7 +5795,7 @@ fn decode_inter_coding_unit(
             side_info,
             hmvp,
             inputs,
-            references.constrained_intra,
+            references.options,
             x0,
             y0,
             log2_cb_width,
@@ -5926,7 +5937,7 @@ fn decode_inter_coding_unit(
             // MODE_INTRA inside a P/B slice (single-tree: luma + chroma
             // in one coding_unit()).
             return decode_inter_intra_cu(
-                references.constrained_intra,
+                references.options,
                 eng,
                 pic,
                 stats,
@@ -5970,7 +5981,7 @@ fn decode_inter_coding_unit(
                 side_info,
                 hmvp,
                 inputs,
-                references.constrained_intra,
+                references.options,
                 x0,
                 y0,
                 log2_cb_width,
@@ -6020,7 +6031,7 @@ fn decode_inter_coding_unit(
                     side_info,
                     hmvp,
                     inputs,
-                    references.constrained_intra,
+                    references.options,
                     x0,
                     y0,
                     log2_cb_width,
@@ -6129,7 +6140,7 @@ fn decode_inter_coding_unit(
         side_info,
         hmvp,
         inputs,
-        references.constrained_intra,
+        references.options,
         x0,
         y0,
         log2_cb_width,
@@ -6313,7 +6324,7 @@ fn decode_inter_cu_residual_and_reconstruct(
     side_info: &mut SideInfoGrid,
     hmvp: &mut crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
-    constrained_intra: bool,
+    options: ReconstructionOptions,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -6331,7 +6342,7 @@ fn decode_inter_cu_residual_and_reconstruct(
         side_info,
         hmvp,
         inputs,
-        constrained_intra,
+        options,
         x0,
         y0,
         log2_cb_width,
@@ -6378,7 +6389,7 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
     side_info: &mut SideInfoGrid,
     hmvp: &mut crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
-    constrained_intra: bool,
+    options: ReconstructionOptions,
     x0: u32,
     y0: u32,
     log2_cb_width: u32,
@@ -6826,7 +6837,8 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
             false,
             false,
             side_info.cur_tile,
-            Some((&*side_info, constrained_intra)),
+            Some((&*side_info, options.constrained_intra)),
+            options.htdf_padding,
         ));
     }
     Ok(())
@@ -7574,7 +7586,7 @@ fn decode_signed_mvd(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_inter_intra_cu(
-    constrained_intra: bool,
+    options: ReconstructionOptions,
     eng: &mut CabacEngine,
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
@@ -7842,7 +7854,7 @@ fn decode_inter_intra_cu(
                 0,
                 &res_y,
                 side_info.cur_tile,
-                constrained_intra.then_some(&*side_info),
+                options.constrained_intra.then_some(&*side_info),
             )?,
             CuIntraMode::Eipd(m) => {
                 let right = eipd_right_available(side_info, &walk, x0, y0, log2_cb_width);
@@ -7858,7 +7870,7 @@ fn decode_inter_intra_cu(
                     right,
                     &res_y,
                     side_info.cur_tile,
-                    Some((&*side_info, constrained_intra)),
+                    Some((&*side_info, options.constrained_intra)),
                 )?
             }
         }
@@ -7875,7 +7887,8 @@ fn decode_inter_intra_cu(
                 true,
                 log2_cb_width == log2_cb_height && log2_cb_width >= 5,
                 side_info.cur_tile,
-                Some((&*side_info, constrained_intra)),
+                Some((&*side_info, options.constrained_intra)),
+                options.htdf_padding,
             ));
         }
     }
@@ -7892,7 +7905,7 @@ fn decode_inter_intra_cu(
                     1,
                     &res_cb,
                     side_info.cur_tile,
-                    constrained_intra.then_some(&*side_info),
+                    options.constrained_intra.then_some(&*side_info),
                 )?;
                 crate::picture::intra_reconstruct_cb_with_constraints(
                     pic,
@@ -7904,7 +7917,7 @@ fn decode_inter_intra_cu(
                     2,
                     &res_cr,
                     side_info.cur_tile,
-                    constrained_intra.then_some(&*side_info),
+                    options.constrained_intra.then_some(&*side_info),
                 )?;
             }
             CuIntraMode::Eipd(_) => {
@@ -7921,7 +7934,7 @@ fn decode_inter_intra_cu(
                     right,
                     &res_cb,
                     side_info.cur_tile,
-                    Some((&*side_info, constrained_intra)),
+                    Some((&*side_info, options.constrained_intra)),
                 )?;
                 crate::picture::intra_reconstruct_cb_eipd_with_constraints(
                     pic,
@@ -7935,7 +7948,7 @@ fn decode_inter_intra_cu(
                     right,
                     &res_cr,
                     side_info.cur_tile,
-                    Some((&*side_info, constrained_intra)),
+                    Some((&*side_info, options.constrained_intra)),
                 )?;
             }
         }

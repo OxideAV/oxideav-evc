@@ -112,6 +112,17 @@ pub fn htdf_applies(n_cb_w: usize, n_cb_h: usize, qp_y: i32, is_intra: bool) -> 
     true
 }
 
+/// How to test the lower corner neighbours in §8.7.6.2.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HtdfPadding {
+    /// Test each sample at its own position.
+    #[default]
+    PerSample,
+    /// ISO/IEC 23094-4 first edition (ETM 7.3) also checks the
+    /// end of the extended reference column at y = height + width − 1.
+    ExtendedColumn,
+}
+
 /// §8.7.6.2 border-availability for one padded-edge sample. Returns the
 /// §6.4.1 `availableN` folded with the `constrained_intra_pred_flag`
 /// intra predicate: `true` means the bordering neighbour at

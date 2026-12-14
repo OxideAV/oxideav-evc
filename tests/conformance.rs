@@ -89,9 +89,8 @@ struct OutPic {
 /// output pictures in emission order. Feed one NAL per packet. Drain
 /// completed pictures before each IDR slice, but only flush at end of
 /// stream because consecutive IDR NALs can belong to the same picture.
-fn decode_stream(bytes: &[u8], out: &mut Vec<OutPic>) -> Result<(), String> {
+fn decode_stream(bytes: &[u8], out: &mut Vec<OutPic>, mut dec: EvcDecoder) -> Result<(), String> {
     let nals = iter_length_prefixed(bytes).map_err(|e| format!("framing: {e}"))?;
-    let mut dec = EvcDecoder::new();
     let tb = TimeBase::new(1, 90_000);
     let mut any_vcl = false;
     for nal in &nals {
@@ -162,7 +161,7 @@ struct StreamResult {
     detail: Option<String>,
 }
 
-fn check_stream(dir: &Path, name: &str) -> StreamResult {
+fn check_stream(dir: &Path, name: &str, decoder: EvcDecoder) -> StreamResult {
     let bit = dir.join(format!("{name}.bit"));
     let opl = dir.join(format!("{name}.opl"));
     let rows = match parse_opl(&opl) {
@@ -186,7 +185,7 @@ fn check_stream(dir: &Path, name: &str) -> StreamResult {
         }
     };
     let mut pics = Vec::new();
-    let error = decode_stream(&bytes, &mut pics).err();
+    let error = decode_stream(&bytes, &mut pics, decoder).err();
     check_output(name, &pics, &rows, error)
 }
 
@@ -302,7 +301,7 @@ fn matching_prefix_cannot_mask_a_stream_failure() {
     assert!(pass.detail.is_none());
 }
 
-fn run_set(subdir: &str, minimum_streams: usize) {
+fn run_set(subdir: &str, minimum_streams: usize, decoder: fn() -> EvcDecoder) {
     let root = std::env::var_os("EVC_CONFORMANCE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -333,7 +332,7 @@ fn run_set(subdir: &str, minimum_streams: usize) {
     let mut failed = Vec::new();
     let mut matching_first = 0;
     for name in &names {
-        let r = check_stream(&dir, name);
+        let r = check_stream(&dir, name, decoder());
         matching_first += usize::from(r.matched > 0);
         match &r.detail {
             None => eprintln!("conformance {subdir}/{name}: PASS ({} pics)", r.matched),
@@ -363,12 +362,14 @@ fn run_set(subdir: &str, minimum_streams: usize) {
 #[test]
 #[ignore = "requires the separate docs/video/evc/conformance checkout"]
 fn conformance_ed1() {
-    run_set("streams", 99);
+    // Select the edition once for the entire set, before inspecting
+    // any bitstream or expected output.
+    run_set("streams", 99, EvcDecoder::new_with_legacy_htdf);
 }
 
 /// ISO/IEC 23094-4 Amd 1 set (ETM 8.0-generated).
 #[test]
 #[ignore = "requires the separate docs/video/evc/conformance checkout"]
 fn conformance_amd1() {
-    run_set("streams-amd1", 124);
+    run_set("streams-amd1", 124, EvcDecoder::new);
 }

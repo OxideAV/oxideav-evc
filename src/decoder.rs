@@ -9,6 +9,16 @@
 //!
 //! # Interoperability
 //!
+//! For streams known to use the original ISO/IEC 23094-4:2021
+//! convention, opt in to the legacy Hadamard filter explicitly.
+//! The registry and [`make_decoder`] use per-sample availability, as
+//! in Amendment 1. The length prefix does not identify the edition.
+//!
+//! ```
+//! use oxideav_evc::decoder::EvcDecoder;
+//! let decoder = EvcDecoder::new_with_legacy_htdf();
+//! ```
+//!
 //! Some reference-list and collocated-picture indices in ISO/IEC 23094-4
 //! streams use different binarizations from those described in ISO/IEC
 //! 23094-1:2020 §7.3.4. The decoder tries the reference-stream layout
@@ -202,6 +212,7 @@ struct PendingNonIdr {
 // Internal: reach it through [`make_decoder`] / the registry instead.
 #[doc(hidden)]
 pub struct EvcDecoder {
+    htdf_padding: crate::htdf::HtdfPadding,
     codec_id: CodecId,
     sps: Option<Sps>,
     pps: Option<Pps>,
@@ -302,8 +313,24 @@ struct PostFilterInputs<'a> {
 }
 
 impl EvcDecoder {
+    /// Decode using the original ISO/IEC 23094-4:2021 (ETM 7.3)
+    /// convention for the Hadamard filter's lower corners.
+    ///
+    /// These streams require the end of each extended reference column
+    /// to be available before using its lower corner. Use [`Self::new`]
+    /// for Amendment 1 and current streams. The NAL length byte order
+    /// alone does not identify the filter convention.
+    pub fn new_with_legacy_htdf() -> Self {
+        Self {
+            htdf_padding: crate::htdf::HtdfPadding::ExtendedColumn,
+            ..Self::new()
+        }
+    }
+
+    /// Decode using per-sample HTDF border availability (§8.7.6.2).
     pub fn new() -> Self {
         Self {
+            htdf_padding: crate::htdf::HtdfPadding::PerSample,
             codec_id: CodecId::new(CODEC_ID_STR),
             sps: None,
             pps: None,
@@ -533,6 +560,7 @@ impl Decoder for EvcDecoder {
                         &mut self.pending_idr,
                         nal.header.nuh_temporal_id,
                         packet.pts,
+                        self.htdf_padding,
                     )?
                     else {
                         continue;
@@ -1153,6 +1181,10 @@ impl EvcDecoder {
             let entry = self.dpb_find(*list.first()?)?;
             entry.side_info.as_ref()
         });
+        let options = crate::slice_data::ReconstructionOptions {
+            constrained_intra: pps.constrained_intra_pred_flag,
+            htdf_padding: self.htdf_padding,
+        };
         let decode_with = |n0: usize, n1: usize, previous| {
             let inputs = InterDecodeInputs {
                 walk,
@@ -1191,7 +1223,7 @@ impl EvcDecoder {
                 &plumbing.layout,
                 crate::slice_data::InterReferences {
                     temporal,
-                    constrained_intra: pps.constrained_intra_pred_flag,
+                    options,
                     hmvp_enabled: sps.sps_hmvp_flag,
                     tmvp_source,
                 },
@@ -1223,7 +1255,7 @@ impl EvcDecoder {
                 &plumbing.order,
                 &subset_ranges,
                 &plumbing.layout,
-                pps.constrained_intra_pred_flag,
+                options,
                 previous,
             )?;
             if !slices.complete() {

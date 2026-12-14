@@ -508,9 +508,17 @@ pub fn decode_idr_slice_full(
     pps: &pps::Pps,
     slice_nal_rbsp: &[u8],
 ) -> oxideav_core::Result<IdrDecodeResult> {
-    decode_idr_slice_part(sps, pps, slice_nal_rbsp, &mut None, 0, None)?
-        .map(|(picture, _)| picture)
-        .ok_or_else(|| oxideav_core::Error::invalid("evc decoder: incomplete IDR picture"))
+    decode_idr_slice_part(
+        sps,
+        pps,
+        slice_nal_rbsp,
+        &mut None,
+        0,
+        None,
+        htdf::HtdfPadding::PerSample,
+    )?
+    .map(|(picture, _)| picture)
+    .ok_or_else(|| oxideav_core::Error::invalid("evc decoder: incomplete IDR picture"))
 }
 
 /// One IDR picture can span multiple NAL units and packets. Keep the
@@ -631,6 +639,7 @@ pub(crate) fn decode_idr_slice_part(
     pending: &mut Option<Box<PendingIdr>>,
     temporal_id: u8,
     pts: Option<i64>,
+    htdf_padding: htdf::HtdfPadding,
 ) -> oxideav_core::Result<Option<(IdrDecodeResult, Option<i64>)>> {
     use oxideav_core::Error;
     let previous = pending.take();
@@ -735,7 +744,10 @@ pub(crate) fn decode_idr_slice_part(
         &plumbing.order,
         &subset_ranges,
         &plumbing.layout,
-        pps.constrained_intra_pred_flag,
+        slice_data::ReconstructionOptions {
+            constrained_intra: pps.constrained_intra_pred_flag,
+            htdf_padding,
+        },
         surface,
     )?;
     if !slices.complete() {
