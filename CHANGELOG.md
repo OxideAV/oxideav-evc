@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/OxideAV/oxideav-evc/compare/v0.0.6...v0.0.7) - 2026-12-27
+
+### Other
+
+- Require oxideav-core 0.3
+
 ## [0.0.6](https://github.com/OxideAV/oxideav-evc/compare/v0.0.5...v0.0.6) - 2026-12-14
 
 ### Other
