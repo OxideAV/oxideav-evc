@@ -484,7 +484,7 @@ fn interpolate_luma_block_with(
 
 /// A plane with the picture and optional DMVR clipping limits already
 /// intersected. An anchor outside the picture collapses to its nearest edge.
-struct Samples<'a> {
+pub(crate) struct Samples<'a> {
     data: &'a [u16],
     stride: usize,
     x: [i32; 2],
@@ -492,9 +492,18 @@ struct Samples<'a> {
 }
 
 impl Samples<'_> {
+    pub(crate) fn luma(pic: RefPictureView<'_>) -> Samples<'_> {
+        Samples {
+            data: pic.y,
+            stride: pic.y_stride,
+            x: [0, pic.width as i32 - 1],
+            y: [0, pic.height as i32 - 1],
+        }
+    }
+
     /// Borrow an interior span. Only an edge row needs a padded copy.
     #[inline]
-    fn row<'a>(&'a self, x: i32, y: i32, scratch: &'a mut [u16]) -> &'a [u16] {
+    pub(crate) fn row<'a>(&'a self, x: i32, y: i32, scratch: &'a mut [u16]) -> &'a [u16] {
         let y = y.clamp(self.y[0], self.y[1]) as usize;
         let row = &self.data[y * self.stride..];
         if x >= self.x[0] && x + scratch.len() as i32 <= self.x[1] + 1 {

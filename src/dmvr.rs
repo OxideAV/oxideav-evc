@@ -56,6 +56,7 @@ pub struct PredPlane {
     pub samples: Vec<i32>,
 }
 
+#[cfg(test)]
 impl PredPlane {
     #[inline]
     fn at(&self, x: i32, y: i32) -> i32 {
@@ -77,27 +78,40 @@ pub fn sad_values(
     offset_h: [i32; 2],
     offset_v: [i32; 2],
 ) -> [i64; 9] {
-    let mut sad = [0i64; 9];
-    for (i, &(bcx, bcy)) in BC.iter().enumerate() {
-        let mut acc = 0i64;
-        // y ∈ [bcy, sbH + bcy), x ∈ [bcx, sbW + bcx) — the spec's inclusive
-        // upper bound `..(nSb + bC)` is exclusive in the accumulation
-        // (an off-by-one in the prose; the window is sbW × sbH samples).
-        for y in bcy..(sb_h + bcy) {
-            for x in bcx..(sb_w + bcx) {
-                let a = pred_l0.at(x + offset_h[0], y + offset_v[0]);
-                let b = pred_l1.at(x - 2 * bcx + offset_h[1], y - 2 * bcy + offset_v[1]);
-                acc += (a - b).unsigned_abs() as i64;
-            }
+    BC.map(|(x, y)| {
+        window_sad(
+            pred_l0,
+            pred_l1,
+            sb_w,
+            sb_h,
+            [offset_h[0] + x, offset_v[0] + y],
+            [offset_h[1] - x, offset_v[1] - y],
+        )
+    })
+}
+
+fn window_sad(l0: &PredPlane, l1: &PredPlane, w: i32, h: i32, a: [i32; 2], b: [i32; 2]) -> i64 {
+    let width = w.max(0) as usize;
+    let mut acc = 0;
+    for y in 0..h {
+        let p = (a[1] + y) as usize * l0.stride + a[0] as usize;
+        let q = (b[1] + y) as usize * l1.stride + b[0] as usize;
+        let left = &l0.samples[p..p + width];
+        let right = &l1.samples[q..q + width];
+        for (&v, &u) in left.iter().zip(right) {
+            acc += i64::from(v.abs_diff(u));
         }
-        sad[i] = acc;
     }
-    sad
+    acc
 }
 
 /// §8.5.5.4 — array-entry selection: pick the minimum-SAD search index
 /// with the spec's quadrant-then-centre-bias tie rules.
 pub fn select_best_idx(sad: &[i64; 9]) -> usize {
+    select_with_diagonal(sad, |idx| sad[idx])
+}
+
+fn select_with_diagonal(sad: &[i64; 9], diagonal: impl FnOnce(usize) -> i64) -> usize {
     // The four-way quadrant split on the cross neighbours (1/7 horizontal,
     // 3/5 vertical), each yielding an `idx_val` and a provisional best.
     let (idx_val, mut best_idx) = if sad[1] < sad[7] && sad[3] < sad[5] {
@@ -114,7 +128,7 @@ pub fn select_best_idx(sad: &[i64; 9]) -> usize {
         best_idx = 4;
     }
     // The diagonal `idx_val` wins if strictly better than the current best.
-    if sad[idx_val] < sad[best_idx] {
+    if diagonal(idx_val) < sad[best_idx] {
         best_idx = idx_val;
     }
     best_idx
@@ -158,53 +172,35 @@ pub fn refine_subblock_mv(
     sb_w: i32,
     sb_h: i32,
 ) -> ([i32; 2], bool) {
-    let mut offset_h = [2i32; 2];
-    let mut offset_v = [2i32; 2];
-    let mut frac_pel_applied = false;
-    let mut d_mv = [0i32; 2];
-
-    let sad = sad_values(pred_l0, pred_l1, sb_w, sb_h, offset_h, offset_v);
-
-    // Refinement gate (§8.5.5.1): only refine when the centre SAD is at
-    // least sbW·sbH (an average per-sample difference of ≥ 1).
-    if sad[4] < (sb_w as i64) * (sb_h as i64) {
-        return (d_mv, frac_pel_applied);
+    // Both passes address the same 5×5 grid. Only the centre, four
+    // cross neighbours and the winning quadrant's diagonal participate
+    // in each decision. Cache each visited position across both passes.
+    let mut cache = [[-1i64; 5]; 5];
+    let mut score = |x: i32, y: i32| {
+        let v = &mut cache[(x + 2) as usize][(y + 2) as usize];
+        if *v < 0 {
+            *v = window_sad(pred_l0, pred_l1, sb_w, sb_h, [2 + x, 2 + y], [2 - x, 2 - y]);
+        }
+        *v
+    };
+    // The centre gate can avoid the entire search on a matching block.
+    if score(0, 0) < i64::from(sb_w) * i64::from(sb_h) {
+        return ([0, 0], false);
     }
-
-    let best_idx = select_best_idx(&sad);
-    if best_idx == 4 {
-        frac_pel_applied = true;
-        // No integer step; fall through to the parametric stage on the
-        // first-pass SAD.
-        let refined = parametric_refine(&sad, d_mv);
-        return (refined, frac_pel_applied);
+    let (mut x, mut y) = (0, 0);
+    for pass in 0..2 {
+        let mut sad = [0; 9];
+        for i in [1, 3, 4, 5, 7] {
+            sad[i] = score(x + BC[i].0, y + BC[i].1);
+        }
+        let best = select_with_diagonal(&sad, |i| score(x + BC[i].0, y + BC[i].1));
+        if best == 4 && (pass == 0 || sad[4] > 0) {
+            return (parametric_refine(&sad, [16 * x, 16 * y]), true);
+        }
+        x += BC[best].0;
+        y += BC[best].1;
     }
-
-    // First integer step (eqs. 991-996): move the centre to bestIdx.
-    let dx = (best_idx / 3) as i32 - 1;
-    let dy = (best_idx % 3) as i32 - 1;
-    d_mv[0] = 16 * dx;
-    d_mv[1] = 16 * dy;
-    offset_h[0] += dx;
-    offset_v[0] += dy;
-    offset_h[1] += -dx;
-    offset_v[1] += -dy;
-
-    // Re-evaluate SAD at the shifted window, re-select.
-    let sad2 = sad_values(pred_l0, pred_l1, sb_w, sb_h, offset_h, offset_v);
-    let best_idx2 = select_best_idx(&sad2);
-    if best_idx2 == 4 && sad2[4] > 0 {
-        frac_pel_applied = true;
-    }
-    let dx2 = (best_idx2 / 3) as i32 - 1;
-    let dy2 = (best_idx2 % 3) as i32 - 1;
-    d_mv[0] += 16 * dx2;
-    d_mv[1] += 16 * dy2;
-
-    if frac_pel_applied {
-        d_mv = parametric_refine(&sad2, d_mv);
-    }
-    (d_mv, frac_pel_applied)
+    ([16 * x, 16 * y], false)
 }
 
 /// Table 29 — the §8.5.5.2.2 luma bilinear interpolation filter
@@ -267,51 +263,63 @@ fn bilinear_plane(
     let w = (sb_w + 2 * SR_RANGE) as usize;
     let h = (sb_h + 2 * SR_RANGE) as usize;
     let bd = bit_depth as i32;
-    let fetch = |x: i32, y: i32| crate::inter::sample_luma_clipped(refp, x, y);
+    let plane = crate::inter::Samples::luma(refp);
+    let fx = fb_l(frac_x);
+    let fy = fb_l(frac_y);
+    let shift = bd - 4;
+    let bias = if round_single_axis {
+        1 << (shift - 1)
+    } else {
+        0
+    };
     let mut samples = vec![0i32; w * h];
+    // A regular 16×16 subblock needs one 20-sample prediction row
+    // plus a right tap. Process wider public inputs in strips.
+    const STRIP: usize = 20;
+    let mut top = [0; STRIP + 1];
+    let mut bottom = [0; STRIP + 1];
     for (yl, row) in samples.chunks_exact_mut(w).enumerate() {
-        for (xl, out) in row.iter_mut().enumerate() {
-            // eqs. 999/1000.
-            let xi = x_sb + int_x + xl as i32;
-            let yi = y_sb + int_y + yl as i32;
-            *out = if frac_x == 0 && frac_y == 0 {
-                // eq. 1012.
-                let s = fetch(xi, yi);
-                if bd <= 10 {
-                    s << (10 - bd)
-                } else {
-                    (s + (1 << (bd - 11))) >> (bd - 10)
+        let y = y_sb + int_y + yl as i32;
+        for (chunk, out) in row.chunks_mut(STRIP).enumerate() {
+            let x = x_sb + int_x + (chunk * STRIP) as i32;
+            let n = out.len() + usize::from(frac_x != 0);
+            let a = plane.row(x, y, &mut top[..n]);
+            match (frac_x != 0, frac_y != 0) {
+                (false, false) => {
+                    // Eq. 1012, scaled to the common 10-bit domain.
+                    let left = (10 - bd).max(0);
+                    let right = (bd - 10).max(0);
+                    let round = (1 << right) >> 1;
+                    for (v, &src) in out.iter_mut().zip(a) {
+                        *v = ((i32::from(src) << left) + round) >> right;
+                    }
                 }
-            } else if frac_y == 0 {
-                // eq. 1013 — horizontal-only.
-                let f = fb_l(frac_x);
-                let shift2 = bd - 4;
-                let offset2 = if round_single_axis {
-                    1 << (shift2 - 1)
-                } else {
-                    0
-                };
-                (f[0] * fetch(xi, yi) + f[1] * fetch(xi + 1, yi) + offset2) >> shift2
-            } else if frac_x == 0 {
-                // eq. 1014 — vertical-only.
-                let f = fb_l(frac_y);
-                let shift2 = bd - 4;
-                let offset2 = if round_single_axis {
-                    1 << (shift2 - 1)
-                } else {
-                    0
-                };
-                (f[0] * fetch(xi, yi) + f[1] * fetch(xi, yi + 1) + offset2) >> shift2
-            } else {
-                // eqs. 1015-1017 — separable two-tap, offset3 = 0.
-                let fx = fb_l(frac_x);
-                let fy = fb_l(frac_y);
-                let shift3 = bd - 8;
-                let t0 = (fx[0] * fetch(xi, yi) + fx[1] * fetch(xi + 1, yi)) >> shift3;
-                let t1 = (fx[0] * fetch(xi, yi + 1) + fx[1] * fetch(xi + 1, yi + 1)) >> shift3;
-                // shift4 = 10, offset4 = 1 << 9 (eqs. 1010/1011).
-                (fy[0] * t0 + fy[1] * t1 + (1 << 9)) >> 10
-            };
+                (true, false) => {
+                    for (v, p) in out.iter_mut().zip(a.array_windows::<2>()) {
+                        *v = (fx[0] * i32::from(p[0]) + fx[1] * i32::from(p[1]) + bias) >> shift;
+                    }
+                }
+                (false, true) => {
+                    let b = plane.row(x, y + 1, &mut bottom[..n]);
+                    for ((v, &p), &q) in out.iter_mut().zip(a).zip(b) {
+                        *v = (fy[0] * i32::from(p) + fy[1] * i32::from(q) + bias) >> shift;
+                    }
+                }
+                (true, true) => {
+                    // Eqs. 1015–1017, round only after the vertical filter.
+                    let b = plane.row(x, y + 1, &mut bottom[..n]);
+                    let hor = |p: &[u16; 2]| {
+                        (fx[0] * i32::from(p[0]) + fx[1] * i32::from(p[1])) >> (bd - 8)
+                    };
+                    for ((v, p), q) in out
+                        .iter_mut()
+                        .zip(a.array_windows::<2>())
+                        .zip(b.array_windows::<2>())
+                    {
+                        *v = (fy[0] * hor(p) + fy[1] * hor(q) + 512) >> 10;
+                    }
+                }
+            }
         }
     }
     PredPlane { stride: w, samples }
@@ -379,6 +387,114 @@ mod tests {
     use super::*;
 
     /// Build a flat plane of constant value, `(sb_w+4) × (sb_h+4)`.
+    #[test]
+    fn cached_search_matches_complete_two_pass_grid() {
+        let mut state = 3u32;
+        let mut sample = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 22) as i32
+        };
+        for (w, h) in [(4, 8), (8, 4), (8, 8), (8, 16), (16, 16)] {
+            for _ in 0..80 {
+                let mut plane = |pad| {
+                    let stride = (w + 4 + pad) as usize;
+                    PredPlane {
+                        stride,
+                        samples: (0..stride * (h + 4) as usize).map(|_| sample()).collect(),
+                    }
+                };
+                let a = plane(2);
+                let b = plane(0);
+                let grid = |dx, dy| {
+                    let expected = BC.map(|(x, y)| {
+                        let mut score = 0;
+                        for j in 2..h + 2 {
+                            for i in 2..w + 2 {
+                                score += i64::from(
+                                    (a.at(i + dx + x, j + dy + y) - b.at(i - dx - x, j - dy - y))
+                                        .abs(),
+                                );
+                            }
+                        }
+                        score
+                    });
+                    assert_eq!(
+                        expected,
+                        sad_values(&a, &b, w, h, [2 + dx, 2 - dx], [2 + dy, 2 - dy])
+                    );
+                    expected
+                };
+                let first = grid(0, 0);
+                let best = select_best_idx(&first);
+                let want = if first[4] < i64::from(w * h) {
+                    ([0, 0], false)
+                } else if best == 4 {
+                    (parametric_refine(&first, [0, 0]), true)
+                } else {
+                    let (dx, dy) = BC[best];
+                    let second = grid(dx, dy);
+                    let i = select_best_idx(&second);
+                    let mv = [16 * (dx + BC[i].0), 16 * (dy + BC[i].1)];
+                    if i == 4 && second[4] > 0 {
+                        (parametric_refine(&second, mv), true)
+                    } else {
+                        (mv, false)
+                    }
+                };
+                assert_eq!(refine_subblock_mv(&a, &b, w, h), want);
+            }
+        }
+    }
+
+    #[test]
+    fn row_bilinear_matches_clipped_taps_at_all_quarter_phases() {
+        use crate::inter::{MotionVector, sample_luma_clipped};
+        for depth in [8, 10, 12, 16] {
+            let (mut y, cb, cr) = make_ref(0);
+            for s in &mut y {
+                *s = s.wrapping_mul(257) >> (16 - depth);
+            }
+            let picture = view(&y, &cb, &cr);
+            for (x, y, w, h) in [(-3, 2, 8, 16), (5, 7, 16, 16), (19, 24, 24, 8)] {
+                for fx in 0..4 {
+                    for fy in 0..4 {
+                        let mv = MotionVector {
+                            x: fx - 4,
+                            y: fy - 4,
+                        };
+                        let plane = bilinear_plane(picture, x, y, mv, w, h, depth, depth != 10);
+                        for j in 0..h + 4 {
+                            for i in 0..w + 4 {
+                                let fetch = |u, v| {
+                                    sample_luma_clipped(picture, x + i - 3 + u, y + j - 3 + v)
+                                };
+                                let mix = |p, a, b| (4 - p) * a + p * b;
+                                let one = |v| v + if depth <= 10 { 0 } else { 1 << (depth - 9) };
+                                let expect = match (fx, fy) {
+                                    (0, 0) if depth <= 10 => fetch(0, 0) << (10 - depth),
+                                    (0, 0) => (fetch(0, 0) + (1 << (depth - 11))) >> (depth - 10),
+                                    (_, 0) => one(mix(fx, fetch(0, 0), fetch(1, 0))) >> (depth - 8),
+                                    (0, _) => one(mix(fy, fetch(0, 0), fetch(0, 1))) >> (depth - 8),
+                                    _ => {
+                                        let hor = |v| {
+                                            (mix(fx, fetch(0, v), fetch(1, v)) << 4) >> (depth - 8)
+                                        };
+                                        (mix(fy, hor(0), hor(1)) + 32) >> 6
+                                    }
+                                };
+                                assert_eq!(
+                                    plane.at(i, j),
+                                    expect,
+                                    "({x},{y}) phase({fx},{fy}) depth={depth}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn flat(sb_w: i32, sb_h: i32, value: i32) -> PredPlane {
         let stride = (sb_w + 2 * SR_RANGE) as usize;
         let rows = (sb_h + 2 * SR_RANGE) as usize;
