@@ -439,7 +439,7 @@ pub fn interpolate_luma_block_main_padded(
     )
 }
 
-#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+#[allow(clippy::too_many_arguments)]
 fn interpolate_luma_block_with(
     refp: RefPictureView<'_>,
     x_sb: i32,
@@ -453,7 +453,7 @@ fn interpolate_luma_block_with(
     pad: Option<PadAnchor>,
     out: &mut [i32],
 ) -> Result<()> {
-    if out.len() != sb_width * sb_height {
+    if sb_width.checked_mul(sb_height) != Some(out.len()) {
         return Err(Error::invalid("evc inter: luma out buffer size mismatch"));
     }
     // §8.5.4.3.1 eq. 913–916: integer sample is mv >> 4, fractional is mv & 15.
@@ -468,104 +468,196 @@ fn interpolate_luma_block_with(
             "evc inter: round-4 luma phase ({frac_x},{frac_y}) outside Baseline 1/4-pel grid"
         )));
     }
-    // eqs. 921/922 then 923/924 — the picture clip first, then (when a
-    // padding anchor is threaded) the subblock bounding-window clip. The
-    // final fetch re-clips to the picture for memory safety; on
-    // conforming streams the padded window never leaves the picture once
-    // the eq.-921/922 clip has run, so the re-clip is the identity.
-    let pic_w = refp.width as i32;
-    let pic_h = refp.height as i32;
-    let cl_x = |v: i32| -> i32 {
-        let c = v.clamp(0, pic_w - 1);
-        match pad {
-            Some(p) => c.clamp(p.x_sb_int - 3, p.x_sb_int + sb_width as i32 + 3),
-            None => c,
+    filter_plane(
+        refp.y,
+        refp.y_stride,
+        [refp.width, refp.height],
+        [x_sb + int_x, y_sb + int_y],
+        [sb_width, sb_height],
+        (frac_x != 0).then_some(&table[frac_x as usize]),
+        (frac_y != 0).then_some(&table[frac_y as usize]),
+        bit_depth,
+        pad,
+        out,
+    )
+}
+
+/// A plane with the picture and optional DMVR clipping limits already
+/// intersected. An anchor outside the picture collapses to its nearest edge.
+struct Samples<'a> {
+    data: &'a [u16],
+    stride: usize,
+    x: [i32; 2],
+    y: [i32; 2],
+}
+
+impl Samples<'_> {
+    /// Borrow an interior span. Only an edge row needs a padded copy.
+    #[inline]
+    fn row<'a>(&'a self, x: i32, y: i32, scratch: &'a mut [u16]) -> &'a [u16] {
+        let y = y.clamp(self.y[0], self.y[1]) as usize;
+        let row = &self.data[y * self.stride..];
+        if x >= self.x[0] && x + scratch.len() as i32 <= self.x[1] + 1 {
+            return &row[x as usize..x as usize + scratch.len()];
+        }
+        for (i, s) in scratch.iter_mut().enumerate() {
+            *s = row[(x + i as i32).clamp(self.x[0], self.x[1]) as usize];
+        }
+        scratch
+    }
+}
+
+/// Horizontal dot products operate on a contiguous strip including the
+/// halo. A single-axis pass clips immediately. For separable filtering
+/// retain the signed intermediate precision until the vertical pass.
+#[inline]
+fn horizontal<const N: usize>(
+    src: &[u16],
+    weights: &[i32; N],
+    dst: &mut [i32],
+    shift: u32,
+    clip: Option<i32>,
+) {
+    for (v, samples) in dst.iter_mut().zip(src.array_windows::<N>()) {
+        let mut sum = 0;
+        for k in 0..N {
+            sum += i32::from(samples[k]) * weights[k];
+        }
+        let value = sum >> shift;
+        *v = match clip {
+            Some(max) => value.clamp(0, max),
+            None => value,
+        };
+    }
+}
+
+/// The four- and eight-tap filters share clipping and precision rules.
+/// Rolling rows bound temporary storage independently of block height.
+/// Large caller-provided rectangles are handled one CTU-wide strip at a time.
+#[allow(clippy::too_many_arguments)]
+fn filter_plane<const N: usize>(
+    data: &[u16],
+    stride: usize,
+    picture: [u32; 2],
+    origin: [i32; 2],
+    size: [usize; 2],
+    fx: Option<&[i32; N]>,
+    fy: Option<&[i32; N]>,
+    depth: u32,
+    pad: Option<PadAnchor>,
+    out: &mut [i32],
+) -> Result<()> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let [width, height] = size;
+    let [pw, ph] = picture.map(|v| v as usize);
+    if pw == 0
+        || ph == 0
+        || stride < pw
+        || data.len() < pw
+        || (data.len() - pw) / stride < ph - 1
+        || !(8..=16).contains(&depth)
+    {
+        return Err(Error::invalid(
+            "evc inter: invalid reference plane or depth",
+        ));
+    }
+    let reach = (N / 2 - 1) as i32;
+    let limits = |extent: u32, anchor: Option<i32>, n: usize| {
+        let last = extent as i32 - 1;
+        if let Some(a) = anchor {
+            [
+                a.saturating_sub(reach),
+                a.saturating_add(n as i32).saturating_add(reach),
+            ]
+            .map(|v| v.clamp(0, last))
+        } else {
+            [0, last]
         }
     };
-    let cl_y = |v: i32| -> i32 {
-        let c = v.clamp(0, pic_h - 1);
-        match pad {
-            Some(p) => c.clamp(p.y_sb_int - 3, p.y_sb_int + sb_height as i32 + 3),
-            None => c,
-        }
+    let plane = Samples {
+        data,
+        stride,
+        x: limits(picture[0], pad.map(|p| p.x_sb_int), width),
+        y: limits(picture[1], pad.map(|p| p.y_sb_int), height),
     };
-    let max_val = (1i32 << bit_depth) - 1;
-    let shift1 = (4u32).min(bit_depth.saturating_sub(8));
-    let shift2 = (8u32).max(20u32.saturating_sub(bit_depth));
-    let offset2: i32 = 1 << (shift2 - 1);
-    if frac_x == 0 && frac_y == 0 {
-        // Integer sample copy (eq. 925).
-        for yl in 0..sb_height {
-            for xl in 0..sb_width {
-                let s = sample_luma_clipped(
-                    refp,
-                    cl_x(x_sb + int_x + xl as i32),
-                    cl_y(y_sb + int_y + yl as i32),
-                );
-                out[yl * sb_width + xl] = s;
-            }
-        }
-        return Ok(());
-    }
-    let fx = table[frac_x as usize];
-    let fy = table[frac_y as usize];
-    if frac_y == 0 {
-        // Horizontal-only filter (eq. 926).
-        for yl in 0..sb_height {
-            for xl in 0..sb_width {
-                let bx = x_sb + int_x + xl as i32;
-                let by = y_sb + int_y + yl as i32;
-                let mut acc: i32 = 0;
-                for i in 0..8 {
-                    let s = sample_luma_clipped(refp, cl_x(bx + i as i32 - 3), cl_y(by));
-                    acc += fx[i] * s;
+    let max = (1 << depth) - 1;
+    let [x, y] = origin;
+    const STRIP: usize = 128;
+    let mut edge = [0u16; STRIP + 7];
+    for start in (0..width).step_by(STRIP) {
+        let len = (width - start).min(STRIP);
+        let left = x + start as i32;
+        if let Some(v) = fy {
+            // A purely vertical filter can read the reference rows
+            // directly when the horizontal span needs no edge padding.
+            if fx.is_none() && left >= plane.x[0] && left + len as i32 <= plane.x[1] + 1 {
+                for (r, row) in out.chunks_exact_mut(width).enumerate() {
+                    let ysrc = y + r as i32 - reach;
+                    let rows: [_; N] = std::array::from_fn(|k| {
+                        let ry = (ysrc + k as i32).clamp(plane.y[0], plane.y[1]) as usize;
+                        let offset = ry * stride + left as usize;
+                        &data[offset..offset + len]
+                    });
+                    for (i, d) in row[start..start + len].iter_mut().enumerate() {
+                        let mut sum = 0;
+                        for k in 0..N {
+                            sum += v[k] * i32::from(rows[k][i]);
+                        }
+                        *d = (sum >> 6).clamp(0, max);
+                    }
                 }
-                out[yl * sb_width + xl] = (acc >> 6).clamp(0, max_val);
+                continue;
             }
-        }
-        return Ok(());
-    }
-    if frac_x == 0 {
-        // Vertical-only filter (eq. 927).
-        for yl in 0..sb_height {
-            for xl in 0..sb_width {
-                let bx = x_sb + int_x + xl as i32;
-                let by = y_sb + int_y + yl as i32;
-                let mut acc: i32 = 0;
-                for i in 0..8 {
-                    let s = sample_luma_clipped(refp, cl_x(bx), cl_y(by + i as i32 - 3));
-                    acc += fy[i] * s;
+            let mut ring = [[0i32; STRIP]; N];
+            let shift = depth.saturating_sub(8).min(4);
+            let (last_shift, bias) = if fx.is_some() {
+                (12 - shift, 1 << (11 - shift))
+            } else {
+                (6, 0)
+            };
+            for r in 0..height + N - 1 {
+                let ysrc = y + r as i32 - reach;
+                let line = &mut ring[r % N][..len];
+                if let Some(h) = fx {
+                    let src = plane.row(left - reach, ysrc, &mut edge[..len + N - 1]);
+                    horizontal(src, h, line, shift, None);
+                } else {
+                    let src = plane.row(left, ysrc, &mut edge[..len]);
+                    for (d, &s) in line.iter_mut().zip(src) {
+                        *d = i32::from(s);
+                    }
                 }
-                out[yl * sb_width + xl] = (acc >> 6).clamp(0, max_val);
+                if r + 1 < N {
+                    continue;
+                }
+                let top = r + 1 - N;
+                let base = top * width + start;
+                let dst = &mut out[base..base + len];
+                let rows: [_; N] = std::array::from_fn(|k| &ring[(top + k) % N]);
+                for (i, d) in dst.iter_mut().enumerate() {
+                    let mut sum = bias;
+                    for k in 0..N {
+                        sum += v[k] * rows[k][i];
+                    }
+                    *d = (sum >> last_shift).clamp(0, max);
+                }
             }
-        }
-        return Ok(());
-    }
-    // Separable horizontal-then-vertical (eq. 928–929). We compute one
-    // (sb_width)x(sb_height + 7) intermediate buffer in 32-bit precision
-    // then apply the vertical filter.
-    let temp_h = sb_height + 7;
-    let mut temp = vec![0i32; sb_width * temp_h];
-    for yt in 0..temp_h {
-        for xl in 0..sb_width {
-            let bx = x_sb + int_x + xl as i32;
-            let by = y_sb + int_y + yt as i32 - 3;
-            let mut acc: i32 = 0;
-            for i in 0..8 {
-                let s = sample_luma_clipped(refp, cl_x(bx + i as i32 - 3), cl_y(by));
-                acc += fx[i] * s;
+        } else {
+            for (r, row) in out.chunks_exact_mut(width).enumerate() {
+                let dst = &mut row[start..start + len];
+                let ysrc = y + r as i32;
+                if let Some(h) = fx {
+                    let src = plane.row(left - reach, ysrc, &mut edge[..len + N - 1]);
+                    horizontal(src, h, dst, 6, Some(max));
+                } else {
+                    let src = plane.row(left, ysrc, &mut edge[..len]);
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d = i32::from(s);
+                    }
+                }
             }
-            // shift1 == 0 for 8-bit per spec.
-            temp[yt * sb_width + xl] = acc >> shift1;
-        }
-    }
-    for yl in 0..sb_height {
-        for xl in 0..sb_width {
-            let mut acc: i32 = 0;
-            for i in 0..8 {
-                acc += fy[i] * temp[(yl + i) * sb_width + xl];
-            }
-            out[yl * sb_width + xl] = ((acc + offset2) >> shift2).clamp(0, max_val);
         }
     }
     Ok(())
@@ -667,7 +759,7 @@ pub fn interpolate_chroma_block_main_padded(
     )
 }
 
-#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+#[allow(clippy::too_many_arguments)]
 fn interpolate_chroma_block_with(
     refp: RefPictureView<'_>,
     c_idx: u32,
@@ -682,7 +774,7 @@ fn interpolate_chroma_block_with(
     pad: Option<PadAnchor>,
     out: &mut [i32],
 ) -> Result<()> {
-    if out.len() != sb_width * sb_height {
+    if sb_width.checked_mul(sb_height) != Some(out.len()) {
         return Err(Error::invalid("evc inter: chroma out buffer size mismatch"));
     }
     let int_x = mv_c.x >> 5;
@@ -699,96 +791,23 @@ fn interpolate_chroma_block_with(
     // eqs. 930/931 then 932/933 — picture clip, then the subblock
     // padding-window clip when a [`PadAnchor`] is threaded (the chroma
     // window is ±1 around the anchored subblock).
-    let pic_w_c = refp.pic_w_c() as i32;
-    let pic_h_c = refp.pic_h_c() as i32;
-    let cl_x = |v: i32| -> i32 {
-        let c = v.clamp(0, pic_w_c - 1);
-        match pad {
-            Some(p) => c.clamp(p.x_sb_int - 1, p.x_sb_int + sb_width as i32 + 1),
-            None => c,
-        }
+    let data = match c_idx {
+        1 => refp.cb,
+        2 => refp.cr,
+        _ => return Err(Error::invalid("evc inter: invalid chroma component")),
     };
-    let cl_y = |v: i32| -> i32 {
-        let c = v.clamp(0, pic_h_c - 1);
-        match pad {
-            Some(p) => c.clamp(p.y_sb_int - 1, p.y_sb_int + sb_height as i32 + 1),
-            None => c,
-        }
-    };
-    let max_val = (1i32 << bit_depth) - 1;
-    let shift1 = (4u32).min(bit_depth.saturating_sub(8));
-    let shift2 = (8u32).max(20u32.saturating_sub(bit_depth));
-    let offset2: i32 = 1 << (shift2 - 1);
-    if frac_x == 0 && frac_y == 0 {
-        for yl in 0..sb_height {
-            for xl in 0..sb_width {
-                let s = sample_chroma_clipped(
-                    refp,
-                    c_idx,
-                    cl_x(x_sb_c + int_x + xl as i32),
-                    cl_y(y_sb_c + int_y + yl as i32),
-                );
-                out[yl * sb_width + xl] = s;
-            }
-        }
-        return Ok(());
-    }
-    let fx = table[frac_x as usize];
-    let fy = table[frac_y as usize];
-    if frac_y == 0 {
-        for yl in 0..sb_height {
-            for xl in 0..sb_width {
-                let bx = x_sb_c + int_x + xl as i32;
-                let by = y_sb_c + int_y + yl as i32;
-                let mut acc: i32 = 0;
-                for i in 0..4 {
-                    let s = sample_chroma_clipped(refp, c_idx, cl_x(bx + i as i32 - 1), cl_y(by));
-                    acc += fx[i] * s;
-                }
-                out[yl * sb_width + xl] = (acc >> 6).clamp(0, max_val);
-            }
-        }
-        return Ok(());
-    }
-    if frac_x == 0 {
-        for yl in 0..sb_height {
-            for xl in 0..sb_width {
-                let bx = x_sb_c + int_x + xl as i32;
-                let by = y_sb_c + int_y + yl as i32;
-                let mut acc: i32 = 0;
-                for i in 0..4 {
-                    let s = sample_chroma_clipped(refp, c_idx, cl_x(bx), cl_y(by + i as i32 - 1));
-                    acc += fy[i] * s;
-                }
-                out[yl * sb_width + xl] = (acc >> 6).clamp(0, max_val);
-            }
-        }
-        return Ok(());
-    }
-    let temp_h = sb_height + 3;
-    let mut temp = vec![0i32; sb_width * temp_h];
-    for yt in 0..temp_h {
-        for xl in 0..sb_width {
-            let bx = x_sb_c + int_x + xl as i32;
-            let by = y_sb_c + int_y + yt as i32 - 1;
-            let mut acc: i32 = 0;
-            for i in 0..4 {
-                let s = sample_chroma_clipped(refp, c_idx, cl_x(bx + i as i32 - 1), cl_y(by));
-                acc += fx[i] * s;
-            }
-            temp[yt * sb_width + xl] = acc >> shift1;
-        }
-    }
-    for yl in 0..sb_height {
-        for xl in 0..sb_width {
-            let mut acc: i32 = 0;
-            for i in 0..4 {
-                acc += fy[i] * temp[(yl + i) * sb_width + xl];
-            }
-            out[yl * sb_width + xl] = ((acc + offset2) >> shift2).clamp(0, max_val);
-        }
-    }
-    Ok(())
+    filter_plane(
+        data,
+        refp.c_stride,
+        [refp.pic_w_c(), refp.pic_h_c()],
+        [x_sb_c + int_x, y_sb_c + int_y],
+        [sb_width, sb_height],
+        (frac_x != 0).then_some(&table[frac_x as usize]),
+        (frac_y != 0).then_some(&table[frac_y as usize]),
+        bit_depth,
+        pad,
+        out,
+    )
 }
 
 /// Default-weighted bi-prediction average (eq. 988).
@@ -1778,6 +1797,113 @@ pub fn merge_cand_redundancy_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Direct convolution, without the fast paths, row cache or precomputed
+    // clipping limits. Include negative lobes and non-contiguous input.
+    fn compare_filter<const N: usize, const P: usize>(table: &[[i32; N]; P]) {
+        const STRIDE: usize = 151;
+        let mut state = 3u32;
+        for depth in [8, 10, 12, 16] {
+            let max = (1 << depth) - 1;
+            let data: Vec<u16> = (0..STRIDE * 19)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((state >> 16) as i32 & max) as u16
+                })
+                .collect();
+            for phase in 0..P {
+                let choices = [
+                    (phase, 0, [8, 3], [8, 6], None),
+                    (0, phase, [8, 3], [8, 6], None),
+                    (0, phase, [-3, 16], [7, 6], None),
+                    (phase, (phase * 5 + 1) % P, [-1, -3], [9, 7], None),
+                    (
+                        phase,
+                        (phase * 7 + 3) % P,
+                        [4, 11],
+                        [131, 9],
+                        Some(PadAnchor {
+                            x_sb_int: 10,
+                            y_sb_int: 5,
+                        }),
+                    ),
+                    (
+                        phase,
+                        (phase * 3 + 1) % P,
+                        [142, 12],
+                        [4, 4],
+                        Some(PadAnchor {
+                            x_sb_int: 170,
+                            y_sb_int: -40,
+                        }),
+                    ),
+                ];
+                for (px, py, [x, y], [w, h], pad) in choices {
+                    let mut dst = vec![0; w * h];
+                    filter_plane(
+                        &data,
+                        STRIDE,
+                        [143, 19],
+                        [x, y],
+                        [w, h],
+                        (px != 0).then_some(&table[px]),
+                        (py != 0).then_some(&table[py]),
+                        depth,
+                        pad,
+                        &mut dst,
+                    )
+                    .unwrap();
+                    let reach = (N / 2 - 1) as i32;
+                    for (index, &got) in dst.iter().enumerate() {
+                        let sample = |dx: i32, dy: i32| {
+                            let mut u = (x + (index % w) as i32 + dx).clamp(0, 142);
+                            let mut v = (y + (index / w) as i32 + dy).clamp(0, 18);
+                            if let Some(p) = pad {
+                                u = u.clamp(p.x_sb_int - reach, p.x_sb_int + w as i32 + reach);
+                                v = v.clamp(p.y_sb_int - reach, p.y_sb_int + h as i32 + reach);
+                            }
+                            i32::from(
+                                data[v.clamp(0, 18) as usize * STRIDE + u.clamp(0, 142) as usize],
+                            )
+                        };
+                        let row = |dy| {
+                            if px == 0 {
+                                sample(0, dy)
+                            } else {
+                                (0..N)
+                                    .map(|k| table[px][k] * sample(k as i32 - reach, dy))
+                                    .sum()
+                            }
+                        };
+                        let expected = if py == 0 {
+                            row(0) >> if px == 0 { 0 } else { 6 }
+                        } else {
+                            let shift = if px == 0 { 0 } else { (depth - 8).min(4) };
+                            let sum: i32 = (0..N)
+                                .map(|k| table[py][k] * (row(k as i32 - reach) >> shift))
+                                .sum();
+                            if px == 0 {
+                                sum >> 6
+                            } else {
+                                (sum + (1 << (11 - shift))) >> (12 - shift)
+                            }
+                        };
+                        assert_eq!(
+                            got,
+                            expected.clamp(0, max),
+                            "{depth} bit, ({px},{py}), sample {index} of {w}x{h}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interpolation_matches_direct_convolution_across_phases_and_borders() {
+        compare_filter(&LUMA_FILTER_TABLE24);
+        compare_filter(&CHROMA_FILTER_TABLE26);
+    }
 
     /// `wrap16` reproduces the spec's mod-2^16 / sign-extension rule.
     #[test]
