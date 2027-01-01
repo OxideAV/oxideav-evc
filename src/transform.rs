@@ -1,33 +1,9 @@
 //! EVC inverse transform (ISO/IEC 23094-1 §8.7.4).
 //!
-//! Round-5 scope: Baseline profile with `sps_iqt_flag = 0` and
-//! `sps_ats_flag = 0`. Both `trTypeHor` and `trTypeVer` are forced to 0 →
-//! every transform block uses the DCT-II family with kernel size
-//! `nTbS ∈ {2, 4, 8, 16, 32, 64}`. The 64-point matrix is built from the
-//! closed-form `M[m][n] = round(64·√2·cos(π·m·(2n+1)/128))` for m≥1
-//! (`M[0][n]` = 64), which we verified against every printed entry in
-//! eq. 1072 / 1074 of the spec — the printed `transMatrixCol0to15`
-//! (rows 0..63 × cols 0..15) and `transMatrixCol16to31` (rows 0..63 ×
-//! cols 16..31) both match the formula. The remaining cols 32..63 fall
-//! out of the same formula, sidestepping the m/n labelling typos in
-//! eq. 1075/1076.
-//!
-//! The DST-VII / DCT-VIII variants (trType = 1 / 2 — used by Main-profile
-//! ATS-intra) are implemented via [`inverse_transform_ats`] for the full
-//! §8.7.4.3 size range `nTbS ∈ {4, 8, 16, 32}`. The alternative DCT
-//! (trType = 1 / nTbS = 2 in `sps_iqt_flag = 1` mode) is still deferred.
-//!
-//! ## Two-stage cascade (§8.7.4.1)
-//!
-//! 1. **Vertical pass** — invoke the 1-D transform on each column of the
-//!    `(nTbW)x(nTbH)` array of scaled coefficients.
-//! 2. **Intermediate clamp** (when `sps_iqt_flag = 0`, the round-3 path):
-//!    no rescale; intermediate values pass straight through (eq. 1061).
-//! 3. **Horizontal pass** — invoke the 1-D transform on each row.
-//!
-//! The 1-D inverse sums frequency rows at each sample position (eq. 1062).
-//! The transform matrices are the well-known integer DCT-II tables from
-//! the HEVC family (§8.7.4.3 eq. 1063–1070 here).
+//! The baseline DCT-II covers 2 through 64 samples per axis. Main
+//! profile ATS also provides DST-VII and DCT-VIII for 4 through 32.
+//! The vertical pass runs first. IQT rounds and clips these intermediates
+//! before the horizontal pass. Final scaling lives in [`crate::dequant`].
 
 use oxideav_core::{Error, Result};
 
@@ -47,52 +23,7 @@ pub fn inverse_transform(
     n_tb_h: usize,
     sps_iqt_flag: bool,
 ) -> Result<()> {
-    if coeffs.len() != n_tb_w * n_tb_h {
-        return Err(Error::invalid(format!(
-            "evc inverse_transform: buffer len {} != {}*{} = {}",
-            coeffs.len(),
-            n_tb_w,
-            n_tb_h,
-            n_tb_w * n_tb_h
-        )));
-    }
-    if !is_supported_size(n_tb_w) || !is_supported_size(n_tb_h) {
-        return Err(Error::unsupported(format!(
-            "evc inverse_transform: nTbS ∈ {{2,4,8,16,32,64}}; got {n_tb_w}x{n_tb_h}"
-        )));
-    }
-    // Step 1: vertical 1-D transform on each column → e[x][y].
-    let mut e = vec![0i32; n_tb_w * n_tb_h];
-    let m_v = trans_matrix(n_tb_h);
-    let mut col = vec![0i32; n_tb_h];
-    let mut out_v = vec![0i32; n_tb_h];
-    for x in 0..n_tb_w {
-        for y in 0..n_tb_h {
-            col[y] = coeffs[y * n_tb_w + x];
-        }
-        transform_1d(&col, &mut out_v, m_v, n_tb_h);
-        for y in 0..n_tb_h {
-            e[y * n_tb_w + x] = out_v[y];
-        }
-    }
-    // Step 2: eq. 1060 (iqt) renormalises + clips the vertical-stage
-    // output; eq. 1061 passes it through.
-    let mut g = e;
-    if sps_iqt_flag {
-        for v in g.iter_mut() {
-            *v = ((*v + 64) >> 7).clamp(-32768, 32767);
-        }
-    }
-    // Step 3: horizontal 1-D transform on each row → r[x][y].
-    let m_h = trans_matrix(n_tb_w);
-    let mut out_h = vec![0i32; n_tb_w];
-    for y in 0..n_tb_h {
-        transform_1d(&g[y * n_tb_w..y * n_tb_w + n_tb_w], &mut out_h, m_h, n_tb_w);
-        for x in 0..n_tb_w {
-            coeffs[y * n_tb_w + x] = out_h[x];
-        }
-    }
-    Ok(())
+    inverse_transform_ats(coeffs, n_tb_w, n_tb_h, 0, 0, sps_iqt_flag)
 }
 
 fn is_supported_size(n: usize) -> bool {
@@ -118,51 +49,109 @@ pub fn inverse_transform_ats(
     tr_type_ver: u32,
     sps_iqt_flag: bool,
 ) -> Result<()> {
-    if coeffs.len() != n_tb_w * n_tb_h {
-        return Err(Error::invalid(format!(
-            "evc inverse_transform_ats: buffer len {} != {}*{}",
-            coeffs.len(),
-            n_tb_w,
-            n_tb_h
-        )));
-    }
-    if !is_supported_size(n_tb_w) || !is_supported_size(n_tb_h) {
-        return Err(Error::unsupported(format!(
-            "evc inverse_transform_ats: nTbS ∈ {{2,4,8,16,32,64}}; got {n_tb_w}x{n_tb_h}"
-        )));
-    }
-    let m_v = trans_matrix_typed(n_tb_h, tr_type_ver)?;
-    let m_h = trans_matrix_typed(n_tb_w, tr_type_hor)?;
-    // Step 1: vertical 1-D transform per column with trTypeVer.
-    let mut e = vec![0i32; n_tb_w * n_tb_h];
-    let mut col = vec![0i32; n_tb_h];
-    let mut out_v = vec![0i32; n_tb_h];
-    for x in 0..n_tb_w {
-        for y in 0..n_tb_h {
-            col[y] = coeffs[y * n_tb_w + x];
-        }
-        transform_1d(&col, &mut out_v, m_v, n_tb_h);
-        for y in 0..n_tb_h {
-            e[y * n_tb_w + x] = out_v[y];
-        }
-    }
-    // Step 2: eq. 1060 (iqt) renormalises + clips; eq. 1061 passes
-    // through.
-    let mut g = e;
-    if sps_iqt_flag {
-        for v in g.iter_mut() {
-            *v = ((*v + 64) >> 7).clamp(-32768, 32767);
-        }
-    }
-    // Step 3: horizontal 1-D transform per row with trTypeHor.
-    let mut out_h = vec![0i32; n_tb_w];
-    for y in 0..n_tb_h {
-        transform_1d(&g[y * n_tb_w..y * n_tb_w + n_tb_w], &mut out_h, m_h, n_tb_w);
-        for x in 0..n_tb_w {
-            coeffs[y * n_tb_w + x] = out_h[x];
-        }
-    }
+    let plan = InverseTransform::new(coeffs.len(), n_tb_w, n_tb_h, tr_type_hor, tr_type_ver)?;
+    plan.apply(coeffs, sps_iqt_flag);
     Ok(())
+}
+
+/// Validate both axes before changing any output, including for an all-zero block.
+pub(crate) struct InverseTransform {
+    width: usize,
+    height: usize,
+    vertical: &'static [i16],
+    horizontal: &'static [i16],
+    dct: bool,
+}
+
+impl InverseTransform {
+    pub(crate) fn new(len: usize, width: usize, height: usize, hor: u32, ver: u32) -> Result<Self> {
+        if !is_supported_size(width) || !is_supported_size(height) {
+            return Err(Error::unsupported(format!(
+                "evc inverse_transform: nTbS ∈ {{2,4,8,16,32,64}}; got {width}x{height}"
+            )));
+        }
+        if len != width * height {
+            return Err(Error::invalid(format!(
+                "evc inverse_transform: buffer len {len} != {width}*{height}"
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            vertical: trans_matrix_typed(height, ver)?,
+            horizontal: trans_matrix_typed(width, hor)?,
+            dct: hor == 0 && ver == 0,
+        })
+    }
+
+    pub(crate) fn apply(&self, block: &mut [i32], iqt: bool) {
+        debug_assert_eq!(block.len(), self.width * self.height);
+        // The first DCT-II basis is 64 at every position. The other
+        // transforms have no constant basis, even for a single coefficient.
+        if self.dct && block[1..].iter().all(|&v| v == 0) {
+            let dc = block[0].wrapping_mul(64);
+            let mid = if iqt { renormalize(dc) } else { dc };
+            block.fill(mid.wrapping_mul(64));
+            return;
+        }
+        stage::<true>(block, self.vertical, self.height, iqt);
+        stage::<false>(block, self.horizontal, self.width, false);
+    }
+}
+
+// §8.7.4.1 eq. 1060. The public transform also accepts full-width i32s.
+fn renormalize(x: i32) -> i32 {
+    ((i64::from(x) + 64) >> 7).clamp(-32768, 32767) as i32
+}
+
+fn stage<const VERTICAL: bool>(block: &mut [i32], matrix: &[i16], n: usize, iqt: bool) {
+    match n {
+        2 => lines::<2, VERTICAL>(block, matrix, iqt),
+        4 => lines::<4, VERTICAL>(block, matrix, iqt),
+        8 => lines::<8, VERTICAL>(block, matrix, iqt),
+        16 => lines::<16, VERTICAL>(block, matrix, iqt),
+        32 => lines::<32, VERTICAL>(block, matrix, iqt),
+        64 => lines::<64, VERTICAL>(block, matrix, iqt),
+        _ => unreachable!(),
+    }
+}
+
+/// Accumulate one frequency at a time along contiguous matrix rows.
+/// Only one output line is live. Once all its inputs have been read,
+/// write it back in place and reuse the same scratch space.
+#[inline(never)]
+fn lines<const N: usize, const VERTICAL: bool>(block: &mut [i32], matrix: &[i16], iqt: bool) {
+    let count = block.len() / N;
+    let stride = if VERTICAL { count } else { 1 };
+    let rows: &[[i16; N]; N] = matrix
+        .as_chunks::<N>()
+        .0
+        .try_into()
+        .expect("square transform");
+    for line in 0..count {
+        let start = if VERTICAL { line } else { line * N };
+        let mut sums = [0i32; N];
+        // Check the last sample once so the hot loop can omit per-tap bounds checks.
+        assert!(start + (N - 1) * stride < block.len());
+        for (freq, basis) in rows.iter().enumerate() {
+            let v = block[start + freq * stride];
+            if v == 0 {
+                continue;
+            }
+            // The specified dot product narrows to i32 after each pass.
+            // Modulo 2^32, narrowing each product and sum is equivalent.
+            for (acc, &m) in sums.iter_mut().zip(basis) {
+                *acc = acc.wrapping_add(v.wrapping_mul(i32::from(m)));
+            }
+        }
+        if VERTICAL {
+            for (i, v) in sums.into_iter().enumerate() {
+                block[start + i * stride] = if iqt { renormalize(v) } else { v };
+            }
+        } else {
+            block[start..start + N].copy_from_slice(&sums);
+        }
+    }
 }
 
 /// Look up the transform matrix for `(n_tb_s, tr_type)`. trType 0 reuses
@@ -192,23 +181,6 @@ pub(crate) fn trans_matrix_typed(n_tb_s: usize, tr_type: u32) -> Result<&'static
         _ => Err(Error::invalid(format!(
             "evc ATS: trType ∈ {{0,1,2}}; got {tr_type}"
         ))),
-    }
-}
-
-/// Each matrix row holds the spatial basis of one frequency. In
-/// §8.7.4.2, i is the output sample index and j the input frequency.
-/// The printed matrices in §8.7.4.3 store j first. In particular a
-/// DCT-II DC coefficient must contribute equally to every sample.
-fn transform_1d(x: &[i32], y: &mut [i32], mat: &[i16], n_tb_s: usize) {
-    debug_assert_eq!(x.len(), n_tb_s);
-    debug_assert_eq!(y.len(), n_tb_s);
-    debug_assert_eq!(mat.len(), n_tb_s * n_tb_s);
-    for i in 0..n_tb_s {
-        let mut acc: i64 = 0;
-        for j in 0..n_tb_s {
-            acc += (mat[j * n_tb_s + i] as i64) * (x[j] as i64);
-        }
-        y[i] = acc as i32;
     }
 }
 
@@ -582,6 +554,67 @@ fn mat_64() -> &'static [i16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Literal §8.7.4.2 dot products with wide intermediates, including
+    // rectangular blocks and every valid pair of ATS kernels.
+    fn reference(src: &[i32], w: usize, h: usize, hor: u32, ver: u32, iqt: bool) -> Vec<i32> {
+        let mv = trans_matrix_typed(h, ver).unwrap();
+        let mh = trans_matrix_typed(w, hor).unwrap();
+        let mut mid = vec![0; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let value = (0..h)
+                    .map(|k| i64::from(src[k * w + x]) * i64::from(mv[k * h + y]))
+                    .sum::<i64>() as i32;
+                mid[y * w + x] = if iqt {
+                    ((i64::from(value) + 64) >> 7).clamp(-32768, 32767) as i32
+                } else {
+                    value
+                };
+            }
+        }
+        let mut out = vec![0; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                out[y * w + x] = (0..w)
+                    .map(|k| i64::from(mid[y * w + k]) * i64::from(mh[k * w + x]))
+                    .sum::<i64>() as i32;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn all_shapes_and_kernels_match_wide_dot_products() {
+        let axes = [2, 4, 8, 16, 32, 64]
+            .into_iter()
+            .flat_map(|n| {
+                (0..=if (4..=32).contains(&n) { 2 } else { 0 }).map(move |kind| (n, kind))
+            })
+            .collect::<Vec<_>>();
+        for &(w, hor) in &axes {
+            for &(h, ver) in &axes {
+                for iqt in [false, true] {
+                    for mode in 0..4 {
+                        let mut src: Vec<_> = (0..w * h)
+                            .map(|i| match mode {
+                                0 if i == 0 => -32767,
+                                1 if i % 11 == 1 => 32767,
+                                2 => ((i as i32 * 719 + 119) & 65535) - 32768,
+                                3 => (i as i32)
+                                    .wrapping_mul(1_234_567_891)
+                                    .wrapping_add(i32::MAX),
+                                _ => 0,
+                            })
+                            .collect();
+                        let want = reference(&src, w, h, hor, ver, iqt);
+                        inverse_transform_ats(&mut src, w, h, hor, ver, iqt).unwrap();
+                        assert_eq!(src, want, "{w}x{h} H{hor} V{ver} {iqt} mode {mode}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn inverse_transform_dc_only_4x4() {

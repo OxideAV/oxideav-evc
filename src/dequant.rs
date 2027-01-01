@@ -1,15 +1,14 @@
 //! EVC dequantization / scaling process (ISO/IEC 23094-1 §8.7.3 +
 //! §8.7.2 final renormalisation).
 //!
-//! Round-3 scope: Baseline profile with `sps_iqt_flag = 0`, 8-bit luma /
-//! chroma. The scaled transform coefficient `d[x][y]` is computed from
+//! The scaled transform coefficient `d[x][y]` is computed from
 //! the bitstream's `TransCoeffLevel[x][y]` per eq. 1059, then the
 //! cascaded inverse-transform output is renormalised per eq. 1055 with
 //! the bit-depth-driven `bdShift`.
 
 use oxideav_core::{Error, Result};
 
-use crate::transform::{inverse_transform, inverse_transform_ats};
+use crate::transform::InverseTransform;
 
 /// `levelScale` — §8.7.3, the `sps_iqt_flag == 0` list.
 pub const LEVEL_SCALE_BASELINE: [i32; 6] = [40, 45, 51, 57, 64, 71];
@@ -163,16 +162,15 @@ fn scale_and_inverse_transform_typed(
     tr_type_ver: u32,
     sps_iqt_flag: bool,
 ) -> Result<()> {
-    if levels.len() != n_tb_w * n_tb_h || dst.len() != n_tb_w * n_tb_h {
-        return Err(Error::invalid(format!(
-            "evc dequant: length mismatch (levels={}, dst={}, expected {}*{}={})",
-            levels.len(),
-            dst.len(),
-            n_tb_w,
-            n_tb_h,
-            n_tb_w * n_tb_h
-        )));
+    if levels.len() != dst.len() {
+        return Err(Error::invalid("evc dequant: length mismatch"));
     }
+    if !(8..=16).contains(&bit_depth) {
+        return Err(Error::invalid(
+            "evc dequant: expected an 8 to 16 bit component",
+        ));
+    }
+    let transform = InverseTransform::new(dst.len(), n_tb_w, n_tb_h, tr_type_hor, tr_type_ver)?;
     // qP is Qp′ (eqs. 1050-1052): QpY/QpC plus the bit-depth offset
     // 6 * (BitDepth − 8), so the legal ceiling grows with depth
     // (51 + 48 at the §7.4.3.1 16-bit maximum).
@@ -192,29 +190,17 @@ fn scale_and_inverse_transform_typed(
     let level_scale = level_scale * COEFFICIENT_SCALE;
     let level_shift = qp / 6;
     let one_shl = 1i32 << (bd_shift - 1);
-    let mut scaled = vec![0i32; n_tb_w * n_tb_h];
-    for (idx, &lvl) in levels.iter().enumerate() {
+    for (out, &lvl) in dst.iter_mut().zip(levels) {
         // (TransCoeffLevel * levelScale[qP%6]) << (qP/6) * rectNorm
         // + (1 << (bdShift - 1))) >> bdShift, clipped to [-32768, 32767].
         let raw = ((lvl as i64) * (level_scale as i64)) << level_shift;
         let v = (raw * (rect as i64) + (one_shl as i64)) >> bd_shift;
         let clipped = v.clamp(-32768, 32767) as i32;
-        scaled[idx] = clipped;
+        *out = clipped;
     }
     // Step 2: inverse transform (cascaded 1-D matrix mul, eq. 1062;
     // the §8.7.4.1 step-2 eq. 1060/1061 intermediate rides inside).
-    if tr_type_hor == 0 && tr_type_ver == 0 {
-        inverse_transform(&mut scaled, n_tb_w, n_tb_h, sps_iqt_flag)?;
-    } else {
-        inverse_transform_ats(
-            &mut scaled,
-            n_tb_w,
-            n_tb_h,
-            tr_type_hor,
-            tr_type_ver,
-            sps_iqt_flag,
-        )?;
-    }
+    transform.apply(dst, sps_iqt_flag);
     // Step 3: final renormalisation per eq. 1055 with the §8.7.2 step-3
     // bdShift — eq. 1053 (`(20 − BitDepth) + 7`) under
     // `sps_iqt_flag == 0`, eq. 1054 (`20 − BitDepth`) under `== 1` (the
@@ -225,8 +211,8 @@ fn scale_and_inverse_transform_typed(
         (20 - bit_depth) + 7
     };
     let one_shl_post = 1i32 << (bd_shift_post - 1);
-    for (out, &v) in dst.iter_mut().zip(scaled.iter()) {
-        *out = ((i64::from(v) + i64::from(one_shl_post)) >> bd_shift_post) as i32;
+    for out in dst.iter_mut() {
+        *out = ((i64::from(*out) + i64::from(one_shl_post)) >> bd_shift_post) as i32;
     }
     Ok(())
 }
@@ -234,6 +220,25 @@ fn scale_and_inverse_transform_typed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_transforms_preserve_the_destination() {
+        for (w, h, depth, kind) in [
+            (usize::MAX, 4, 8, 0),
+            (2, 8, 8, 1),
+            (4, 4, 16, 3),
+            (4, 4, 7, 0),
+            (4, 4, 17, 0),
+            (8, 8, 10, 0),
+        ] {
+            let mut dst = [15; 16];
+            let got = scale_and_inverse_transform_typed(
+                &[17; 16], &mut dst, w, h, 18, depth, kind, 0, true,
+            );
+            assert!(got.is_err());
+            assert_eq!(dst, [15; 16]);
+        }
+    }
 
     #[test]
     fn baseline_chroma_steps_match_conformance_quantizers() {
