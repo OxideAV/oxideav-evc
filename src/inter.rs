@@ -48,9 +48,8 @@
 
 use oxideav_core::{Error, Result};
 
-/// A 2-D luma motion vector in 1/4-pel resolution (signed 16-bit per
-/// component). After §8.5.2.9 conversion the same vector lives at 1/16
-/// luma-pel resolution; we never represent the intermediate state.
+/// A luma motion vector. The stored motion field uses quarter samples.
+/// Affine sampling and decoder-side refinement use sixteenth samples.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MotionVector {
     pub x: i32,
@@ -71,6 +70,12 @@ impl MotionVector {
         let x = wrap16(self.x.wrapping_add(mvd.x));
         let y = wrap16(self.y.wrapping_add(mvd.y));
         Self { x, y }
+    }
+
+    /// Convert a sixteenth-sample vector to quarter samples (§8.5.2.8).
+    /// Arithmetic shifts discard the fractional bits even for negative MVs.
+    pub fn sixteenth_to_quarter(&self) -> Self {
+        Self::quarter_pel(self.x >> 2, self.y >> 2)
     }
 
     /// Convert from 1/4-pel to 1/16-pel (luma reference grid). Eq. 680/681.

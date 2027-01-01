@@ -6702,8 +6702,8 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
     let cbf_luma = cbf_luma_any;
     // Stamp the deblocking side-info for this inter CU. We record the
     // MVs (1/4-pel units) and ref_idx 0 / -1 per slot. An affine CU
-    // stamps each subblock with its own §8.5.3.7 field vector (rounded
-    // 1/16 → 1/4 pel via the §8.5.3.10 rule) so the spatial-neighbour /
+    // stamps each subblock with its own §8.5.3.7 field vector (converted
+    // 1/16 → 1/4 pel via §8.5.2.8) so the spatial-neighbour /
     // collocated readers observe the dense motion field.
     match &motion {
         CuMotion::Translational(_) | CuMotion::MergeTranslational(_) => {
@@ -7153,7 +7153,7 @@ fn stamp_affine_side_info(
                 } else if a.motion_model_idc == 2 && sx == 0 && sy == num_sb_y - 1 {
                     list.control_points[2]
                 } else {
-                    crate::inter::round_motion_vector(list.field.at(sx, sy).luma, 2, 0)
+                    list.field.at(sx, sy).luma.sixteenth_to_quarter()
                 };
                 (mv, list.ref_idx as i8)
             };
@@ -16052,6 +16052,21 @@ mod tests {
     }
 
     #[test]
+    fn affine_neighbours_discard_fractional_bits_after_sampling() {
+        let p = MotionVector::quarter_pel;
+        let l0 = [p(0, -24), p(9, -24), p(0, -7)];
+        let motion =
+            AffineCuMotion::from_control_points(16, 16, 3, 1, [Some((0, l0)), None]).unwrap();
+        let field = &motion.l0.as_ref().unwrap().field;
+        // At (12,12) sampling uses (6.75,-11.25) quarter samples.
+        assert_eq!(field.at(1, 1).luma, MotionVector { x: 27, y: -45 });
+        let mut grid = SideInfoGrid::new(16, 16);
+        stamp_affine_side_info(&mut grid, &motion, 0, 0, 16, 16, 0, 22);
+        let cell = grid.at(3, 3);
+        assert_eq!((cell.mv_l0_x, cell.mv_l0_y), (6, -12));
+    }
+
+    #[test]
     fn affine_control_points_cover_whole_subblocks_in_both_lists() {
         // Steep vertical gradients force 8×8 subblocks, each spanning
         // four motion-grid cells. Nonzero slopes on both axes make
@@ -16367,9 +16382,7 @@ mod tests {
         let nb = affine_neighbour_from_grid(&stats.side_info, 15, 15);
         assert!(nb.available_flag);
         let cps = crate::affine::inherited_cp_mvs(16, 0, 16, 16, 2, 32, nb.src_l0);
-        let cp_mv = [cps[0], cps[1], MotionVector::default()];
-        let field = crate::affine::affine_subblock_mvs(16, 16, 2, &cp_mv, 2, 2);
-        let expect0 = crate::inter::round_motion_vector(field.at(0, 0).luma, 2, 0);
+        let expect0 = cps[0];
         assert_eq!(
             (cu1.mv_l0_x, cu1.mv_l0_y),
             (expect0.x, expect0.y),

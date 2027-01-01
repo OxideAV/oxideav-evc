@@ -774,15 +774,13 @@ fn two_corner_const(
             return None;
         }
         let cp1 = if derive_cp1.is_some() {
-            // eqs. 828/829 — derive top-right from top-left (m0) and
-            // bottom-left (m1) of a 4-param model.
-            // shift = 7 + Log2(cbWidth) − Log2(cbHeight / cbWidth)
-            //       = 7 + log2_w − (log2_h − log2_w) = 7 + 2*log2_w − log2_h.
-            let shift = 7 + 2 * log2_w - log2_h;
-            // A wide block can require more than 32 bits before rounding.
-            // The signed 16-bit endpoints are exactly representable on the
-            // 7-bit fractional grid, so clipping there before the monotone
-            // §8.5.3.10 rounding gives the same result as eqs. 834/835.
+            // Rotate the left-edge displacement and project it onto the
+            // top edge. The four-parameter model (§8.5.3.9) scales by
+            // width / height. Reading the extra width divisor in the 2020
+            // printing of (828–829) literally would magnify even a square
+            // block's displacement by its width.
+            let shift = 7 + log2_w - log2_h;
+            // Saturate on the fixed-point grid before rounding.
             let component = |base: i32, a: i32, b: i32| {
                 let value = (i64::from(base) << 7) + ((i64::from(a) - i64::from(b)) << shift);
                 value.clamp(i64::from(i16::MIN) << 7, i64::from(i16::MAX) << 7) as i32
@@ -1206,30 +1204,28 @@ mod tests {
         assert_eq!(c5.l0.cp_mv[1], mv(12, 22));
     }
 
-    /// Const6 (corners 0,2) derives cp[1] from the 4-param affine model
-    /// (eqs. 828/829). For a square block (cbW == cbH) the shift is
-    /// 7 + 2·log2W − log2H = 7 + log2W, and rounding by 7 brings it back.
     #[test]
-    fn const6_model_derivation_square() {
+    fn const6_projects_left_edge_motion_onto_the_top_edge() {
         let mut corners = AffineCorners::default();
         corners.corner[0] = corner(true, true, 0, mv(10, 20));
         corners.corner[2] = corner(true, true, 0, mv(14, 26));
-        let consts = constructed_merge_candidates(&corners, 16, 16);
-        let c6 = consts[5].expect("Const6 available");
-        assert_eq!(c6.motion_model_idc, 1);
-        assert_eq!(c6.l0.cp_mv[0], mv(10, 20));
-        // shift = 7 + 2*4 − 4 = 11.
-        // cp1x_pre = (10<<7) + ((26−20)<<11) = 1280 + 12288 = 13568
-        // round(13568, 7) = (13568 + 64 − 1) >> 7 = 13631 >> 7 = 106
-        // cp1y_pre = (20<<7) − ((14−10)<<11) = 2560 − 8192 = −5632
-        // round(−5632,7) = (−5632 + 64 − 0) >> 7 = −5568 >> 7 = −44
-        assert_eq!(c6.l0.cp_mv[1], mv(106, -44));
+        // A quarter turn maps (4, 6) to (6, -4). Only the aspect ratio
+        // changes its scale. A half-way result rounds towards zero.
+        for (w, h, expected) in [
+            (16, 16, mv(16, 16)),
+            (32, 32, mv(16, 16)),
+            (16, 64, mv(11, 19)),
+            (64, 16, mv(34, 4)),
+        ] {
+            let c6 = constructed_merge_candidates(&corners, w, h)[5].unwrap();
+            assert_eq!(c6.motion_model_idc, 1);
+            assert_eq!(c6.l0.cp_mv[0], mv(10, 20));
+            assert_eq!(c6.l0.cp_mv[1], expected, "{w}x{h}");
+        }
     }
 
     #[test]
     fn const6_wide_block_clips_after_control_point_completion() {
-        // At 64×16 the corner difference is shifted by 15. The sum with
-        // the top-left term can exceed i32 even for signed 16-bit MVs.
         for (start, end) in [(32767, -32768), (-32768, 32767)] {
             let mut corners = AffineCorners::default();
             corners.corner[0] = corner(true, true, 0, mv(start, end));
