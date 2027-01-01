@@ -6,8 +6,8 @@ Pure-Rust encoder and decoder for MPEG-5 Essential Video Coding (EVC,
 ISO/IEC 23094-1). The crate can run standalone or register with
 [OxideAV](https://github.com/OxideAV/oxideav-workspace).
 
-**Interoperability is partial.** The decoder passes 105 of the 223
-external conformance cases tested, including 41 with multiple pictures.
+**Interoperability is partial.** The decoder passes 108 of the 223
+external conformance cases tested, including 44 with multiple pictures.
 Some streams still produce incorrect samples. An independent decoder
 matched the default inter fixtures at 8 and 10 bits. Enabling
 QP-dependent initialization can still cause inter pictures to diverge.
@@ -45,7 +45,7 @@ The implementation includes Baseline intra prediction and motion
 compensation, binary and ternary splits, advanced motion prediction,
 extended intra prediction, intra block copy, adaptive transforms,
 deblocking and loop filters. All 223 ISO cases produced the expected
-picture count and matched the first picture. In 118 cases, one or more
+picture count and matched the first picture. In 115 cases, one or more
 later pictures differed from the reference.
 
 For implementation details, start with `src/decoder.rs` for the picture
@@ -57,8 +57,8 @@ syntax element, including when default initialization is selected.
 
 | Corpus | All pictures matched | First picture matched |
 | --- | ---: | ---: |
-| First edition | 49 / 99 | 99 / 99 |
-| Amendment 1 | 56 / 124 | 124 / 124 |
+| First edition | 50 / 99 | 99 / 99 |
+| Amendment 1 | 58 / 124 | 124 / 124 |
 
 Each edition counts separately, including cases present in both.
 The first-edition run uses `decoder::EvcDecoder::new_with_legacy_htdf()`

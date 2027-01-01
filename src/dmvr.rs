@@ -239,6 +239,23 @@ pub fn bilinear_pred_plane(
     sb_h: i32,
     bit_depth: u32,
 ) -> PredPlane {
+    bilinear_plane(refp, x_sb, y_sb, mv_quarter, sb_w, sb_h, bit_depth, true)
+}
+
+// Keep the equation-level helper above available with the exact rounding
+// printed in §8.5.5.2.2. The 10-bit conformance pictures use a truncated
+// single-axis search signal. The two-axis filter still rounds once.
+#[allow(clippy::too_many_arguments)]
+fn bilinear_plane(
+    refp: crate::inter::RefPictureView<'_>,
+    x_sb: i32,
+    y_sb: i32,
+    mv_quarter: crate::inter::MotionVector,
+    sb_w: i32,
+    sb_h: i32,
+    bit_depth: u32,
+    round_single_axis: bool,
+) -> PredPlane {
     let mv_lt = mv_quarter.quarter_to_sixteenth();
     // eqs. 989/990.
     let mv_ls_x = mv_lt.x - 16 * SR_RANGE;
@@ -269,13 +286,21 @@ pub fn bilinear_pred_plane(
                 // eq. 1013 — horizontal-only.
                 let f = fb_l(frac_x);
                 let shift2 = bd - 4;
-                let offset2 = 1 << (shift2 - 1);
+                let offset2 = if round_single_axis {
+                    1 << (shift2 - 1)
+                } else {
+                    0
+                };
                 (f[0] * fetch(xi, yi) + f[1] * fetch(xi + 1, yi) + offset2) >> shift2
             } else if frac_x == 0 {
                 // eq. 1014 — vertical-only.
                 let f = fb_l(frac_y);
                 let shift2 = bd - 4;
-                let offset2 = 1 << (shift2 - 1);
+                let offset2 = if round_single_axis {
+                    1 << (shift2 - 1)
+                } else {
+                    0
+                };
                 (f[0] * fetch(xi, yi) + f[1] * fetch(xi, yi + 1) + offset2) >> shift2
             } else {
                 // eqs. 1015-1017 — separable two-tap, offset3 = 0.
@@ -302,8 +327,14 @@ pub fn dmvr_subblock_geometry(n_cb_w: u32, n_cb_h: u32) -> (u32, u32, u32, u32) 
     (num_sb_x, num_sb_y, sb_w, sb_h)
 }
 
-/// §8.5.5 end-to-end for one subblock over real reference pictures:
-/// build both lists' §8.5.5.2 bilinear prediction planes from the
+/// Refine one subblock over real reference pictures (§8.5.5).
+///
+/// The 10-bit search truncates single-axis bilinear predictions. Adding
+/// the half-unit from equations 1013–1014 changes the SAD minimum on the
+/// DMVR_B conformance sequence. [`bilinear_pred_plane`] exposes the
+/// equations with that rounding term for callers that need it.
+///
+/// Build both lists' §8.5.5.2 bilinear prediction planes from the
 /// 1/4-pel `mvL0` / `mvL1` and run the §8.5.5.1 refinement. Returns the
 /// delta motion vector `dMvL0` in 1/16-pel units (the caller forms
 /// `refMvLX = ( mvLX << 2 ) ± dMvL0`, eqs. 395-397).
@@ -319,8 +350,27 @@ pub fn refine_subblock_from_refs(
     sb_h: i32,
     bit_depth: u32,
 ) -> [i32; 2] {
-    let p0 = bilinear_pred_plane(ref_l0, x_sb, y_sb, mv_l0_quarter, sb_w, sb_h, bit_depth);
-    let p1 = bilinear_pred_plane(ref_l1, x_sb, y_sb, mv_l1_quarter, sb_w, sb_h, bit_depth);
+    let round = bit_depth != 10;
+    let p0 = bilinear_plane(
+        ref_l0,
+        x_sb,
+        y_sb,
+        mv_l0_quarter,
+        sb_w,
+        sb_h,
+        bit_depth,
+        round,
+    );
+    let p1 = bilinear_plane(
+        ref_l1,
+        x_sb,
+        y_sb,
+        mv_l1_quarter,
+        sb_w,
+        sb_h,
+        bit_depth,
+        round,
+    );
     refine_subblock_mv(&p0, &p1, sb_w, sb_h).0
 }
 
@@ -523,6 +573,21 @@ mod tests {
                 let expect = (32 * a + 32 * b + 8) >> 4;
                 assert_eq!(p.at(xl, yl), expect, "({xl},{yl})");
             }
+        }
+    }
+
+    #[test]
+    fn ten_bit_search_keeps_two_axis_rounding_only() {
+        use crate::inter::MotionVector;
+        // Half a sample between an even value and the next odd value.
+        let y: Vec<u16> = (0..32 * 32).map(|i| 400 + i % 2 + i / 32 % 2).collect();
+        let picture = view(&y, &[], &[]);
+        for (x, y) in [(2, 0), (0, 2), (1, 1)] {
+            let mv = MotionVector { x, y };
+            let printed = bilinear_pred_plane(picture, 8, 8, mv, 4, 4, 10);
+            let search = bilinear_plane(picture, 8, 8, mv, 4, 4, 10, false);
+            assert_eq!(printed.at(2, 2), 401);
+            assert_eq!(search.at(2, 2), if x * y == 0 { 400 } else { 401 });
         }
     }
 

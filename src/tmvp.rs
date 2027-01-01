@@ -671,20 +671,17 @@ pub fn collocated_mv_from_side_info(
     let l1_valid = cell.ref_idx_l1 != -1;
     // §8.5.1 NOTE — the collocated readers consume the *refined* motion
     // `refMvLX = ( mvLX << 2 ) + delta` (eqs. 396/397/400; delta is 0 on
-    // every non-DMVR cell), rounded from the 1/16-pel refined vector back
-    // onto the grid's 1/4-pel unit via the §8.5.3.10 rule.
+    // every non-DMVR cell). The §8.5.2.8 conversion to the grid's quarter
+    // samples discards two bits after adding the signed refinement.
     let refined = |mv_x: i32, mv_y: i32, dx: i32, dy: i32| -> MotionVector {
         if dx == 0 && dy == 0 {
             return MotionVector::quarter_pel(mv_x, mv_y);
         }
-        crate::inter::round_motion_vector(
-            MotionVector {
-                x: (mv_x << 2) + dx,
-                y: (mv_y << 2) + dy,
-            },
-            2,
-            0,
-        )
+        MotionVector {
+            x: (mv_x << 2) + dx,
+            y: (mv_y << 2) + dy,
+        }
+        .sixteenth_to_quarter()
     };
     CollocatedMv {
         pred_flag_l0: l0_valid,
@@ -1138,6 +1135,36 @@ mod tests {
         assert_eq!(col.ref_idx_l0, 0);
         assert_eq!(col.ref_idx_l1, -1);
         assert_eq!(col.mv_l0, MotionVector::quarter_pel(12, -4));
+    }
+
+    #[test]
+    fn collocated_refinement_discards_low_bits_on_both_lists() {
+        use crate::deblock::{CuPredMode, CuSideInfo, SideInfoGrid};
+        let mut grid = SideInfoGrid::new(16, 16);
+        grid.stamp_block(
+            0,
+            0,
+            16,
+            16,
+            CuSideInfo {
+                pred_mode: CuPredMode::Inter,
+                mv_l0_x: 3,
+                mv_l0_y: -4,
+                mv_l1_x: -3,
+                mv_l1_y: 4,
+                ref_idx_l0: 0,
+                ref_idx_l1: 0,
+                ..Default::default()
+            },
+        );
+        grid.stamp_ref_mv_delta(0, 0, 8, 8, (3, -1), (-3, 1));
+        let col = collocated_mv_from_side_info(&grid, 4, 4);
+        assert_eq!(col.mv_l0, MotionVector::quarter_pel(3, -5));
+        assert_eq!(col.mv_l1, MotionVector::quarter_pel(-4, 4));
+        assert_eq!(
+            collocated_mv_from_side_info(&grid, 12, 12).mv_l0,
+            MotionVector::quarter_pel(3, -4)
+        );
     }
 
     /// Intra / IBC and out-of-grid cells read invalid (both lists off).
