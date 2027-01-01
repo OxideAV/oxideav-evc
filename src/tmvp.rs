@@ -511,7 +511,6 @@ pub(crate) enum TmvpSource {
     #[default]
     PerList,
     Assigned {
-        picture_list: u8,
         source_list: u8,
     },
 }
@@ -520,7 +519,6 @@ impl TmvpSource {
     pub(crate) fn from_header(header: &crate::slice_header::SliceHeader) -> Self {
         if header.temporal_mvp_assigned_flag {
             Self::Assigned {
-                picture_list: header.col_pic_list_idx,
                 source_list: header.col_source_mvp_list_idx,
             }
         } else {
@@ -529,36 +527,28 @@ impl TmvpSource {
     }
 
     pub(crate) fn select(self, mut cell: CollocatedCell) -> CollocatedCell {
-        let Self::Assigned {
-            picture_list,
-            source_list,
-        } = self
-        else {
+        let Self::Assigned { source_list } = self else {
             return cell;
         };
+        // col_pic_list_idx has already selected ColPic in the DPB. The
+        // assigned *source* inside it supplies both outputs (§8.5.2.3.4).
+        // Even a unidirectional block supplies two predictors. They share
+        // a reference POC (502), but have independent target distances (501).
         let mv = &mut cell.mv;
-        // The picture-list prediction flag gates the whole assignment.
-        // A missing source is also unavailable, even when the other
-        // list has a valid vector.
-        let valid = |list| match list {
-            0 => mv.pred_flag_l0 && mv.ref_idx_l0 >= 0,
-            1 => mv.pred_flag_l1 && mv.ref_idx_l1 >= 0,
-            _ => false,
-        };
-        if !valid(picture_list) || !valid(source_list) {
-            return CollocatedCell::default();
-        }
-        // Retain the initial per-output invalid-reference gate. Only a
-        // valid opposite list can inherit the source's vector and eq. 502
-        // reference. Its own eq. 501 distance is applied during scaling.
-        if source_list == 0 && valid(1) {
-            mv.mv_l1 = mv.mv_l0;
-            mv.ref_idx_l1 = mv.ref_idx_l0;
-            cell.col_ref_l1_poc = cell.col_ref_l0_poc;
-        } else if source_list == 1 && valid(0) {
-            mv.mv_l0 = mv.mv_l1;
-            mv.ref_idx_l0 = mv.ref_idx_l1;
-            cell.col_ref_l0_poc = cell.col_ref_l1_poc;
+        match source_list {
+            0 if mv.pred_flag_l0 && mv.ref_idx_l0 >= 0 => {
+                mv.pred_flag_l1 = true;
+                mv.mv_l1 = mv.mv_l0;
+                mv.ref_idx_l1 = mv.ref_idx_l0;
+                cell.col_ref_l1_poc = cell.col_ref_l0_poc;
+            }
+            1 if mv.pred_flag_l1 && mv.ref_idx_l1 >= 0 => {
+                mv.pred_flag_l0 = true;
+                mv.mv_l0 = mv.mv_l1;
+                mv.ref_idx_l0 = mv.ref_idx_l1;
+                cell.col_ref_l0_poc = cell.col_ref_l1_poc;
+            }
+            _ => return CollocatedCell::default(),
         }
         cell
     }
@@ -760,28 +750,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn assigned_source_requires_both_the_picture_and_source_lists() {
-        let cell = CollocatedCell {
-            mv: CollocatedMv {
-                pred_flag_l0: true,
-                ref_idx_l0: 1,
-                ref_idx_l1: -1,
-                mv_l0: MotionVector::quarter_pel(5, -2),
-                ..Default::default()
-            },
-            col_ref_l0_poc: 3,
-            ..Default::default()
-        };
-        let select = |picture_list, source_list| {
-            TmvpSource::Assigned {
-                picture_list,
-                source_list,
+    fn assigned_unidirectional_source_scales_to_both_current_lists() {
+        let vector = MotionVector::quarter_pel(14, -8);
+        for source_list in [0, 1] {
+            let cell = CollocatedCell {
+                mv: CollocatedMv {
+                    pred_flag_l0: source_list == 0,
+                    pred_flag_l1: source_list == 1,
+                    ref_idx_l0: if source_list == 0 { 1 } else { -1 },
+                    ref_idx_l1: if source_list == 1 { 1 } else { -1 },
+                    mv_l0: if source_list == 0 {
+                        vector
+                    } else {
+                        MotionVector::default()
+                    },
+                    mv_l1: if source_list == 1 {
+                        vector
+                    } else {
+                        MotionVector::default()
+                    },
+                },
+                col_ref_l0_poc: if source_list == 0 { 2 } else { 0 },
+                col_ref_l1_poc: if source_list == 1 { 2 } else { 0 },
+            };
+            assert_eq!(TmvpSource::PerList.select(cell), cell);
+            let missing = TmvpSource::Assigned {
+                source_list: 1 - source_list,
+            };
+            assert_eq!(missing.select(cell), CollocatedCell::default());
+            let selected = TmvpSource::Assigned { source_list }.select(cell);
+            let poc = PocInputs {
+                curr_poc: 6,
+                ref_l0_poc: 2,
+                ref_l1_poc: 10,
+                col_pic_poc: 10,
             }
-            .select(cell)
-        };
-        assert_eq!(select(0, 0), cell, "a missing output list stays absent");
-        assert_eq!(select(0, 1), CollocatedCell::default());
-        assert_eq!(select(1, 0), CollocatedCell::default());
+            .derive(selected.col_ref_l0_poc, selected.col_ref_l1_poc);
+            let result = tmvp_collocated_mv(selected.mv, poc, 32, 32, bounds());
+            assert_eq!(result.available, AvailableFlagCol::Both);
+            assert_eq!(result.mvp_l0, MotionVector::quarter_pel(7, -4));
+            assert_eq!(result.mvp_l1, MotionVector::quarter_pel(-7, 4));
+        }
     }
 
     fn bounds() -> PicBounds {

@@ -1913,10 +1913,7 @@ mod tests {
         assert_eq!(col.ref_pocs_l0, &[0, 16]);
         assert_eq!(col.ref_pocs_l1, &[0, 16]);
 
-        let assigned = TmvpSource::Assigned {
-            picture_list: 1,
-            source_list: 1,
-        };
+        let assigned = TmvpSource::Assigned { source_list: 1 };
         let col = entry.collocated_inputs(&sps, assigned).unwrap();
         assert_eq!(col.ref_pocs_l1, &[16, 0]);
 
