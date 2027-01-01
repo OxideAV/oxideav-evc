@@ -1041,148 +1041,124 @@ pub fn derive_alf_classification_with(
     blk_height: usize,
     bit_depth: u32,
 ) -> AlfClassification {
-    // --- Step 1: gradients over the [−2, blk+1] halo (eq. 1289-1292). ---
-    //
-    // We index gradient arrays by an offset so x, y can run from −2.
-    let gw = blk_width + 4; // x: −2 .. blk_width + 1
-    let gh = blk_height + 4; // y: −2 .. blk_height + 1
-    let g_index = |gx: i32, gy: i32| -> usize { ((gy + 2) as usize) * gw + ((gx + 2) as usize) };
-
-    let mut filt_h = vec![0i32; gw * gh];
-    let mut filt_v = vec![0i32; gw * gh];
-    let mut filt_d0 = vec![0i32; gw * gh];
-    let mut filt_d1 = vec![0i32; gw * gh];
-
-    for gy in -2..(blk_height as i32 + 2) {
-        for gx in -2..(blk_width as i32 + 2) {
-            let c = sample(gx, gy) << 1;
-            let l = sample(gx - 1, gy);
-            let r = sample(gx + 1, gy);
-            let u = sample(gx, gy - 1);
-            let d = sample(gx, gy + 1);
-            let ul = sample(gx - 1, gy - 1);
-            let dr = sample(gx + 1, gy + 1);
-            let ur = sample(gx + 1, gy - 1);
-            let dl = sample(gx - 1, gy + 1);
-            let idx = g_index(gx, gy);
-            filt_h[idx] = (c - l - r).abs();
-            filt_v[idx] = (c - u - d).abs();
-            filt_d0[idx] = (c - ul - dr).abs();
-            filt_d1[idx] = (c - ur - dl).abs();
-        }
-    }
-
-    // --- Step 2: per-4×4-subblock window sums (eq. 1293-1297). ---
-    //
-    // Subblock grid: sx = 0..(blkWidth − 1) >> 2, sy = 0..(blkHeight − 1) >> 2.
-    let sub_w = blk_width.div_ceil(4);
-    let sub_h = blk_height.div_ceil(4);
-    let s_index = |sx: usize, sy: usize| -> usize { sy * sub_w + sx };
-
-    let mut sum_h = vec![0i32; sub_w * sub_h];
-    let mut sum_v = vec![0i32; sub_w * sub_h];
-    let mut sum_d0 = vec![0i32; sub_w * sub_h];
-    let mut sum_d1 = vec![0i32; sub_w * sub_h];
-    let mut sum_of_hv = vec![0i32; sub_w * sub_h];
-
-    for sy in 0..sub_h {
-        for sx in 0..sub_w {
-            let (mut sh, mut sv, mut sd0, mut sd1) = (0i32, 0i32, 0i32, 0i32);
-            for j in -2i32..=5 {
-                for i in -2i32..=5 {
-                    // A partial 4×4 group must stay within the gradient halo.
-                    let gx = ((sx as i32) * 4 + i).min(blk_width as i32 + 1);
-                    let gy = ((sy as i32) * 4 + j).min(blk_height as i32 + 1);
-                    let idx = g_index(gx, gy);
-                    sh += filt_h[idx];
-                    sv += filt_v[idx];
-                    sd0 += filt_d0[idx];
-                    sd1 += filt_d1[idx];
-                }
-            }
-            let si = s_index(sx, sy);
-            sum_h[si] = sh;
-            sum_v[si] = sv;
-            sum_d0[si] = sd0;
-            sum_d1[si] = sd1;
-            sum_of_hv[si] = sh + sv;
-        }
-    }
-
-    // --- Steps 3-5: per-sample dir / avgVar / filtIdx / transposeIdx. ---
     let mut filt_idx = vec![0u8; blk_width * blk_height];
     let mut transpose_idx = vec![0u8; blk_width * blk_height];
-    let hv_shift = bit_depth.saturating_sub(2);
-
-    for y in 0..blk_height {
-        for x in 0..blk_width {
-            let si = s_index(x >> 2, y >> 2);
-            let s_h = sum_h[si];
-            let s_v = sum_v[si];
-            let s_d0 = sum_d0[si];
-            let s_d1 = sum_d1[si];
-
-            // dirHV / hv1 / hv0 (eq. 1298-1303).
-            let (hv1, hv0, dir_hv) = if s_v > s_h {
-                (s_v, s_h, 1u8)
-            } else {
-                (s_h, s_v, 3u8)
-            };
-
-            // dirD / d1 / d0 (eq. 1304-1309).
-            let (d1, d0, dir_d) = if s_d0 > s_d1 {
-                (s_d0, s_d1, 0u8)
-            } else {
-                (s_d1, s_d0, 2u8)
-            };
-
-            // hvd1 / hvd0 and the diagonal-vs-HV branch (eq. 1310-1314).
-            // BOUNDARY_E uses signed 32-bit products for Main profile.
-            // Overflow changes the selected direction on steep edges.
-            // Keep the widened comparison for higher sample depths.
-            let diag_dominant = if bit_depth == 10 {
-                d1.wrapping_mul(hv0) > hv1.wrapping_mul(d0)
-            } else {
-                i64::from(d1) * i64::from(hv0) > i64::from(hv1) * i64::from(d0)
-            };
-            let (hvd1, hvd0) = if diag_dominant { (d1, d0) } else { (hv1, hv0) };
-            let dir1 = if diag_dominant { dir_d } else { dir_hv };
-            let dir2 = if diag_dominant { dir_hv } else { dir_d };
-            // Check the larger ratio first. Testing the 2:1 threshold
-            // first in eq. 1314 makes both strong classes unreachable.
-            let dir_s = if hvd1 * 2 > 9 * hvd0 {
-                2u8
-            } else if hvd1 > 2 * hvd0 {
-                1u8
-            } else {
-                0u8
-            };
-
-            // avgVar (eq. 1315-1316).
-            let var_in = ((sum_of_hv[si] >> hv_shift).clamp(0, 15)) as usize;
-            let avg_var = ALF_VAR_TAB[var_in];
-
-            // transposeIdx (eq. 1317-1318).
-            let t = ALF_TRANSPOSE_TABLE[(dir1 as usize) * 2 + ((dir2 >> 1) as usize)];
-
-            // filtIdx (eq. 1319-1320).
-            let mut fidx = avg_var as i32;
-            if dir_s != 0 {
-                fidx += (((dir1 & 0x1) << 1) as i32 + dir_s as i32) * 5;
+    visit_classes(
+        sample,
+        blk_width,
+        blk_height,
+        bit_depth,
+        |x, y, class, transpose| {
+            for row in y..(y + 4).min(blk_height) {
+                let start = row * blk_width + x;
+                let end = start + (blk_width - x).min(4);
+                filt_idx[start..end].fill(class);
+                transpose_idx[start..end].fill(transpose);
             }
-
-            let out = y * blk_width + x;
-            filt_idx[out] = fidx as u8;
-            transpose_idx[out] = t;
-        }
-    }
-
+        },
+    );
     AlfClassification {
         blk_width,
         blk_height,
         filt_idx,
         transpose_idx,
     }
+}
+
+/// The 8×8 windows advance four samples at a time. Sum each 4×4
+/// quadrant once and combine two neighbouring columns across two
+/// successive rows. The only scratch space is one row of quadrants.
+fn visit_classes(
+    sample: impl Fn(i32, i32) -> i32,
+    width: usize,
+    height: usize,
+    bit_depth: u32,
+    mut visit: impl FnMut(usize, usize, u8, u8),
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let mut prev = vec![[0i32; 4]; width.div_ceil(4) + 1];
+    for sy in 0..=height.div_ceil(4) {
+        let mut left = [0; 4];
+        for (sx, above) in prev.iter_mut().enumerate() {
+            let mut cell = [0i32; 4];
+            for j in 0..4 {
+                // Repeat the last gradient at a partial right or bottom group.
+                let y = (4 * sy + j).min(height + 3) as i32 - 2;
+                for i in 0..4 {
+                    let x = (4 * sx + i).min(width + 3) as i32 - 2;
+                    let v = sample(x, y) * 2;
+                    cell[0] += (v - sample(x - 1, y) - sample(x + 1, y)).abs();
+                    cell[1] += (v - sample(x, y - 1) - sample(x, y + 1)).abs();
+                    cell[2] += (v - sample(x - 1, y - 1) - sample(x + 1, y + 1)).abs();
+                    cell[3] += (v - sample(x + 1, y - 1) - sample(x - 1, y + 1)).abs();
+                }
+            }
+            let right = std::array::from_fn(|i| cell[i] + above[i]);
+            *above = cell;
+            if sx > 0 && sy > 0 {
+                let sums = std::array::from_fn(|i| left[i] + right[i]);
+                let (class, transpose) = classify(sums, bit_depth);
+                visit((sx - 1) * 4, (sy - 1) * 4, class, transpose);
+            }
+            left = right;
+        }
+    }
+}
+
+fn classify([s_h, s_v, s_d0, s_d1]: [i32; 4], bit_depth: u32) -> (u8, u8) {
+    let hv_shift = bit_depth.saturating_sub(2);
+    // dirHV / hv1 / hv0 (eq. 1298-1303).
+    let (hv1, hv0, dir_hv) = if s_v > s_h {
+        (s_v, s_h, 1u8)
+    } else {
+        (s_h, s_v, 3u8)
+    };
+
+    // dirD / d1 / d0 (eq. 1304-1309).
+    let (d1, d0, dir_d) = if s_d0 > s_d1 {
+        (s_d0, s_d1, 0u8)
+    } else {
+        (s_d1, s_d0, 2u8)
+    };
+
+    // hvd1 / hvd0 and the diagonal-vs-HV branch (eq. 1310-1314).
+    // BOUNDARY_E uses signed 32-bit products for Main profile.
+    // Overflow changes the selected direction on steep edges.
+    // Keep the widened comparison for higher sample depths.
+    let diag_dominant = if bit_depth == 10 {
+        d1.wrapping_mul(hv0) > hv1.wrapping_mul(d0)
+    } else {
+        i64::from(d1) * i64::from(hv0) > i64::from(hv1) * i64::from(d0)
+    };
+    let (hvd1, hvd0) = if diag_dominant { (d1, d0) } else { (hv1, hv0) };
+    let dir1 = if diag_dominant { dir_d } else { dir_hv };
+    let dir2 = if diag_dominant { dir_hv } else { dir_d };
+    // Check the larger ratio first. Testing the 2:1 threshold
+    // first in eq. 1314 makes both strong classes unreachable.
+    let dir_s = if hvd1 * 2 > 9 * hvd0 {
+        2u8
+    } else if hvd1 > 2 * hvd0 {
+        1u8
+    } else {
+        0u8
+    };
+
+    // avgVar (eq. 1315-1316).
+    let var_in = (((s_h + s_v) >> hv_shift).clamp(0, 15)) as usize;
+    let avg_var = ALF_VAR_TAB[var_in];
+
+    // transposeIdx (eq. 1317-1318).
+    let t = ALF_TRANSPOSE_TABLE[(dir1 as usize) * 2 + ((dir2 >> 1) as usize)];
+
+    // filtIdx (eq. 1319-1320).
+    let mut fidx = avg_var as i32;
+    if dir_s != 0 {
+        fidx += (((dir1 & 0x1) << 1) as i32 + dir_s as i32) * 5;
+    }
+
+    (fidx as u8, t)
 }
 
 /// Apply the §8.8.4.2 spec luma filtering loop (eq. 1281-1288) to a single
@@ -1571,6 +1547,47 @@ pub fn derive_alf_classification_padded(
     derive_alf_classification_with(|gx, gy| pad.at(gx, gy), blk_w, blk_h, bit_depth)
 }
 
+// Every paired tap lies at equal distances before and after the centre
+// in the flattened padded plane.
+fn tap_offsets<const N: usize>(taps: &[(i32, i32); N], stride: usize) -> [usize; N] {
+    taps.map(|(dy, dx)| (-(dy as isize * stride as isize + dx as isize)) as usize)
+}
+
+fn filter_row<const T: usize>(
+    out: &mut [u16],
+    src: &[i32],
+    center: usize,
+    offsets: &[usize; T],
+    coeff: &[i16],
+    max: i32,
+) {
+    let (groups, tail) = out.as_chunks_mut::<4>();
+    let mut at = center;
+    for group in groups {
+        let mut sum = [256i32; 4];
+        for (&offset, &weight) in offsets.iter().zip(coeff) {
+            let a = &src[at - offset..][..4];
+            let b = &src[at + offset..][..4];
+            for j in 0..4 {
+                sum[j] += i32::from(weight) * (a[j] + b[j]);
+            }
+        }
+        let samples = &src[at..at + 4];
+        for j in 0..4 {
+            group[j] = ((sum[j] + i32::from(coeff[T]) * samples[j]) >> 9).clamp(0, max) as u16;
+        }
+        at += 4;
+    }
+    for dest in tail {
+        let mut sum = 256 + i32::from(coeff[T]) * src[at];
+        for (&offset, &weight) in offsets.iter().zip(coeff) {
+            sum += i32::from(weight) * (src[at - offset] + src[at + offset]);
+        }
+        *dest = (sum >> 9).clamp(0, max) as u16;
+        at += 1;
+    }
+}
+
 /// §8.8.4.1/.2 luma ALF over the per-CTB §8.8.4.5 padded inputs: for
 /// every CTB whose `alf_ctb_flag` is 1, derive the padded input from
 /// the **pre-ALF snapshot**, run the §8.8.4.3 classification over it,
@@ -1604,26 +1621,29 @@ pub fn apply_alf_luma_availability(
             let pad = derive_alf_input(
                 &snapshot, stride, w, h, x_ctb, y_ctb, blk_w, blk_h, 1, 1, avail,
             );
-            let cls = derive_alf_classification_padded(&pad, blk_w, blk_h, bit_depth);
-            for y in 0..blk_h {
-                for x in 0..blk_w {
-                    let filt_idx = cls.filt_idx_at(x, y) as usize;
-                    let transpose_idx = cls.transpose_idx_at(x, y);
-                    let f = alf.luma_filters[filt_idx].coef;
-                    let coef = transpose_luma_coeffs(&f, transpose_idx);
-                    let mut sum: i32 = 0;
-                    for k in 0..12 {
-                        let (dy0, dx0) = LUMA_TAPS[k];
-                        let (dy1, dx1) = LUMA_TAPS_SYM[k];
-                        let s0 = pad.at(x as i32 + dx0, y as i32 + dy0);
-                        let s1 = pad.at(x as i32 + dx1, y as i32 + dy1);
-                        sum += coef[k] as i32 * (s0 + s1);
+            let offsets = tap_offsets(&LUMA_TAPS, pad.stride);
+            visit_classes(
+                |x, y| pad.at(x, y),
+                blk_w,
+                blk_h,
+                bit_depth,
+                |x, y, class, transpose| {
+                    let coef =
+                        transpose_luma_coeffs(&alf.luma_filters[class as usize].coef, transpose);
+                    for row in y..(y + 4).min(blk_h) {
+                        let dst = (y_ctb + row) * stride + x_ctb + x;
+                        let center = (row + 3) * pad.stride + x + 3;
+                        filter_row(
+                            &mut pic.y[dst..dst + (blk_w - x).min(4)],
+                            &pad.data,
+                            center,
+                            &offsets,
+                            &coef,
+                            max_val,
+                        );
                     }
-                    sum += coef[12] as i32 * pad.at(x as i32, y as i32);
-                    let out = ((sum + 256) >> 9).clamp(0, max_val);
-                    pic.y[(y_ctb + y) * stride + (x_ctb + x)] = out as u16;
-                }
-            }
+                },
+            );
         }
     }
 }
@@ -1677,20 +1697,17 @@ pub fn apply_alf_chroma_availability(
                 &snapshot, stride, cw, ch, x_ctb_c, y_ctb_c, blk_w_c, blk_h_c, sub_w, sub_h, avail,
             );
             let dst = if c_idx == 1 { &mut pic.cb } else { &mut pic.cr };
+            let offsets = tap_offsets(&CHROMA_TAPS, pad.stride);
             for y in 0..blk_h_c {
-                for x in 0..blk_w_c {
-                    let mut sum: i32 = 0;
-                    for k in 0..6 {
-                        let (dy0, dx0) = CHROMA_TAPS[k];
-                        let (dy1, dx1) = CHROMA_TAPS_SYM[k];
-                        let s0 = pad.at(x as i32 + dx0, y as i32 + dy0);
-                        let s1 = pad.at(x as i32 + dx1, y as i32 + dy1);
-                        sum += coef[k] as i32 * (s0 + s1);
-                    }
-                    sum += coef[6] as i32 * pad.at(x as i32, y as i32);
-                    let out = ((sum + 256) >> 9).clamp(0, max_val);
-                    dst[(y_ctb_c + y) * stride + (x_ctb_c + x)] = out as u16;
-                }
+                let start = (y_ctb_c + y) * stride + x_ctb_c;
+                filter_row(
+                    &mut dst[start..start + blk_w_c],
+                    &pad.data,
+                    (y + 3) * pad.stride + 3,
+                    &offsets,
+                    coef,
+                    max_val,
+                );
             }
         }
     }
@@ -2225,6 +2242,94 @@ mod tests {
         assert_eq!(pic.y, before.y);
         assert_eq!(pic.cb, before.cb);
         assert_eq!(pic.cr, before.cr);
+    }
+
+    #[test]
+    fn rolling_classes_match_independent_eight_by_eight_windows() {
+        for depth in [8, 10, 12, 16] {
+            for (w, h) in [
+                (1, 1),
+                (2, 7),
+                (3, 5),
+                (4, 4),
+                (7, 16),
+                (17, 21),
+                (32, 32),
+                (61, 63),
+            ] {
+                let sample =
+                    |x: i32, y: i32| ((x + 7) * (y + 11) * 103 + (x + y) * 71) & ((1 << depth) - 1);
+                let actual = derive_alf_classification_with(sample, w, h, depth);
+                for y in (0..h).step_by(4) {
+                    for x in (0..w).step_by(4) {
+                        let mut sums = [0; 4];
+                        for j in -2..=5 {
+                            let cy = (y as i32 + j).min(h as i32 + 1);
+                            for i in -2..=5 {
+                                let cx = (x as i32 + i).min(w as i32 + 1);
+                                for (k, (dx, dy)) in
+                                    [(1, 0), (0, 1), (1, 1), (1, -1)].into_iter().enumerate()
+                                {
+                                    sums[k] += (2 * sample(cx, cy)
+                                        - sample(cx - dx, cy - dy)
+                                        - sample(cx + dx, cy + dy))
+                                    .abs();
+                                }
+                            }
+                        }
+                        let expected = classify(sums, depth);
+                        for v in y..(y + 4).min(h) {
+                            for u in x..(x + 4).min(w) {
+                                assert_eq!(
+                                    (actual.filt_idx_at(u, v), actual.transpose_idx_at(u, v)),
+                                    expected
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_filter_matches_each_symmetric_pair_and_clips_tails() {
+        fn compare<const K: usize>(taps: &[(i32, i32); K], coef: &[i16]) {
+            let pad = AlfPaddedInput {
+                stride: 37,
+                data: (0..37 * 19)
+                    .map(|i| (i * 457 + i * i * 17) & 4095)
+                    .collect(),
+            };
+            let offsets = tap_offsets(taps, pad.stride);
+            for width in 1..=31 {
+                for y in 0..13 {
+                    let mut got = vec![0; width];
+                    filter_row(
+                        &mut got,
+                        &pad.data,
+                        (y + 3) * pad.stride + 3,
+                        &offsets,
+                        coef,
+                        1023,
+                    );
+                    for (x, &v) in got.iter().enumerate() {
+                        let (x, y) = (x as i32, y as i32);
+                        let mut sum = i32::from(coef[K]) * pad.at(x, y);
+                        for (i, &(dy, dx)) in taps.iter().enumerate() {
+                            sum += i32::from(coef[i])
+                                * (pad.at(x + dx, y + dy) + pad.at(x - dx, y - dy));
+                        }
+                        assert_eq!(i32::from(v), ((sum + 256) >> 9).clamp(0, 1023));
+                    }
+                }
+            }
+        }
+        compare(
+            &LUMA_TAPS,
+            &[5, 13, -17, 1, 9, -11, 23, 1, -5, -35, 20, 44, 134],
+        );
+        compare(&CHROMA_TAPS, &[12, -3, -11, 45, -28, 2, 119]);
     }
 
     #[test]
