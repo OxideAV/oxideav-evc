@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [0.0.8](https://github.com/OxideAV/oxideav-evc/compare/v0.0.7...v0.0.8) - 2027-01-01
+
+### Added
+
+- add enhanced interpolation for small affine prediction subblocks
+
+### Fixed
+
+- align ten-bit DMVR search and collocated motion with EVC playback
+- select inter transform kernels using the pre-split block size
+- scale assigned temporal motion for both prediction lists
+- project affine motion by aspect ratio and store quarter-sample neighbours
+
+### Other
+
+- pack cropped output directly and retain odd chroma edges
+- share ALF gradient sums and coefficient selection across 4x4 groups
+- reuse DMVR scores and interpolate clipped reference rows in strips
+- run sparse inverse transforms in place with fixed-size accumulators
+- put current multi-picture counts in the EVC conformance table
+- stream motion compensation through contiguous rows and fixed-size filter buffers
+
 ## [0.0.7](https://github.com/OxideAV/oxideav-evc/compare/v0.0.6...v0.0.7) - 2026-12-27
 
 ### Other
