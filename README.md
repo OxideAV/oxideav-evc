@@ -55,10 +55,10 @@ syntax element, including when default initialization is selected.
 
 ### ISO/IEC 23094-4 conformance
 
-| Corpus | All pictures matched | First picture matched |
-| --- | ---: | ---: |
-| First edition | 50 / 99 | 99 / 99 |
-| Amendment 1 | 58 / 124 | 124 / 124 |
+| Corpus | All pictures matched | Of those, multi-picture | First picture matched |
+| --- | ---: | ---: | ---: |
+| First edition | 50 / 99 | 18 | 99 / 99 |
+| Amendment 1 | 58 / 124 | 26 | 124 / 124 |
 
 Each edition counts separately, including cases present in both.
 The first-edition run uses `decoder::EvcDecoder::new_with_legacy_htdf()`
@@ -68,8 +68,7 @@ first-edition material. NAL length byte order alone cannot identify it.
 
 A case passes when decoding finishes with the expected picture count and all
 Y, Cb and Cr hashes match in output order. The first-picture column
-includes complete passes. Of those passes, 17 in the first edition and
-24 in Amendment 1 contain multiple pictures.
+includes complete passes.
 
 The external corpus is distributed separately. Set `EVC_CONFORMANCE_DIR`
 to the directory containing `streams` and `streams-amd1`, or use the
