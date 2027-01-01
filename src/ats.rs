@@ -271,11 +271,14 @@ impl AtsInter {
     /// | 0          | 1   | 1         | 1         |
     /// | 1          | 1   | 1         | 1         |
     ///
-    /// Returns `(0, 0)` (plain DCT-II) when the sub-block transform is not
-    /// used or when `Max(nTbH, nTbW) >= 64` (the §8.7.4.1 line-15458 guard),
-    /// where `nTbW`/`nTbH` are this decision's sub-block dimensions.
+    /// The 64-sample DCT-II threshold applies before taking the half
+    /// or quarter residual region. For example, the coded 32×32 half
+    /// of a 64×32 transform block still uses DCT-II on both axes.
     pub fn tr_types(self) -> (u32, u32) {
-        if !self.used || self.trafo_log2_w >= 6 || self.trafo_log2_h >= 6 {
+        let reduction = 1 + u32::from(self.quad);
+        let (w, h) = (self.trafo_log2_w, self.trafo_log2_h);
+        let (split, other) = if self.horizontal { (h, w) } else { (w, h) };
+        if !self.used || split >= 6 - reduction || other >= 6 {
             return (0, 0);
         }
         match (self.horizontal, self.pos) {
@@ -723,6 +726,18 @@ mod tests {
             ..mk(false, false)
         };
         assert_eq!(big.tr_types(), (0, 0));
+    }
+
+    #[test]
+    fn inter_transform_threshold_precedes_the_residual_split() {
+        for (w, h) in [(6, 5), (5, 6), (6, 6), (5, 5)] {
+            let choices = AtsInter::choices(AllowAtsInter::derive(w, h, 2, 6), w, h);
+            assert!(choices.iter().any(|c| c.quad));
+            assert!(choices.iter().any(|c| !c.quad));
+            for choice in choices {
+                assert_eq!(choice.tr_types() == (0, 0), w.max(h) == 6, "{choice:?}");
+            }
+        }
     }
 
     /// Baseline ATS-mode context routes to (0, 0); Main-profile routes to
