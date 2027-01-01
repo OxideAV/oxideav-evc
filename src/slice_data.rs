@@ -4844,6 +4844,7 @@ struct AffineListMotion {
     control_points: [MotionVector; 3],
     ref_idx: u32,
     field: crate::affine::AffineMvField,
+    enhanced: Option<crate::eif::EnhancedFilter>,
     center: MotionVector,
 }
 
@@ -4893,6 +4894,12 @@ impl AffineCuMotion {
                 control_points: cp,
                 ref_idx,
                 field: field_for_geometry(models[i]?, geom, sub_w, sub_h),
+                enhanced: (geom.size_sb_x < 8 || geom.size_sb_y < 8).then_some(
+                    crate::eif::EnhancedFilter {
+                        model: models[i]?,
+                        clip_mv: geom.clip_mv,
+                    },
+                ),
                 center: affine_center_mv(width, height, num_cp, &cp),
             })
         });
@@ -7307,6 +7314,10 @@ fn apply_affine_inter_prediction(
                 Error::invalid("evc affine MC: ref_idx_l0 out of reference-list range")
             })?
         };
+        if let Some(filter) = lm.enhanced {
+            filter.predict(refp, [x0, y0], [n_cb_w, n_cb_h], 0, bit_depth, buf);
+            return Ok(());
+        }
         let f = &lm.field;
         let (szx, szy) = (f.size_sb_x as usize, f.size_sb_y as usize);
         let mut sb = vec![0i32; szx * szy];
@@ -7376,6 +7387,17 @@ fn apply_affine_inter_prediction(
             } else {
                 inputs.ref_l0(lm.ref_idx).unwrap()
             };
+            if let Some(filter) = lm.enhanced {
+                filter.predict(
+                    refp,
+                    [x0, y0],
+                    [n_cb_w, n_cb_h],
+                    c_idx,
+                    inputs.decode.bit_depth_chroma,
+                    buf,
+                );
+                return Ok(());
+            }
             let f = &lm.field;
             let (szx, szy) = (f.size_sb_x as usize / sub_w, f.size_sb_y as usize / sub_h);
             if szx == 0 || szy == 0 {

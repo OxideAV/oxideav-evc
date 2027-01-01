@@ -58,6 +58,7 @@ pub mod dequant;
 pub mod dmvr;
 #[doc(hidden)]
 pub mod dra;
+mod eif;
 #[doc(hidden)]
 pub mod eipd;
 #[doc(hidden)]

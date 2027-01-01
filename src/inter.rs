@@ -313,7 +313,7 @@ pub(crate) fn sample_luma_clipped(refp: RefPictureView<'_>, x: i32, y: i32) -> i
     refp.y[yc * refp.y_stride + xc] as i32
 }
 
-fn sample_chroma_clipped(refp: RefPictureView<'_>, c_idx: u32, x: i32, y: i32) -> i32 {
+pub(crate) fn sample_chroma_clipped(refp: RefPictureView<'_>, c_idx: u32, x: i32, y: i32) -> i32 {
     let plane = match c_idx {
         1 => refp.cb,
         2 => refp.cr,
