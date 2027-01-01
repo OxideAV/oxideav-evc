@@ -78,10 +78,6 @@ impl CropWindow {
             bottom: sps.picture_crop_bottom_offset * sub_h,
         }
     }
-
-    fn is_noop(&self) -> bool {
-        *self == Self::default()
-    }
 }
 
 /// `(SubWidthC, SubHeightC)` per the §6.2 chroma-format table.
@@ -1741,121 +1737,46 @@ impl OutShape {
     }
 }
 
-fn crop_plane(src: &[u16], stride: usize, x0: usize, y0: usize, w: usize, h: usize) -> Vec<u16> {
-    let mut out = Vec::with_capacity(w * h);
-    for y in y0..y0 + h {
-        let row = &src[y * stride + x0..y * stride + x0 + w];
-        out.extend_from_slice(row);
-    }
-    out
-}
-
-/// Output conversion with the §7.4.3.1 conformance cropping window
-/// applied: only the samples inside the window are emitted. A no-op
-/// window falls through to the historical full-picture pack.
+/// Pack the display window directly into byte-strided output planes.
+/// Reference pictures retain the entire coded grid.
 fn picture_to_video_frame_cropped(
-    pic: &crate::picture::YuvPicture,
+    pic: &YuvPicture,
     pts: Option<i64>,
     crop: CropWindow,
 ) -> VideoFrame {
-    if crop.is_noop() {
-        return picture_to_video_frame(pic, pts);
-    }
-    let (sub_w, sub_h) = sub_wh(pic.chroma_format_idc);
-    let luma_w = (pic.width - crop.left - crop.right) as usize;
-    let luma_h = (pic.height - crop.top - crop.bottom) as usize;
-    let crop_chroma = |src: &[u16]| -> Vec<u16> {
-        if src.is_empty() {
-            return Vec::new();
-        }
-        crop_plane(
-            src,
-            pic.c_stride(),
-            (crop.left / sub_w) as usize,
-            (crop.top / sub_h) as usize,
-            luma_w / sub_w as usize,
-            luma_h / sub_h as usize,
-        )
-    };
-    let cropped = crate::picture::YuvPicture {
-        width: luma_w as u32,
-        height: luma_h as u32,
-        chroma_format_idc: pic.chroma_format_idc,
-        bit_depth: pic.bit_depth,
-        y: crop_plane(
-            &pic.y,
-            pic.y_stride(),
-            crop.left as usize,
-            crop.top as usize,
-            luma_w,
-            luma_h,
-        ),
-        cb: crop_chroma(&pic.cb),
-        cr: crop_chroma(&pic.cr),
-    };
-    picture_to_video_frame(&cropped, pts)
-}
-
-fn picture_to_video_frame(pic: &crate::picture::YuvPicture, pts: Option<i64>) -> VideoFrame {
-    let mut frame = picture_to_video_frame_planes(pic, pts);
-    if pic.chroma_format_idc == 0 {
-        // 4:0:0 — the Gray layout `output_params` states: luma only.
-        frame.planes.truncate(1);
-    }
-    frame
-}
-
-fn picture_to_video_frame_planes(pic: &crate::picture::YuvPicture, pts: Option<i64>) -> VideoFrame {
-    let y_stride = pic.y_stride();
-    let c_stride = pic.c_stride();
-    if pic.bit_depth <= 8 {
-        // 8-bit output: one byte per sample (Yuv420P-family layout).
-        let pack8 = |src: &[u16]| -> Vec<u8> { src.iter().map(|&v| v as u8).collect() };
-        VideoFrame {
-            pts,
-            planes: vec![
-                VideoPlane {
-                    stride: y_stride,
-                    data: pack8(&pic.y),
-                },
-                VideoPlane {
-                    stride: c_stride,
-                    data: pack8(&pic.cb),
-                },
-                VideoPlane {
-                    stride: c_stride,
-                    data: pack8(&pic.cr),
-                },
-            ],
-        }
-    } else {
-        // High-bit-depth output: two little-endian bytes per sample
-        // (the Yuv420P10Le-family layout); strides are in bytes.
-        let pack16 = |src: &[u16]| -> Vec<u8> {
-            let mut out = Vec::with_capacity(src.len() * 2);
-            for &v in src {
-                out.extend_from_slice(&v.to_le_bytes());
+    let width = pic.width - crop.left - crop.right;
+    let height = pic.height - crop.top - crop.bottom;
+    let bytes = if pic.bit_depth <= 8 { 1 } else { 2 };
+    let pack = |src: &[u16], pitch: usize, sub_w: u32, sub_h: u32| {
+        let w = width.div_ceil(sub_w) as usize;
+        let h = height.div_ceil(sub_h) as usize;
+        let stride = w * bytes;
+        let mut data = vec![0; stride * h];
+        let origin = (crop.top / sub_h) as usize * pitch + (crop.left / sub_w) as usize;
+        for y in 0..h {
+            let start = origin + y * pitch;
+            let row = &src[start..start + w];
+            let dest = &mut data[y * stride..(y + 1) * stride];
+            if bytes == 1 {
+                for (out, &v) in dest.iter_mut().zip(row) {
+                    *out = v as u8;
+                }
+            } else {
+                for (out, &v) in dest.as_chunks_mut::<2>().0.iter_mut().zip(row) {
+                    *out = v.to_le_bytes();
+                }
             }
-            out
-        };
-        VideoFrame {
-            pts,
-            planes: vec![
-                VideoPlane {
-                    stride: y_stride * 2,
-                    data: pack16(&pic.y),
-                },
-                VideoPlane {
-                    stride: c_stride * 2,
-                    data: pack16(&pic.cb),
-                },
-                VideoPlane {
-                    stride: c_stride * 2,
-                    data: pack16(&pic.cr),
-                },
-            ],
         }
+        VideoPlane { stride, data }
+    };
+    let mut planes = Vec::with_capacity(if pic.chroma_format_idc == 0 { 1 } else { 3 });
+    planes.push(pack(&pic.y, pic.y_stride(), 1, 1));
+    if pic.chroma_format_idc != 0 {
+        let (sx, sy) = sub_wh(pic.chroma_format_idc);
+        planes.push(pack(&pic.cb, pic.c_stride(), sx, sy));
+        planes.push(pack(&pic.cr, pic.c_stride(), sx, sy));
     }
+    VideoFrame { pts, planes }
 }
 
 #[cfg(test)]
@@ -2742,14 +2663,72 @@ mod tests {
         assert_eq!(f_full.planes[0].data.len(), 64);
     }
 
-    /// Round 391: `picture_to_video_frame` packs 8-bit pictures one
+    #[test]
+    fn crop_all_sides_keeps_odd_chroma_edges_and_byte_strides() {
+        for format in 0..=3 {
+            for depth in [8, 10, 12, 16] {
+                let mut pic = YuvPicture::new(13, 11, format, depth).unwrap();
+                let mask = ((1u32 << depth) - 1) as u16;
+                for (i, v) in pic
+                    .y
+                    .iter_mut()
+                    .chain(&mut pic.cb)
+                    .chain(&mut pic.cr)
+                    .enumerate()
+                {
+                    *v = (i * 109) as u16 & mask;
+                }
+                let frame = picture_to_video_frame_cropped(
+                    &pic,
+                    Some(45),
+                    CropWindow {
+                        left: 2,
+                        right: 4,
+                        top: 2,
+                        bottom: 2,
+                    },
+                );
+                assert_eq!(frame.pts, Some(45));
+                assert_eq!(frame.planes.len(), if format == 0 { 1 } else { 3 });
+                for (idx, plane) in frame.planes.iter().enumerate() {
+                    let (src, pitch, sx, sy) = if idx == 0 {
+                        (&pic.y, 13, 1, 1)
+                    } else {
+                        let (sx, sy) = sub_wh(format);
+                        (
+                            if idx == 1 { &pic.cb } else { &pic.cr },
+                            pic.c_stride(),
+                            sx as usize,
+                            sy as usize,
+                        )
+                    };
+                    let side = 7usize.div_ceil(sx);
+                    assert_eq!(plane.stride, side * (if depth == 8 { 1 } else { 2 }));
+                    let mut expected = Vec::new();
+                    for y in 0..7usize.div_ceil(sy) {
+                        for x in 0..side {
+                            let sample = src[(2 / sy + y) * pitch + 2 / sx + x];
+                            if depth == 8 {
+                                expected.push(sample as u8)
+                            } else {
+                                expected.extend_from_slice(&sample.to_le_bytes())
+                            }
+                        }
+                    }
+                    assert_eq!(plane.data, expected);
+                }
+            }
+        }
+    }
+
+    /// Output packs 8-bit pictures one
     /// byte per sample and >8-bit pictures as two little-endian bytes
     /// per sample (the Yuv420P10Le-family layout) with byte strides.
     #[test]
     fn round391_video_frame_packing_8_and_10_bit() {
         let mut pic8 = crate::picture::YuvPicture::new(4, 4, 1, 8).unwrap();
         pic8.y[0] = 200;
-        let f8 = picture_to_video_frame(&pic8, Some(7));
+        let f8 = picture_to_video_frame_cropped(&pic8, Some(7), CropWindow::default());
         assert_eq!(f8.planes[0].stride, 4);
         assert_eq!(f8.planes[0].data.len(), 16);
         assert_eq!(f8.planes[0].data[0], 200);
@@ -2757,7 +2736,7 @@ mod tests {
 
         let mut pic10 = crate::picture::YuvPicture::new(4, 4, 1, 10).unwrap();
         pic10.y[0] = 700; // 0x02BC — exceeds the 8-bit range
-        let f10 = picture_to_video_frame(&pic10, Some(7));
+        let f10 = picture_to_video_frame_cropped(&pic10, Some(7), CropWindow::default());
         assert_eq!(f10.planes[0].stride, 8, "byte stride = 2 × width");
         assert_eq!(f10.planes[0].data.len(), 32);
         assert_eq!(

@@ -66,12 +66,12 @@ impl YuvPicture {
         })
     }
 
-    /// Stride of the luma plane in bytes.
+    /// Stride of the luma plane in samples.
     pub fn y_stride(&self) -> usize {
         self.width as usize
     }
 
-    /// Stride of either chroma plane in bytes.
+    /// Stride of either chroma plane in samples.
     pub fn c_stride(&self) -> usize {
         chroma_dims(self.width, self.height, self.chroma_format_idc)
             .map(|(w, _)| w)
@@ -470,18 +470,18 @@ impl YuvPicture {
     ) {
         let max_val = (1i32 << self.bit_depth) - 1;
         let (plane, stride, w, h) = self.plane_view_mut(c_idx);
-        for j in 0..n_cb_h {
-            let yy = y as usize + j;
-            if yy >= h {
-                break;
-            }
-            for i in 0..n_cb_w {
-                let xx = x as usize + i;
-                if xx >= w {
-                    break;
-                }
-                let v = samples[j * n_cb_w + i].clamp(0, max_val) as u16;
-                plane[yy * stride + xx] = v;
+        let (x, y) = (x as usize, y as usize);
+        let cols = n_cb_w.min(w.saturating_sub(x));
+        let rows = n_cb_h.min(h.saturating_sub(y));
+        if cols == 0 {
+            return;
+        }
+        for j in 0..rows {
+            let base = (y + j) * stride + x;
+            let dst = &mut plane[base..base + cols];
+            let src = &samples[j * n_cb_w..j * n_cb_w + cols];
+            for (out, &v) in dst.iter_mut().zip(src) {
+                *out = v.clamp(0, max_val) as u16;
             }
         }
     }
