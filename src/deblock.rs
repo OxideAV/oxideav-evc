@@ -1288,37 +1288,36 @@ pub(crate) fn addb_deblock_picture_with_chroma(
                 if !on_grid {
                     continue;
                 }
-                let mut planes: Vec<u32> = vec![0];
-                if chroma {
-                    planes.push(1);
-                    planes.push(2);
-                }
-                for c_idx in planes {
-                    // §8.8.3.2 compares the component size against its
-                    // transform limit. For 4:2:0 both lose one bit, so
-                    // both planes split at the same luma coordinates.
-                    let split_th = max_tb_log2_size_y;
-                    let mut calls: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(2);
-                    if vertical && log2_w > split_th {
-                        calls.push((x0, y0, log2_w - 1, log2_h));
-                        calls.push((x0 + (1 << split_th), y0, log2_w - 1, log2_h));
-                    } else if !vertical && log2_h > split_th {
-                        calls.push((x0, y0, log2_w, log2_h - 1));
-                        calls.push((x0, y0 + (1 << split_th), log2_w, log2_h - 1));
+                // §8.8.3.2. For 4:2:0 the transform limit and the
+                // component size both lose one bit. The split positions
+                // in luma coordinates are therefore shared by all planes.
+                let split_x = vertical && log2_w > max_tb_log2_size_y;
+                let split_y = !vertical && log2_h > max_tb_log2_size_y;
+                let lw = log2_w - u32::from(split_x);
+                let lh = log2_h - u32::from(split_y);
+                let edges = if split_x || split_y { 2 } else { 1 };
+                for edge in 0..edges {
+                    let cx = if split_x {
+                        x0 + (edge << max_tb_log2_size_y)
                     } else {
-                        calls.push((x0, y0, log2_w, log2_h));
+                        x0
+                    };
+                    let cy = if split_y {
+                        y0 + (edge << max_tb_log2_size_y)
+                    } else {
+                        y0
+                    };
+                    // §8.8.3.1: edges that correspond to tile
+                    // boundaries are exempt when
+                    // loop_filter_across_tiles_enabled_flag == 0
+                    // (coordinates are luma-domain CB positions).
+                    if let Some(tb) = &grid.tile_bounds
+                        && ((vertical && tb.is_col_boundary(cx))
+                            || (!vertical && tb.is_row_boundary(cy)))
+                    {
+                        continue;
                     }
-                    for (cx, cy, lw, lh) in calls {
-                        // §8.8.3.1: edges that correspond to tile
-                        // boundaries are exempt when
-                        // loop_filter_across_tiles_enabled_flag == 0
-                        // (coordinates are luma-domain CB positions).
-                        if let Some(tb) = &grid.tile_bounds
-                            && ((vertical && tb.is_col_boundary(cx))
-                                || (!vertical && tb.is_row_boundary(cy)))
-                        {
-                            continue;
-                        }
+                    for c_idx in 0..if chroma { 3 } else { 1 } {
                         filtered += addb_filter_cb_edge(
                             pic,
                             grid,
