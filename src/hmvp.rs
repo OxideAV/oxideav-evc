@@ -39,15 +39,11 @@ impl HmvpCandidate {
     }
 }
 
-/// HMVP candidate list. The current entry count is tracked separately
-/// from the backing storage so we can keep the buffer pre-sized at
-/// [`MAX_HMVP_CAND`] (matching the spec's `NumHmvpCand .. 22` zero-fill).
+/// Fixed-capacity history, stored oldest-first from `oldest`.
 #[derive(Clone, Debug)]
 pub struct HmvpCandList {
-    /// Backing array with `MAX_HMVP_CAND` slots. Slots `0..num` carry the
-    /// live candidates in least-recent → most-recent order; slots
-    /// `num..MAX_HMVP_CAND` are zero-filled with `ref_idx_l0/l1 = -1`.
     cands: [HmvpCandidate; MAX_HMVP_CAND],
+    oldest: usize,
     /// Number of valid entries (`NumHmvpCand` in spec notation), in
     /// `0..=MAX_HMVP_CAND`.
     num: usize,
@@ -77,6 +73,7 @@ impl HmvpCandList {
                 ref_idx_l1: -1,
             }; MAX_HMVP_CAND],
             num: 0,
+            oldest: 0,
             enabled,
         }
     }
@@ -94,22 +91,26 @@ impl HmvpCandList {
     /// `if (xCtb == xFirstCtb) NumHmvpCand = 0`.
     pub fn reset(&mut self) {
         self.num = 0;
-        // Keep the backing storage as zero-MV / refIdx=-1 so out-of-range
-        // reads still see the spec's "invalid" sentinel.
-        for slot in self.cands.iter_mut() {
-            *slot = HmvpCandidate {
-                mv_l0: MotionVector::default(),
-                mv_l1: MotionVector::default(),
-                ref_idx_l0: -1,
-                ref_idx_l1: -1,
-            };
-        }
+        self.oldest = 0;
     }
 
-    /// Borrow the i-th live candidate. `None` for out-of-range indices.
+    /// Access a known live index in chronological order. The ring wraps
+    /// at most once, since both indices are below `MAX_HMVP_CAND`.
+    #[inline]
+    fn live(&self, i: usize) -> HmvpCandidate {
+        debug_assert!(i < self.num);
+        let slot = self.oldest + i;
+        self.cands[if slot >= MAX_HMVP_CAND {
+            slot - MAX_HMVP_CAND
+        } else {
+            slot
+        }]
+    }
+
+    /// Return the i-th live candidate. `None` for out-of-range indices.
     pub fn get(&self, i: usize) -> Option<HmvpCandidate> {
         if i < self.num {
-            Some(self.cands[i])
+            Some(self.live(i))
         } else {
             None
         }
@@ -117,14 +118,12 @@ impl HmvpCandList {
 
     /// All live candidates in chronological (oldest-first) order.
     pub fn iter(&self) -> impl Iterator<Item = HmvpCandidate> + '_ {
-        self.cands.iter().copied().take(self.num)
+        (0..self.num).map(|i| self.live(i))
     }
 
     /// §8.5.2.7 update step. For P slices, only `mv_l0 / ref_idx_l0` are
     /// meaningful (and `ref_idx_l1` should be `-1`). For B slices, either
-    /// list slot can be valid. The candidate is appended at the current
-    /// `NumHmvpCand` index, with a left-shift fallback when the list is
-    /// already full.
+    /// list slot can be valid. Once full, overwrite the oldest entry.
     ///
     /// No-ops if the candidate has no valid ref index (matching the spec
     /// gate "If slice_type is P and refIdxL0 is valid, or B and either …").
@@ -133,12 +132,11 @@ impl HmvpCandList {
             return;
         }
         if self.num == MAX_HMVP_CAND {
-            // Full: shift entries `1..23` left to `0..22`, drop slot 0.
-            for i in 1..MAX_HMVP_CAND {
-                self.cands[i - 1] = self.cands[i];
+            self.cands[self.oldest] = cand;
+            self.oldest += 1;
+            if self.oldest == MAX_HMVP_CAND {
+                self.oldest = 0;
             }
-            self.cands[MAX_HMVP_CAND - 1] = cand;
-            // num stays at MAX_HMVP_CAND.
         } else {
             self.cands[self.num] = cand;
             self.num += 1;
@@ -167,7 +165,7 @@ impl HmvpCandList {
         // Step 1: look for an exact ref_idx match in the tail (most recent
         // first per `NumHmvpCand - hMvpIdx` indexing).
         for h_mvp_idx in 1..=max_check {
-            let cand = self.cands[self.num - h_mvp_idx];
+            let cand = self.live(self.num - h_mvp_idx);
             let cand_ref = if list_x == 0 {
                 cand.ref_idx_l0
             } else {
@@ -180,7 +178,7 @@ impl HmvpCandList {
         }
         // Step 2: fall back to the most recent valid candidate on list X.
         for h_mvp_idx in 1..=max_check {
-            let cand = self.cands[self.num - h_mvp_idx];
+            let cand = self.live(self.num - h_mvp_idx);
             let cand_ref = if list_x == 0 {
                 cand.ref_idx_l0
             } else {
@@ -219,50 +217,44 @@ impl HmvpCandList {
         n_cb_w: i32,
         n_cb_h: i32,
     ) -> Vec<crate::inter::MergeCand> {
-        let mut out = Vec::new();
-        if self.num < 3 {
-            return out;
-        }
-        let max_num_checked_history = ((((self.num + 1) >> 2) << 2) as i64) - 1;
-        let cap = if m_l_size == 4 { 15i64 } else { 23i64 };
-        let upper = max_num_checked_history.min(cap);
-        let small_block = (n_cb_w + n_cb_h) <= 12;
-        let mut h_mvp_idx: i64 = 3;
-        while h_mvp_idx <= upper {
-            // HmvpCandList[ NumHmvpCand − hMvpIdx ] — a live index in
-            // 0..num. (num − h_mvp_idx) is guaranteed ≥ 0 here because
-            // h_mvp_idx ≤ maxNumCheckedHistory ≤ num.
-            let live_idx = self.num as i64 - h_mvp_idx;
-            if live_idx < 0 {
-                break;
+        self.merge_candidates(m_l_size, n_cb_w, n_cb_h).collect()
+    }
+
+    /// Supply only the history entries the decoder consumes before its
+    /// merge list is full. The inclusive bound also handles short lists.
+    pub(crate) fn merge_candidates(
+        &self,
+        m_l_size: usize,
+        n_cb_w: i32,
+        n_cb_h: i32,
+    ) -> impl Iterator<Item = crate::inter::MergeCand> + '_ {
+        let cap = if m_l_size == 4 { 15 } else { 23 };
+        let small_block = n_cb_w + n_cb_h <= 12;
+        (3..=self.num.min(cap)).step_by(4).map(move |offset| {
+            let c = self.live(self.num - offset);
+            let l0_valid = c.ref_idx_l0 >= 0;
+            let mut l1_valid = c.ref_idx_l1 >= 0;
+            // Step 1 small-block demotion.
+            if l0_valid && l1_valid && small_block {
+                l1_valid = false;
             }
-            if let Some(c) = self.get(live_idx as usize) {
-                let l0_valid = c.ref_idx_l0 >= 0;
-                let mut l1_valid = c.ref_idx_l1 >= 0;
-                // Step 1 small-block demotion.
-                if l0_valid && l1_valid && small_block {
-                    l1_valid = false;
-                }
-                out.push(crate::inter::MergeCand {
-                    pred_flag_l0: l0_valid,
-                    pred_flag_l1: l1_valid,
-                    ref_idx_l0: if l0_valid { c.ref_idx_l0 as i32 } else { -1 },
-                    ref_idx_l1: if l1_valid { c.ref_idx_l1 as i32 } else { -1 },
-                    mv_l0: if l0_valid {
-                        c.mv_l0
-                    } else {
-                        MotionVector::default()
-                    },
-                    mv_l1: if l1_valid {
-                        c.mv_l1
-                    } else {
-                        MotionVector::default()
-                    },
-                });
+            crate::inter::MergeCand {
+                pred_flag_l0: l0_valid,
+                pred_flag_l1: l1_valid,
+                ref_idx_l0: if l0_valid { c.ref_idx_l0 as i32 } else { -1 },
+                ref_idx_l1: if l1_valid { c.ref_idx_l1 as i32 } else { -1 },
+                mv_l0: if l0_valid {
+                    c.mv_l0
+                } else {
+                    MotionVector::default()
+                },
+                mv_l1: if l1_valid {
+                    c.mv_l1
+                } else {
+                    MotionVector::default()
+                },
             }
-            h_mvp_idx += 4;
-        }
-        out
+        })
     }
 }
 
@@ -350,6 +342,33 @@ mod tests {
             h.get(MAX_HMVP_CAND - 1).unwrap().mv_l0,
             MotionVector::quarter_pel(999, 0)
         );
+    }
+
+    #[test]
+    fn repeated_wraps_preserve_history_and_both_merge_limits() {
+        let mut h = HmvpCandList::new();
+        for i in 0..100 {
+            let cand = |n| make_cand_l0(n, -n, 0);
+            h.update(cand(i));
+            let oldest = (i + 1 - MAX_HMVP_CAND as i32).max(0);
+            assert!(h.iter().eq((oldest..=i).map(cand)));
+            assert_eq!(h.get(0), Some(cand(oldest)));
+            assert_eq!(h.get(h.len()), None);
+            assert_eq!(h.derive_default_mv(0, 0), Some((cand(i).mv_l0, 0)));
+            for (size, limit) in [(4, 4), (6, 6)] {
+                let expected = (oldest..=i).rev().skip(2).step_by(4).take(limit);
+                let actual = h.merge_candidates(size, 16, 16);
+                assert!(actual.map(|c| c.mv_l0).eq(expected.map(|n| cand(n).mv_l0)));
+            }
+        }
+        h.reset();
+        h.update(make_cand_l0(7, 9, 1));
+        assert!(h.iter().eq([make_cand_l0(7, 9, 1)]));
+        assert_eq!(
+            h.derive_default_mv(0, 0),
+            Some((MotionVector::quarter_pel(7, 9), 1))
+        );
+        assert!(h.merge_candidates(6, 16, 16).next().is_none());
     }
 
     #[test]

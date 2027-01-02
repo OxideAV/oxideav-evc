@@ -5333,9 +5333,9 @@ fn admvp_hmvp_merge_cands(
     hmvp: &crate::hmvp::HmvpCandList,
     n_cb_w: u32,
     n_cb_h: u32,
-) -> Vec<crate::inter::MergeCand> {
+) -> impl Iterator<Item = crate::inter::MergeCand> + '_ {
     let m_l_size = if (n_cb_w * n_cb_h) <= 32 { 4 } else { 6 };
-    hmvp.hmvp_merge_candidates(m_l_size, n_cb_w as i32, n_cb_h as i32)
+    hmvp.merge_candidates(m_l_size, n_cb_w as i32, n_cb_h as i32)
 }
 
 /// Resolve a §7.3.8.4 merge-branch decision (regular `merge_idx`, MMVD,
@@ -5360,7 +5360,7 @@ fn admvp_merge_branch_to_pair(
     branch: MergeBranch,
     side_info: &SideInfoGrid,
     temporal: impl IntoIterator<Item = crate::inter::MergeCand>,
-    hmvp_merge: &[crate::inter::MergeCand],
+    hmvp_merge: impl IntoIterator<Item = crate::inter::MergeCand>,
     slice_is_b: bool,
     num_ref_idx_active: [u32; 2],
     pocs: InterPocs<'_>,
@@ -5502,7 +5502,7 @@ fn decode_admvp_skip_cu(
             MergeBranch::Regular { merge_idx },
             side_info,
             temporal,
-            &hmvp_merge,
+            hmvp_merge,
             inputs.slice_is_b,
             num_active,
             inputs.pocs,
@@ -5516,7 +5516,7 @@ fn decode_admvp_skip_cu(
             MergeBranch::Mmvd(d),
             side_info,
             temporal,
-            &hmvp_merge,
+            hmvp_merge,
             inputs.slice_is_b,
             num_active,
             inputs.pocs,
@@ -5635,7 +5635,7 @@ fn decode_admvp_nonskip_inter_cu(
             branch,
             side_info,
             temporal,
-            &hmvp_merge,
+            hmvp_merge,
             inputs.slice_is_b,
             num_ref_idx_active(inputs),
             inputs.pocs,
@@ -7569,14 +7569,14 @@ fn admvp_merge_motion_from_grid(
     merge_idx: u32,
     side_info: &SideInfoGrid,
     temporal: impl IntoIterator<Item = crate::inter::MergeCand>,
-    hmvp_merge: &[crate::inter::MergeCand],
+    hmvp_merge: impl IntoIterator<Item = crate::inter::MergeCand>,
     slice_is_b: bool,
     x0: u32,
     y0: u32,
     n_cb_w: u32,
     n_cb_h: u32,
 ) -> Option<crate::merge::MergedMotion> {
-    use crate::merge::{MergeSliceType, build_merge_cand_list, select_merge_candidate};
+    use crate::merge::{MergeSliceType, build_merge_cand_list_iter, select_merge_candidate};
     let slice_type = if slice_is_b {
         MergeSliceType::B
     } else {
@@ -7584,7 +7584,7 @@ fn admvp_merge_motion_from_grid(
     };
     let avail_lr = admvp_avail_lr(side_info, x0 as i32, y0 as i32, n_cb_w as i32);
     let mut out = [crate::inter::MergeCand::default(); 8];
-    let n = build_merge_cand_list(
+    let n = build_merge_cand_list_iter(
         x0 as i32,
         y0 as i32,
         n_cb_w as i32,
@@ -12653,7 +12653,7 @@ mod tests {
         );
         // Current CU at (8, 0), 8×8. A1 = (7, 7) is inside the stamped
         // block. P slice, no HMVP, merge_idx 0.
-        let m = admvp_merge_motion_from_grid(0, &grid, None, &[], false, 8, 0, 8, 8)
+        let m = admvp_merge_motion_from_grid(0, &grid, None, [], false, 8, 0, 8, 8)
             .expect("merge candidate must resolve");
         assert!(m.pred_flag_l0, "L0 active from neighbour");
         assert!(!m.pred_flag_l1, "neighbour was L0-only");
@@ -12666,7 +12666,7 @@ mod tests {
     #[test]
     fn round381_admvp_merge_zero_fill_when_no_neighbour() {
         let grid = SideInfoGrid::new(32, 32);
-        let m = admvp_merge_motion_from_grid(0, &grid, None, &[], false, 0, 0, 16, 16)
+        let m = admvp_merge_motion_from_grid(0, &grid, None, [], false, 0, 0, 16, 16)
             .expect("zero-fill guarantees a candidate");
         assert!(m.pred_flag_l0);
         assert_eq!(m.mv_l0, MotionVector { x: 0, y: 0 });
@@ -12727,7 +12727,7 @@ mod tests {
             branch,
             &grid,
             None,
-            &[],
+            [],
             false,
             [1, 0],
             InterPocs::default(),
@@ -12766,7 +12766,7 @@ mod tests {
         };
         // 32×32 B CU → the §8.5.2.3.8 zero-fill produces a bi-pred base.
         let (p0, p1) =
-            admvp_merge_branch_to_pair(branch, &grid, None, &[], true, [1, 1], pocs, 0, 0, 32, 32)
+            admvp_merge_branch_to_pair(branch, &grid, None, [], true, [1, 1], pocs, 0, 0, 32, 32)
                 .unwrap();
         let (mv0, _) = p0.expect("L0 present");
         let (mv1, _) = p1.expect("L1 present");
@@ -12802,7 +12802,7 @@ mod tests {
             ref_pocs_l1: &[4],
         };
         let (p0, p1) =
-            admvp_merge_branch_to_pair(branch, &grid, None, &[], true, [1, 1], pocs, 0, 0, 32, 32)
+            admvp_merge_branch_to_pair(branch, &grid, None, [], true, [1, 1], pocs, 0, 0, 32, 32)
                 .unwrap();
         assert!(p1.is_none(), "group 1 drops L1 on a bi-pred base");
         let (mv0, _) = p0.expect("L0 kept");
@@ -13089,7 +13089,7 @@ mod tests {
                 let temporal =
                     admvp_temporal_merge_cands(&inputs, TmvpSource::PerList, lr, 16, 16, 16, 16)
                         .unwrap();
-                admvp_merge_motion_from_grid(index, &spatial, temporal, &[], false, 16, 16, 16, 16)
+                admvp_merge_motion_from_grid(index, &spatial, temporal, [], false, 16, 16, 16, 16)
                     .unwrap()
                     .mv_l0
                     .x
@@ -13174,7 +13174,7 @@ mod tests {
         assert_eq!(cand.mv_l0, MotionVector { x: 12, y: -20 }, "doubled");
         assert_eq!(cand.ref_idx_l0, 0);
         // And it lands at merge_idx 0 when no spatial neighbour exists.
-        let m = admvp_merge_motion_from_grid(0, &spatial, Some(cand), &[], false, 0, 0, 16, 16)
+        let m = admvp_merge_motion_from_grid(0, &spatial, Some(cand), [], false, 0, 0, 16, 16)
             .expect("temporal-first list");
         assert_eq!(m.mv_l0, MotionVector { x: 12, y: -20 });
     }

@@ -461,6 +461,36 @@ pub fn build_merge_cand_list<F>(
 where
     F: FnMut(i32, i32) -> NeighbourMv,
 {
+    build_merge_cand_list_iter(
+        x_cb,
+        y_cb,
+        n_cb_w,
+        n_cb_h,
+        avail_lr,
+        slice_type,
+        mv_at,
+        temporal,
+        hmvp.iter().copied(),
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_merge_cand_list_iter<F>(
+    x_cb: i32,
+    y_cb: i32,
+    n_cb_w: i32,
+    n_cb_h: i32,
+    avail_lr: AvailLr,
+    slice_type: MergeSliceType,
+    mv_at: F,
+    temporal: impl IntoIterator<Item = MergeCand>,
+    hmvp: impl IntoIterator<Item = MergeCand>,
+    out: &mut [MergeCand],
+) -> Result<usize>
+where
+    F: FnMut(i32, i32) -> NeighbourMv,
+{
     // §8.5.2.3.1: mLSize = (nCbW * nCbH <= 32) ? 4 : 6.
     let m_l_size = if (n_cb_w * n_cb_h) <= 32 { 4 } else { 6 };
     debug_assert!(out.len() >= m_l_size, "merge buffer smaller than mLSize");
@@ -484,7 +514,7 @@ where
     }
 
     // Step 3: history-based (HMVP), gated on numCurrMergeCand < mLSize.
-    for &cand in hmvp {
+    for cand in hmvp {
         if n >= m_l_size {
             break;
         }
