@@ -5328,7 +5328,7 @@ fn admvp_affine_amvp_motion(
 
 /// Build the §8.5.2.3.6 HMVP merge candidates for the current CU from the
 /// decoder's [`HmvpCandList`](crate::hmvp::HmvpCandList) (empty when the
-/// list holds fewer than four entries, per the §8.5.2.3.1 step-3 gate).
+/// list holds fewer than three entries, per the §8.5.2.3.1 step-3 gate).
 fn admvp_hmvp_merge_cands(
     hmvp: &crate::hmvp::HmvpCandList,
     n_cb_w: u32,

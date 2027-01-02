@@ -1,19 +1,9 @@
 //! History-based motion vector prediction (ISO/IEC 23094-1 §8.5.2.7,
 //! §8.5.2.4.4).
 //!
-//! HMVP maintains a per-CTU-row LRU table of 23 entries; each entry holds
-//! the bipredictive motion data of the previous inter CU (`mvL0`, `mvL1`,
-//! `refIdxL0`, `refIdxL1`). After every inter CU, the entry list is updated
-//! per §8.5.2.7:
-//!
-//! * If a duplicate of the new candidate already lives in the list,
-//!   nothing happens (the spec wording elides explicit redundancy
-//!   removal but the §8.5.2.3.6 history-merge derivation only walks the
-//!   tail, so a left-shift at duplicate insertion is implicit).
-//! * If the table holds 23 entries already (`NumHmvpCand == 23`), the
-//!   list shifts left by one (entries `1..23` move to `0..22`) and the
-//!   new candidate lands at slot 22. Otherwise the new candidate appends
-//!   at slot `NumHmvpCand` and the count increments.
+//! HMVP keeps the motion data of the last 23 inter CUs in a CTU row.
+//! Each update appends one entry, including repeats, evicting the oldest
+//! when full. Merge candidate derivation checks for redundancy later.
 //!
 //! The list resets to empty at the start of every CTU row (per §7.3.8.2:
 //! `if (xCtb == xFirstCtb) NumHmvpCand = 0`).
@@ -221,11 +211,8 @@ impl HmvpCandList {
     /// consumes the returned candidates in order — so this method returns
     /// the *full* ordered tail-walk and lets the assembly trim/stop.
     ///
-    /// Returns an empty vec when `NumHmvpCand < 4` (no `hMvpIdx = 3`
-    /// candidate is reachable — `NumHmvpCand − 3 < 1` would underflow the
-    /// "valid index" window; the §8.5.2.3.1 step-3 gate also requires
-    /// `NumHmvpCand > 2`, and the first checked index needs
-    /// `NumHmvpCand ≥ 4` for a non-trivial walk).
+    /// With three entries, offset 3 selects slot zero (§8.5.2.3.1 step 3).
+    /// Shorter histories have no candidates.
     pub fn hmvp_merge_candidates(
         &self,
         m_l_size: usize,
@@ -233,7 +220,7 @@ impl HmvpCandList {
         n_cb_h: i32,
     ) -> Vec<crate::inter::MergeCand> {
         let mut out = Vec::new();
-        if self.num < 4 {
+        if self.num < 3 {
             return out;
         }
         let max_num_checked_history = ((((self.num + 1) >> 2) << 2) as i64) - 1;
@@ -442,13 +429,18 @@ mod tests {
     }
 
     #[test]
-    fn hmvp_merge_empty_when_too_few_entries() {
+    fn hmvp_merge_starts_at_three_entries() {
         let mut h = HmvpCandList::new();
-        for i in 0..3 {
-            h.update(make_cand_l0(i * 4, 0, 0));
-        }
-        // NumHmvpCand = 3 < 4 → no reachable hMvpIdx=3 walk.
+        h.update(make_cand_l0(4, -2, 1));
+        h.update(make_cand_l0(8, 0, 0));
         assert!(h.hmvp_merge_candidates(6, 16, 16).is_empty());
+        h.update(make_cand_l0(8, 0, 0));
+        for size in [4, 6] {
+            let out = h.hmvp_merge_candidates(size, 16, 16);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].ref_idx_l0, 1);
+            assert_eq!(out[0].mv_l0, MotionVector::quarter_pel(4, -2));
+        }
     }
 
     #[test]
