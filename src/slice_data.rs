@@ -2053,7 +2053,7 @@ pub(crate) struct PictureSurface<S> {
     pic: YuvPicture,
     stats: S,
     side_info: SideInfoGrid,
-    chroma_blocks: crate::deblock::ChromaBlocks,
+    filter_blocks: crate::deblock::FilterBlocks,
 }
 
 pub(crate) type IdrSurface = PictureSurface<SliceDecodeStats>;
@@ -2105,7 +2105,7 @@ pub(crate) fn decode_idr_tiles(
         mut pic,
         mut stats,
         mut side_info,
-        mut chroma_blocks,
+        mut filter_blocks,
     } = if let Some(surface) = previous {
         surface
     } else {
@@ -2131,7 +2131,7 @@ pub(crate) fn decode_idr_tiles(
             pic,
             stats,
             side_info,
-            chroma_blocks: Default::default(),
+            filter_blocks: Default::default(),
         }
     };
     let n_pic_ctus = walk
@@ -2219,7 +2219,7 @@ pub(crate) fn decode_idr_tiles(
                 &mut pic,
                 &mut stats,
                 &mut side_info,
-                &mut chroma_blocks,
+                &mut filter_blocks,
                 &walk,
                 &decode,
                 options,
@@ -2248,7 +2248,7 @@ pub(crate) fn decode_idr_tiles(
         pic,
         stats,
         side_info,
-        chroma_blocks,
+        filter_blocks,
     })
 }
 
@@ -2263,9 +2263,9 @@ pub(crate) fn finish_intra(
         mut pic,
         mut stats,
         side_info,
-        chroma_blocks,
+        filter_blocks,
     } = surface;
-    stats.deblock_edges = deblock_picture(&mut pic, &side_info, &chroma_blocks, walk, decode)?;
+    stats.deblock_edges = deblock_picture(&mut pic, &side_info, &filter_blocks, walk, decode)?;
     Ok((pic, stats, side_info))
 }
 
@@ -2273,7 +2273,7 @@ pub(crate) fn finish_intra(
 fn deblock_picture(
     pic: &mut YuvPicture,
     side_info: &SideInfoGrid,
-    chroma_blocks: &crate::deblock::ChromaBlocks,
+    filter_blocks: &crate::deblock::FilterBlocks,
     walk: SliceWalkInputs,
     decode: SliceDecodeInputs,
 ) -> Result<u32> {
@@ -2295,7 +2295,7 @@ fn deblock_picture(
                 offsets: [decode.slice_cb_qp_offset, decode.slice_cr_qp_offset],
                 iqt: decode.sps_iqt_flag,
                 table: decode.chroma_qp_table,
-                blocks: chroma_blocks,
+                blocks: filter_blocks,
             },
         ))
     } else {
@@ -2682,7 +2682,7 @@ fn decode_split_unit(
     pic: &mut YuvPicture,
     stats: &mut SliceDecodeStats,
     side_info: &mut SideInfoGrid,
-    chroma_blocks: &mut crate::deblock::ChromaBlocks,
+    filter_blocks: &mut crate::deblock::FilterBlocks,
     walk: &SliceWalkInputs,
     decode: &SliceDecodeInputs,
     options: ReconstructionOptions,
@@ -2741,7 +2741,7 @@ fn decode_split_unit(
                 pic,
                 stats,
                 side_info,
-                chroma_blocks,
+                filter_blocks,
                 walk,
                 decode,
                 options,
@@ -2776,7 +2776,7 @@ fn decode_split_unit(
                 pic,
                 stats,
                 side_info,
-                chroma_blocks,
+                filter_blocks,
                 walk,
                 decode,
                 options,
@@ -2832,7 +2832,7 @@ fn decode_split_unit(
     if split::is_tree_split_point(constraint_current, r.constraint) {
         stats.tree.chroma_tree_split_points += 1;
         if decode.enable_deblock && decode.sps_addb_flag {
-            chroma_blocks.record(side_info, x0, y0, log2_cb_width, log2_cb_height);
+            filter_blocks.record_chroma(side_info, x0, y0, log2_cb_width, log2_cb_height);
         }
         decode_coding_unit(
             eng,
@@ -4326,7 +4326,7 @@ pub(crate) fn decode_inter_tiles(
         mut pic,
         mut stats,
         mut side_info,
-        mut chroma_blocks,
+        mut filter_blocks,
     } = if let Some(previous) = previous {
         previous
     } else {
@@ -4352,7 +4352,7 @@ pub(crate) fn decode_inter_tiles(
             pic,
             stats,
             side_info,
-            chroma_blocks: Default::default(),
+            filter_blocks: Default::default(),
         }
     };
     let n_pic_ctus = walk
@@ -4447,7 +4447,7 @@ pub(crate) fn decode_inter_tiles(
                 &mut pic,
                 &mut stats,
                 &mut side_info,
-                &mut chroma_blocks,
+                &mut filter_blocks,
                 &mut hmvp,
                 &inputs,
                 x_ctb,
@@ -4479,7 +4479,7 @@ pub(crate) fn decode_inter_tiles(
         pic,
         stats,
         side_info,
-        chroma_blocks,
+        filter_blocks,
     })
 }
 
@@ -4492,9 +4492,9 @@ pub(crate) fn finish_inter(
         mut pic,
         mut stats,
         side_info,
-        chroma_blocks,
+        filter_blocks,
     } = surface;
-    stats.deblock_edges = deblock_picture(&mut pic, &side_info, &chroma_blocks, walk, decode)?;
+    stats.deblock_edges = deblock_picture(&mut pic, &side_info, &filter_blocks, walk, decode)?;
     stats.side_info = side_info;
     Ok((pic, stats))
 }
@@ -4516,7 +4516,7 @@ fn decode_inter_split_unit(
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
     side_info: &mut SideInfoGrid,
-    chroma_blocks: &mut crate::deblock::ChromaBlocks,
+    filter_blocks: &mut crate::deblock::FilterBlocks,
     hmvp: &mut crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
     x0: u32,
@@ -4573,7 +4573,7 @@ fn decode_inter_split_unit(
                 pic,
                 stats,
                 side_info,
-                chroma_blocks,
+                filter_blocks,
                 hmvp,
                 inputs,
                 ch.x0,
@@ -4606,7 +4606,7 @@ fn decode_inter_split_unit(
                 pic,
                 stats,
                 side_info,
-                chroma_blocks,
+                filter_blocks,
                 hmvp,
                 inputs,
                 ch.x0,
@@ -4665,6 +4665,7 @@ fn decode_inter_split_unit(
                 pic,
                 stats,
                 side_info,
+                filter_blocks,
                 hmvp,
                 inputs,
                 x0,
@@ -4683,7 +4684,7 @@ fn decode_inter_split_unit(
     if split::is_tree_split_point(constraint_current, r.constraint) {
         stats.tree.chroma_tree_split_points += 1;
         if inputs.decode.enable_deblock && inputs.decode.sps_addb_flag {
-            chroma_blocks.record(side_info, x0, y0, log2_cb_width, log2_cb_height);
+            filter_blocks.record_chroma(side_info, x0, y0, log2_cb_width, log2_cb_height);
         }
         stats.coding_units += 1;
         decode_inter_intra_cu(
@@ -5732,6 +5733,7 @@ fn decode_inter_coding_unit(
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
     side_info: &mut SideInfoGrid,
+    filter_blocks: &mut crate::deblock::FilterBlocks,
     hmvp: &mut crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
     x0: u32,
@@ -5808,6 +5810,7 @@ fn decode_inter_coding_unit(
             pic,
             stats,
             side_info,
+            filter_blocks,
             hmvp,
             inputs,
             references.options,
@@ -5994,6 +5997,7 @@ fn decode_inter_coding_unit(
                 pic,
                 stats,
                 side_info,
+                filter_blocks,
                 hmvp,
                 inputs,
                 references.options,
@@ -6044,6 +6048,7 @@ fn decode_inter_coding_unit(
                     pic,
                     stats,
                     side_info,
+                    filter_blocks,
                     hmvp,
                     inputs,
                     references.options,
@@ -6153,6 +6158,7 @@ fn decode_inter_coding_unit(
         pic,
         stats,
         side_info,
+        filter_blocks,
         hmvp,
         inputs,
         references.options,
@@ -6337,6 +6343,7 @@ fn decode_inter_cu_residual_and_reconstruct(
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
     side_info: &mut SideInfoGrid,
+    filter_blocks: &mut crate::deblock::FilterBlocks,
     hmvp: &mut crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
     options: ReconstructionOptions,
@@ -6355,6 +6362,7 @@ fn decode_inter_cu_residual_and_reconstruct(
         pic,
         stats,
         side_info,
+        filter_blocks,
         hmvp,
         inputs,
         options,
@@ -6402,6 +6410,7 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
     pic: &mut YuvPicture,
     stats: &mut InterDecodeStats,
     side_info: &mut SideInfoGrid,
+    filter_blocks: &mut crate::deblock::FilterBlocks,
     hmvp: &mut crate::hmvp::HmvpCandList,
     inputs: &InterDecodeInputs<'_, '_>,
     options: ReconstructionOptions,
@@ -6450,6 +6459,7 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
     let log2_cb_c_h = log2_cb_height.saturating_sub(1);
     let n_cb_c = (1usize << log2_cb_c_w) * (1usize << log2_cb_c_h);
     let mut cbf_luma_any = 0u8;
+    let mut uses_ats = false;
     let mut cu_qp = qp.qp_y;
     let mut residual_y_vec: Vec<i32> = Vec::new();
     let mut residual_cb_vec: Vec<i32> = Vec::new();
@@ -6560,6 +6570,7 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
         } else {
             crate::ats::AtsInter::disabled(log2_cb_width, log2_cb_height)
         };
+        uses_ats |= ats_inter.used;
         cbf_luma_any |= cbf_luma;
         // Decode residual blocks per component (into the CB-sized
         // buffers at the TU offset).
@@ -6709,6 +6720,12 @@ fn decode_inter_cu_residual_and_reconstruct_motion(
         }
     }
     // The stamp + deblock consumers read the CB's aggregate cbf.
+    // §8.8.3.4 assigns strength 2 to an ATS block even when its
+    // residual is chroma only. HTDF still uses the actual luma CBF.
+    if uses_ats && cbf_luma_any == 0 && inputs.decode.enable_deblock && inputs.decode.sps_addb_flag
+    {
+        filter_blocks.record_ats(side_info, x0, y0, log2_cb_width, log2_cb_height);
+    }
     let cbf_luma = cbf_luma_any;
     // Stamp the deblocking side-info for this inter CU. We record the
     // MVs (1/4-pel units) and ref_idx 0 / -1 per slot. An affine CU
@@ -10485,6 +10502,90 @@ mod tests {
         let (rows, _) = pic.y.as_chunks::<8>();
         assert!(rows.iter().any(|row| row[..4].iter().any(|&v| v != 200)));
         assert!(rows.iter().all(|row| row[4..].iter().all(|&v| v == 200)));
+    }
+
+    #[test]
+    fn chroma_only_ats_filters_the_shared_edge_without_enabling_luma_htdf() {
+        use crate::cabac::CabacEncoder;
+        let mut enc = CabacEncoder::new();
+        enc.encode_decision(41, 1, 1); // two 16×16 leaves in a 32×16 picture
+        for use_ats in [true, false] {
+            enc.encode_decision(47, 1, 0); // non-skip
+            enc.encode_decision(61, 1, 0); // inter
+            for ctx in 3..=5 {
+                enc.encode_decision(48, ctx, 1);
+            }
+            for _ in 0..2 {
+                enc.encode_decision(73, 1, 1);
+            } // zero MVD
+            enc.encode_decision(74, 1, 1);
+            enc.encode_decision(76, 1, 1); // Cb only
+            enc.encode_decision(77, 1, 0);
+            enc.encode_decision(75, 1, 0);
+            enc.encode_decision(80, 1, use_ats as u8);
+            if use_ats {
+                enc.encode_decision(81, 1, 0); // half block
+                enc.encode_decision(82, 1, 1); // horizontal
+                enc.encode_decision(83, 1, 0);
+            }
+            enc.encode_decision(84, 6, 0);
+            enc.encode_decision(85, 6, 0); // one Cb DC coefficient
+            enc.encode_bypass(0);
+            enc.encode_decision(86, 3, 1);
+        }
+        enc.encode_terminate(true);
+        let bytes = enc.finish();
+        let y: Vec<_> = (0..512)
+            .map(|i| if i % 32 < 16 { 100 } else { 104 })
+            .collect();
+        let chroma = [80; 128];
+        let refs = [RefPictureView {
+            y: &y,
+            cb: &chroma,
+            cr: &chroma,
+            width: 32,
+            height: 16,
+            y_stride: 32,
+            c_stride: 16,
+            chroma_format_idc: 1,
+        }];
+        let inputs = InterDecodeInputs {
+            walk: SliceWalkInputs {
+                pic_width: 32,
+                pic_height: 16,
+                ctb_log2_size_y: 5,
+                min_cb_log2_size_y: 4,
+                max_tb_log2_size_y: 5,
+                chroma_format_idc: 1,
+                tree_gates: CodingTreeGates {
+                    sps_ats_flag: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            decode: SliceDecodeInputs {
+                slice_qp: 38,
+                bit_depth_luma: 8,
+                bit_depth_chroma: 8,
+                enable_deblock: true,
+                sps_addb_flag: true,
+                sps_htdf_flag: true,
+                ..Default::default()
+            },
+            slice_is_b: false,
+            num_ref_idx_active_minus1_l0: 0,
+            num_ref_idx_active_minus1_l1: 0,
+            ref_list_l0: &refs,
+            ref_list_l1: &[],
+            inter_tool_gates: Default::default(),
+            pocs: Default::default(),
+            col_pic: None,
+        };
+        let (pic, stats) = decode_baseline_inter_slice(&bytes, inputs).unwrap();
+        assert_eq!(stats.coding_units, 2);
+        assert_eq!(stats.htdf_blocks, 0);
+        assert!(stats.side_info.cells.iter().all(|cell| cell.cbf_luma == 0));
+        assert!(pic.y[15] > 100 && pic.y[16] < 104);
     }
 
     /// Round 404: ATS-inter **quad** sub-block transform on a 16×16

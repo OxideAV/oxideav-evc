@@ -789,7 +789,15 @@ pub struct AddbOffsets {
 
 /// §8.8.3.4 — boundary filtering strength between the CUs covering the
 /// luma positions P and Q (probed from the side-info grid).
-fn addb_bs(grid: &SideInfoGrid, xp: u32, yp: u32, xq: u32, yq: u32, ctb_log2_size_y: u32) -> u32 {
+fn addb_bs(
+    grid: &SideInfoGrid,
+    blocks: &FilterBlocks,
+    xp: u32,
+    yp: u32,
+    xq: u32,
+    yq: u32,
+    ctb_log2_size_y: u32,
+) -> u32 {
     let p = grid.at((xp >> 2) as usize, (yp >> 2) as usize);
     let q = grid.at((xq >> 2) as usize, (yq >> 2) as usize);
     let p_intra = p.pred_mode == CuPredMode::Intra;
@@ -804,10 +812,13 @@ fn addb_bs(grid: &SideInfoGrid, xp: u32, yp: u32, xq: u32, yq: u32, ctb_log2_siz
     if p_intra || q_intra || p.pred_mode == CuPredMode::Ibc || q.pred_mode == CuPredMode::Ibc {
         return 3;
     }
-    // Coded residual on either side → 2. (The `ats_cu_inter_flag == 1`
-    // arm shares this strength; ATS-inter is not yet decoded by the
-    // walkers so no cell carries it.)
-    if p.cbf_luma != 0 || q.cbf_luma != 0 {
+    // Chroma-only ATS also selects strength 2, independently of the
+    // luma coefficients used to decide whether to run HTDF.
+    if p.cbf_luma != 0
+        || q.cbf_luma != 0
+        || blocks.uses_ats(grid, xp, yp)
+        || blocks.uses_ats(grid, xq, yq)
+    {
         return 2;
     }
     // eqs. 1218-1232: reference/motion comparison at 1/4-pel (>= 4 ==
@@ -963,31 +974,69 @@ fn addb_filter_strong(
     q[2] = q2n.clamp(0, max_val);
 }
 
-/// A dual-tree chroma block spans multiple luma leaves. Mark edges
-/// inside it on the same 4×4 grid used for boundary strength.
+/// Per-picture deblocking metadata on the 4×4 luma grid. Only allocate
+/// the map for dual-tree chroma blocks or chroma-only ATS residuals.
 #[derive(Default)]
-pub(crate) struct ChromaBlocks {
-    interior: Vec<u8>,
+pub(crate) struct FilterBlocks {
+    flags: Vec<u8>,
 }
 
-impl ChromaBlocks {
+impl FilterBlocks {
     const VERTICAL: u8 = 1;
     const HORIZONTAL: u8 = 2;
+    const ATS: u8 = 4;
 
-    pub(crate) fn record(&mut self, grid: &SideInfoGrid, x: u32, y: u32, log2_w: u32, log2_h: u32) {
-        if self.interior.is_empty() {
-            self.interior.resize(grid.cells.len(), 0);
+    fn record(
+        &mut self,
+        grid: &SideInfoGrid,
+        x: u32,
+        y: u32,
+        [log2_w, log2_h]: [u32; 2],
+        ats: bool,
+    ) {
+        if self.flags.is_empty() {
+            self.flags.resize(grid.cells.len(), 0);
         }
         let (left, top) = ((x >> 2) as usize, (y >> 2) as usize);
         let right = (left + (1 << (log2_w - 2))).min(grid.w_cells);
         let bottom = (top + (1 << (log2_h - 2))).min(grid.h_cells);
         for row in top..bottom {
             for col in left..right {
-                self.interior[row * grid.w_cells + col] =
-                    if col > left { Self::VERTICAL } else { 0 }
-                        | if row > top { Self::HORIZONTAL } else { 0 };
+                self.flags[row * grid.w_cells + col] |= if ats {
+                    Self::ATS
+                } else {
+                    (if col > left { Self::VERTICAL } else { 0 })
+                        | if row > top { Self::HORIZONTAL } else { 0 }
+                };
             }
         }
+    }
+
+    pub(crate) fn record_ats(
+        &mut self,
+        grid: &SideInfoGrid,
+        x: u32,
+        y: u32,
+        log2_w: u32,
+        log2_h: u32,
+    ) {
+        self.record(grid, x, y, [log2_w, log2_h], true);
+    }
+
+    pub(crate) fn record_chroma(
+        &mut self,
+        grid: &SideInfoGrid,
+        x: u32,
+        y: u32,
+        log2_w: u32,
+        log2_h: u32,
+    ) {
+        self.record(grid, x, y, [log2_w, log2_h], false);
+    }
+
+    fn uses_ats(&self, grid: &SideInfoGrid, x: u32, y: u32) -> bool {
+        let i = (y >> 2) as usize * grid.w_cells + (x >> 2) as usize;
+        self.flags.get(i).is_some_and(|f| f & Self::ATS != 0)
     }
 
     fn internal(&self, grid: &SideInfoGrid, x: u32, y: u32, vertical: bool) -> bool {
@@ -997,7 +1046,7 @@ impl ChromaBlocks {
         } else {
             Self::HORIZONTAL
         };
-        self.interior.get(index).is_some_and(|v| v & mask != 0)
+        self.flags.get(index).is_some_and(|v| v & mask != 0)
     }
 }
 
@@ -1005,7 +1054,7 @@ pub(crate) struct AddbChroma<'a> {
     pub offsets: [i32; 2],
     pub iqt: bool,
     pub table: Option<&'a crate::dra::ChromaQpTable>,
-    pub blocks: &'a ChromaBlocks,
+    pub blocks: &'a FilterBlocks,
 }
 
 /// §8.8.3.3 — filter one coding-block boundary edge (the left edge for
@@ -1079,7 +1128,7 @@ fn addb_filter_cb_edge(
         if xq_l >= pic.width || yq_l >= pic.height {
             continue;
         }
-        let bs = addb_bs(grid, xp_l, yp_l, xq_l, yq_l, ctb_log2_size_y);
+        let bs = addb_bs(grid, chroma.blocks, xp_l, yp_l, xq_l, yq_l, ctb_log2_size_y);
         if bs == 0 {
             continue;
         }
@@ -1248,7 +1297,7 @@ pub fn addb_deblock_picture(
             offsets: [cb_qp_offset, cr_qp_offset],
             iqt: true,
             table: None,
-            blocks: &ChromaBlocks::default(),
+            blocks: &FilterBlocks::default(),
         },
     )
 }
@@ -1508,10 +1557,10 @@ mod tests {
     fn addb_dual_tree_excludes_interior_luma_edges_from_chroma() {
         let (mut pic, grid) = addb_chroma_step(16, 6, true);
         let before = pic.cb.clone();
-        let mut blocks = ChromaBlocks::default();
+        let mut blocks = FilterBlocks::default();
         // Only the top half has one chroma block spanning both
         // luma leaves. The bottom edge segments still filter.
-        blocks.record(&grid, 0, 0, 4, 2);
+        blocks.record_chroma(&grid, 0, 0, 4, 2);
         let chroma = AddbChroma {
             offsets: [0, 0],
             iqt: true,
@@ -2046,30 +2095,47 @@ mod tests {
     /// difference → 1; matching motion → 0.
     #[test]
     fn round397_addb_bs_cascade() {
+        let blocks = FilterBlocks::default();
         let mut g = SideInfoGrid::new(128, 64);
         // P at (56..64, 0..8) intra; Q at (64..72, 0..8) intra — the
         // 64-boundary is a CTU boundary at CtbLog2SizeY = 6.
         g.stamp_block(56, 0, 8, 8, addb_cell(CuPredMode::Intra, 0, (0, 0), -1, 30));
         g.stamp_block(64, 0, 8, 8, addb_cell(CuPredMode::Intra, 0, (0, 0), -1, 30));
-        assert_eq!(addb_bs(&g, 63, 0, 64, 0, 6), 4, "intra across CTU");
-        assert_eq!(addb_bs(&g, 63, 0, 64, 0, 7), 3, "same CTU → 3");
+        assert_eq!(addb_bs(&g, &blocks, 63, 0, 64, 0, 6), 4, "intra across CTU");
+        assert_eq!(addb_bs(&g, &blocks, 63, 0, 64, 0, 7), 3, "same CTU → 3");
         // IBC neighbour → 3.
         g.stamp_block(64, 0, 8, 8, addb_cell(CuPredMode::Ibc, 0, (0, 0), -1, 30));
         g.stamp_block(56, 0, 8, 8, addb_cell(CuPredMode::Inter, 0, (0, 0), 0, 30));
-        assert_eq!(addb_bs(&g, 63, 0, 64, 0, 6), 3);
+        assert_eq!(addb_bs(&g, &blocks, 63, 0, 64, 0, 6), 3);
         // Coded inter residual → 2.
         g.stamp_block(64, 0, 8, 8, addb_cell(CuPredMode::Inter, 1, (0, 0), 0, 30));
-        assert_eq!(addb_bs(&g, 63, 0, 64, 0, 6), 2);
+        assert_eq!(addb_bs(&g, &blocks, 63, 0, 64, 0, 6), 2);
         // Motion difference ≥ 4 quarter-pel → 1 (eq. 1231 shape:
         // refIdx0L0 == refIdx1L0 = 0, both L1 = −1).
         g.stamp_block(64, 0, 8, 8, addb_cell(CuPredMode::Inter, 0, (4, 0), 0, 30));
-        assert_eq!(addb_bs(&g, 63, 0, 64, 0, 6), 1);
+        assert_eq!(addb_bs(&g, &blocks, 63, 0, 64, 0, 6), 1);
         // Matching motion → 0.
         g.stamp_block(64, 0, 8, 8, addb_cell(CuPredMode::Inter, 0, (0, 0), 0, 30));
-        assert_eq!(addb_bs(&g, 63, 0, 64, 0, 6), 0);
+        assert_eq!(addb_bs(&g, &blocks, 63, 0, 64, 0, 6), 0);
         // Different reference indices → 1.
         g.stamp_block(64, 0, 8, 8, addb_cell(CuPredMode::Inter, 0, (0, 0), 1, 30));
-        assert_eq!(addb_bs(&g, 63, 0, 64, 0, 6), 1);
+        assert_eq!(addb_bs(&g, &blocks, 63, 0, 64, 0, 6), 1);
+    }
+
+    #[test]
+    fn ats_on_either_side_keeps_luma_flags_and_chroma_boundaries_independent() {
+        let mut grid = SideInfoGrid::new(32, 16);
+        grid.stamp_block(0, 0, 32, 16, addb_cell(CuPredMode::Inter, 0, (0, 0), 0, 30));
+        let mut blocks = FilterBlocks::default();
+        blocks.record_chroma(&grid, 0, 0, 4, 4);
+        blocks.record_ats(&grid, 8, 0, 3, 3);
+        assert!(blocks.internal(&grid, 8, 0, true));
+        assert!(!blocks.internal(&grid, 16, 0, true));
+        assert_eq!(addb_bs(&grid, &blocks, 7, 0, 8, 0, 5), 2);
+        assert_eq!(addb_bs(&grid, &blocks, 15, 4, 16, 4, 5), 2);
+        assert_eq!(addb_bs(&grid, &blocks, 15, 8, 16, 8, 5), 0);
+        grid.at_mut(4, 1).pred_mode = CuPredMode::Intra;
+        assert_eq!(addb_bs(&grid, &blocks, 15, 4, 16, 4, 5), 3);
     }
 
     /// Table 34/35 spot values + the eq. 1233-1238 threshold math.
