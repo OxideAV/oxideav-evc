@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.0.9](https://github.com/OxideAV/oxideav-evc/compare/v0.0.8...v0.0.9) - 2027-01-02
+
+### Fixed
+
+- account for chroma-only ATS when deblocking without enabling HTDF
+- share MMVD offset scaling and round the nearer reference symmetrically
+- project inherited affine motion from the shared edge with the requested model
+- use the first history merge candidate at three entries
+
+### Other
+
+- visit deblocking planes and transform edges without per-block allocation
+- compute only the affine merge candidates needed by the decoder
+- use a ring buffer and lazy merge candidates for motion history
+
 ## [0.0.8](https://github.com/OxideAV/oxideav-evc/compare/v0.0.7...v0.0.8) - 2027-01-01
 
 ### Added
