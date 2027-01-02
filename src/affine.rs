@@ -405,10 +405,8 @@ pub fn affine_center_mv(
 /// extra bottom-right corner in `mv_br` so this module can pick the
 /// correct row without re-reading the motion grid.
 ///
-/// `motion_model_idc` is the neighbour's `MotionModelIdc[ xNb ][ yNb ]`
-/// (1 = 4-parameter, 2 = 6-parameter), selecting whether the genuine
-/// `dHorY`/`dVerY` (eqs. 752/753) or the 4-parameter rotation identity
-/// (eqs. 754/755) is used.
+/// `motion_model_idc` records the neighbour's model. A merge inherits
+/// that model, while explicit prediction can request a different model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct NeighbourAffineSource {
     /// `( xNb, yNb )` — neighbour top-left, picture-relative.
@@ -475,7 +473,11 @@ pub fn inherited_cp_mvs(
     let d_ver_x = (right.y - base.y) << sh_w;
 
     // eqs. 752-755 — dHorY / dVerY.
-    let (d_hor_y, d_ver_y) = if !is_ctu_boundary && src.motion_model_idc == 2 {
+    // §8.5.3.3 names the neighbour's model for the vertical gradient.
+    // In the ISO streams (including AFF_E), explicit prediction uses the
+    // model being predicted. Two points imply rotation. Three points use
+    // the neighbour's stored bottom-left sample even for a two-point source.
+    let (d_hor_y, d_ver_y) = if !is_ctu_boundary && num_cp_mv == 3 {
         // 6-parameter genuine vertical gradient (eqs. 752/753): bottom-left
         // minus top-left, scaled by 7 − log2NbH.
         (
@@ -488,7 +490,9 @@ pub fn inherited_cp_mvs(
     };
 
     let dx = x_cb - src.x_nb;
-    let dy = y_cb - src.y_nb;
+    // Across a CTU row the base is already on the shared edge. Project
+    // from there to avoid adding the neighbour's height a second time.
+    let dy = if is_ctu_boundary { 0 } else { y_cb - src.y_nb };
     let cb_w = cb_width as i32;
     let cb_h = cb_height as i32;
 
@@ -727,6 +731,47 @@ mod tests {
             assert!(c.x >= -(1 << 15) && c.x < (1 << 15));
             assert!(c.y >= -(1 << 15) && c.y < (1 << 15));
         }
+    }
+
+    #[test]
+    fn projection_uses_the_requested_number_of_control_points() {
+        let mut src = NeighbourAffineSource {
+            n_nb_w: 16,
+            n_nb_h: 16,
+            mv_tl: cp(0, 0),
+            mv_tr: cp(8, 4),
+            mv_bl: cp(2, -6),
+            motion_model_idc: 2,
+            ..Default::default()
+        };
+        // The two-point model rotates (8, 4) to (-4, 8).
+        assert_eq!(
+            inherited_cp_mvs(0, 16, 16, 16, 2, 64, src),
+            [cp(-4, 8), cp(4, 12)]
+        );
+        // A three-point predictor uses the actual vertical difference.
+        src.motion_model_idc = 1;
+        assert_eq!(
+            inherited_cp_mvs(0, 16, 16, 16, 3, 64, src),
+            [cp(2, -6), cp(10, -2), cp(4, -12)]
+        );
+    }
+
+    #[test]
+    fn projection_across_ctu_rows_starts_on_the_shared_edge() {
+        let src = NeighbourAffineSource {
+            n_nb_w: 16,
+            n_nb_h: 16,
+            y_nb: 48,
+            mv_bl: cp(4, 8),
+            mv_br: cp(12, 4),
+            motion_model_idc: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            inherited_cp_mvs(8, 64, 8, 8, 3, 64, src),
+            [cp(8, 6), cp(12, 4), cp(10, 10)]
+        );
     }
 
     /// §8.5.3.3 — the CTU-boundary path samples the neighbour's bottom

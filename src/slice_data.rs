@@ -5260,8 +5260,10 @@ fn admvp_affine_amvp_motion(
         };
         let (a0c, m0) = scan(&[pos.b2, pos.b3, pos.a2]);
         let (a1c, m1) = scan(&[pos.b0, pos.b1, pos.c2]);
-        let (a2c, m2) = scan(&[pos.a1, pos.a0]);
-        let (a3c, m3) = scan(&[pos.c1, pos.c0]);
+        // Follow the A and C group order used in the conformance
+        // streams. Check the lower diagonal before the side sample.
+        let (a2c, m2) = scan(&[pos.a0, pos.a1]);
+        let (a3c, m3) = scan(&[pos.c0, pos.c1]);
         let corner_avail = [a0c, a1c, a2c, a3c];
         let corner_mv = [m0, m1, m2, m3];
         let constructed = crate::affine_cand::constructed_mvp_candidate(
@@ -16197,6 +16199,43 @@ mod tests {
         let cp = [mv(0, 0), mv(12, -16), mv(0, 16)];
         let expected = crate::affine::affine_subblock_mvs(16, 16, 3, &cp, 2, 2);
         assert_eq!(motion.l0.unwrap().field, expected);
+    }
+
+    #[test]
+    fn affine_amvp_prefers_lower_diagonals_for_corner_fallback() {
+        use crate::inter_cu_syntax::{ExplicitAffineDecision, ExplicitAffineList};
+        let inputs = cpmv_store_inputs();
+        let aff = ExplicitAffineDecision {
+            affine_mode_flag: false,
+            l0: Some(ExplicitAffineList {
+                ref_idx: 0,
+                mvp_flag: 0,
+                mvd_flag: false,
+                mvd_cp: [MotionVector::default(); 3],
+            }),
+            l1: None,
+        };
+        for x in [12, 32] {
+            let mut grid = SideInfoGrid::new(64, 64);
+            for (y, mv) in [(28, 4), (32, 8)] {
+                grid.stamp_block(
+                    x,
+                    y,
+                    4,
+                    4,
+                    CuSideInfo {
+                        pred_mode: CuPredMode::Inter,
+                        ref_idx_l0: 0,
+                        ref_idx_l1: -1,
+                        mv_l0_x: mv,
+                        ..Default::default()
+                    },
+                );
+                let motion =
+                    admvp_affine_amvp_motion(&inputs, &grid, &aff, 16, 16, 16, 16).unwrap();
+                assert_eq!(motion.l0.unwrap().center, MotionVector::quarter_pel(mv, 0));
+            }
+        }
     }
 
     /// §8.5.3.5 — an explicit-affine CU at (16, 0) with `mvp_flag = 0`
