@@ -15,18 +15,14 @@
 //!    group 2 keeps only the derived list), and a P base retargets
 //!    `refIdxL0` (with either a fixed ±3 x-nudge when the target equals
 //!    the source, or a POC-ratio rescale when it differs).
-//! 2. **Offset scaling** (eqs. 591-612): the `MmvdOffset` is assigned to
-//!    the list whose `|currPocDiff|` is smaller and POC-ratio-scaled onto
-//!    the other (eqs. 599-606), negated on L1 when the two POC distances
-//!    straddle the current picture (eqs. 607-610); a uni-pred candidate
-//!    takes the offset on its active list only (eqs. 611/612).
-//!
-//! All truth from ISO/IEC 23094-1:2020(E); every equation number below
-//! cites that document.
+//! 2. **Offset scaling**. For two active lists the more distant picture
+//!    takes the full offset. Scale the nearer picture's offset by the
+//!    distance ratio, then negate the L1 offset for opposite sides.
+//!    A single active list takes the full offset.
 
 use oxideav_core::{Error, Result};
 
-use crate::inter::MotionVector;
+use crate::inter::{MMVD_P_SAME_TARGET_SHIFT, MotionVector, mmvd_signed_scale_mv as scale_mv};
 use crate::merge::MergedMotion;
 use crate::tmvp::diff_pic_order_cnt;
 
@@ -86,44 +82,7 @@ fn dist_scale_factor(num: i32, den: i32) -> Result<i32> {
             "evc mmvd: zero POC distance in distScaleFactor derivation (§8.5.2.3.9)",
         ));
     }
-    Ok((((num as i64) << 5).wrapping_div(den as i64)) as i32)
-}
-
-/// eqs. 543/544 (and the parallel 552/553, 560/561, 572/573, 581/582,
-/// 589/590) — scale one MV component by `distScaleFactor` with the
-/// explicit `Sign`/`Abs` decomposition (round-half-away-from-zero) and
-/// the `Clip3( −32768, 32767, … )`.
-fn scale_mv_component(dist_scale_factor: i32, comp: i32) -> i32 {
-    let p = (dist_scale_factor as i64) * (comp as i64);
-    let mag = (p.abs() + 16) >> 5;
-    let signed = if p < 0 { -mag } else { mag };
-    signed.clamp(-32768, 32767) as i32
-}
-
-/// Scale a whole MV by `distScaleFactor` (both components via
-/// [`scale_mv_component`]).
-fn scale_mv(dist_scale_factor: i32, mv: MotionVector) -> MotionVector {
-    MotionVector {
-        x: scale_mv_component(dist_scale_factor, mv.x),
-        y: scale_mv_component(dist_scale_factor, mv.y),
-    }
-}
-
-/// eqs. 600/601/605/606 — the *offset* scaling differs from the motion
-/// scaling: the spec writes the literal `( distScaleFactor * d + 16 ) >> 5`
-/// with no `Sign`/`Abs` decomposition (`distScaleFactor` is
-/// non-negative here, built from `Abs( currPocDiff )` ratios), so a
-/// negative product rounds toward −∞ under the arithmetic shift.
-fn scale_offset_component(dist_scale_factor: i32, comp: i32) -> i32 {
-    let p = (dist_scale_factor as i64) * (comp as i64) + 16;
-    (p >> 5).clamp(-32768, 32767) as i32
-}
-
-fn scale_offset(dist_scale_factor: i32, off: MotionVector) -> MotionVector {
-    MotionVector {
-        x: scale_offset_component(dist_scale_factor, off.x),
-        y: scale_offset_component(dist_scale_factor, off.y),
-    }
+    crate::inter::mmvd_signed_dist_scale_factor(num, den)
 }
 
 /// The eq.-538/555/567/584 secondary-reference test: prefer `refIdx = 1`
@@ -200,7 +159,7 @@ pub fn mmvd_motion_vector(
             };
             if target == m.ref_idx_l0 {
                 // eqs. 547/548 — same reference: fixed +3 x-nudge.
-                m.mv_l0.x = m.mv_l0.x.wrapping_add(3);
+                m.mv_l0.x = m.mv_l0.x.wrapping_add(MMVD_P_SAME_TARGET_SHIFT);
             } else {
                 let curr_poc_diff_l0 = pocs.curr_poc_diff(0, m.ref_idx_l0)?; // eq. 549
                 let curr_poc_diff_target = pocs.curr_poc_diff(0, target)?; // eq. 550
@@ -249,7 +208,7 @@ pub fn mmvd_motion_vector(
             };
             if target == m.ref_idx_l0 {
                 // eqs. 576/577 — same reference: fixed −3 x-nudge.
-                m.mv_l0.x = m.mv_l0.x.wrapping_sub(3);
+                m.mv_l0.x = m.mv_l0.x.wrapping_sub(MMVD_P_SAME_TARGET_SHIFT);
             } else {
                 let curr_poc_diff_l0 = pocs.curr_poc_diff(0, m.ref_idx_l0)?; // eq. 578
                 let curr_poc_diff_target = pocs.curr_poc_diff(0, target)?; // eq. 579
@@ -272,50 +231,23 @@ pub fn mmvd_motion_vector(
         }
     }
 
-    // Stage 2 — the per-list MVD (offset) derivation.
-    let (mvd_l0, mvd_l1) = if m.pred_flag_l0 && m.pred_flag_l1 {
-        let curr_poc_diff_l0 = pocs.curr_poc_diff(0, m.ref_idx_l0)?; // eq. 591
-        let curr_poc_diff_l1 = pocs.curr_poc_diff(1, m.ref_idx_l1)?; // eq. 592
-        let (d0, mut d1) = if curr_poc_diff_l0.abs() == curr_poc_diff_l1.abs() {
-            // eqs. 593-596 — equal distances: both lists take the offset.
-            (offset, offset)
-        } else if curr_poc_diff_l0.abs() > curr_poc_diff_l1.abs() {
-            // eqs. 597-601 — L1 nearer: offset on L1, scaled onto L0.
-            let dsf = dist_scale_factor(curr_poc_diff_l1.abs(), curr_poc_diff_l0.abs())?; // eq. 599
-            (scale_offset(dsf, offset), offset)
-        } else {
-            // eqs. 602-606 — L0 nearer: offset on L0, scaled onto L1.
-            let dsf = dist_scale_factor(curr_poc_diff_l0.abs(), curr_poc_diff_l1.abs())?; // eq. 604
-            (offset, scale_offset(dsf, offset))
-        };
-        // eqs. 607-610 — opposite-side references: negate the L1 delta.
-        if (curr_poc_diff_l0 as i64) * (curr_poc_diff_l1 as i64) < 0 {
-            d1 = MotionVector { x: -d1.x, y: -d1.y };
-        }
-        (d0, d1)
-    } else {
-        // eqs. 611/612 — uni-pred: the active list takes the offset.
+    let (diff0, diff1) = if m.pred_flag_l0 && m.pred_flag_l1 {
         (
-            if m.pred_flag_l0 {
-                offset
-            } else {
-                MotionVector::default()
-            },
-            if m.pred_flag_l1 {
-                offset
-            } else {
-                MotionVector::default()
-            },
+            pocs.curr_poc_diff(0, m.ref_idx_l0)?,
+            pocs.curr_poc_diff(1, m.ref_idx_l1)?,
         )
+    } else {
+        (0, 0)
     };
-
-    // eqs. 613-616 — apply the deltas (16-bit modular per §8.5.2).
-    if m.pred_flag_l0 {
-        m.mv_l0 = m.mv_l0.wrapping_add(&mvd_l0);
-    }
-    if m.pred_flag_l1 {
-        m.mv_l1 = m.mv_l1.wrapping_add(&mvd_l1);
-    }
+    (m.mv_l0, m.mv_l1) = crate::inter::mmvd_apply_bipred_offset(
+        m.mv_l0,
+        m.mv_l1,
+        offset,
+        diff0,
+        diff1,
+        m.pred_flag_l0,
+        m.pred_flag_l1,
+    )?;
     Ok(m)
 }
 
@@ -378,28 +310,43 @@ mod tests {
             ref_pocs_l0: &[2], // diff +2
             ref_pocs_l1: &[0], // diff +4
         };
-        // |L0| = 2 < |L1| = 4 → offset on L0, scaled ×2 onto L1
-        // (dsf = (2 << 5) / 4 = 16 → (16·4 + 16) >> 5 = 2 … wait: the
-        // *smaller* distance scales the *larger* list DOWN? eq. 604 dsf =
-        // (|L0| << 5)/|L1| = 16; d1 = (16·4+16)>>5 = 2). Same sign.
         let m = mmvd_motion_vector(bi_base(), 0, mv(4, 0), true, [1, 1], &pocs).unwrap();
-        assert_eq!(m.mv_l0, mv(44, -24)); // full offset on the nearer L0
-        assert_eq!(m.mv_l1, mv(-6, 12)); // +2 scaled offset, not negated
+        assert_eq!(m.mv_l0, mv(42, -24));
+        assert_eq!(m.mv_l1, mv(-4, 12));
     }
 
-    /// group 0, bi-pred, |L0| > |L1|: offset rides L1, scaled onto L0
-    /// (eqs. 597-601).
     #[test]
-    fn group0_bipred_l1_nearer_scales_l0() {
+    fn group0_bipred_scales_nearer_l1() {
         let pocs = MmvdPocs {
             curr_poc: 4,
-            ref_pocs_l0: &[0], // diff +4
-            ref_pocs_l1: &[2], // diff +2
+            ref_pocs_l0: &[0],
+            ref_pocs_l1: &[2],
         };
         let m = mmvd_motion_vector(bi_base(), 0, mv(8, 0), true, [1, 1], &pocs).unwrap();
-        // dsf = (2 << 5) / 4 = 16 → d0 = (16·8 + 16) >> 5 = 4.
-        assert_eq!(m.mv_l0, mv(44, -24));
+        assert_eq!(m.mv_l0, mv(48, -24));
+        assert_eq!(m.mv_l1, mv(-4, 12));
+    }
+
+    #[test]
+    fn negative_half_step_rounds_away_before_l1_mirroring() {
+        // A 1:3 ratio yields the fixed-point scale 10/32. The shorter
+        // offset is -2.5 in quarter-sample units, rounded to -3.
+        let pocs = MmvdPocs {
+            curr_poc: 4,
+            ref_pocs_l0: &[0],
+            ref_pocs_l1: &[16],
+        };
+        let m = mmvd_motion_vector(bi_base(), 0, mv(-8, 0), true, [1, 1], &pocs).unwrap();
+        assert_eq!(m.mv_l0, mv(37, -24));
         assert_eq!(m.mv_l1, mv(0, 12));
+
+        let pocs = MmvdPocs {
+            curr_poc: 12,
+            ..pocs
+        };
+        let m = mmvd_motion_vector(bi_base(), 0, mv(0, -8), true, [1, 1], &pocs).unwrap();
+        assert_eq!(m.mv_l0, mv(40, -32));
+        assert_eq!(m.mv_l1, mv(-8, 15));
     }
 
     /// group 0, uni-pred L0: offset applies to L0 only (eqs. 611/612).

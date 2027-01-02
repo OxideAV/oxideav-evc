@@ -1300,79 +1300,8 @@ pub fn mmvd_direction_idx_ctx_inc(bin_idx: u32) -> Result<usize> {
     Ok(bin_idx as usize)
 }
 
-// ===========================================================================
-// §8.5.2.3.9 — Bipred MMVD offset distribution (eqs. 591-616)
-// ===========================================================================
-//
-// Round 223 lands the symmetric / asymmetric bipred branch of the §8.5.2.3.9
-// "Derivation process for MMVD motion vector". Round 218 covered Table 9 +
-// Table 10 + eqs. 133/134 (`MmvdOffset`); this round consumes that offset
-// plus the POC distances of `(currPic, RefPicList0[refIdxL0])` and
-// `(currPic, RefPicList1[refIdxL1])` to produce the per-list MV deltas
-// `mMvdL0` and `mMvdL1`, and accumulates them into `mMvL0` / `mMvL1`.
-//
-// The bipred sub-process (eqs. 591-616) splits on the relative magnitudes
-// of the two POC diffs:
-//
-// 1. `Abs(currPocDiffL0) == Abs(currPocDiffL1)` — symmetric case
-//    (eqs. 593-596): both `mMvdLX = MmvdOffset` directly.
-//
-// 2. `Abs(currPocDiffL0) > Abs(currPocDiffL1)` — L1 closer
-//    (eqs. 597-601): `mMvdL1 = MmvdOffset`, then `mMvdL0` is scaled from
-//    `mMvdL1` by `distScaleFactor = (Abs(L1) << 5) / Abs(L0)` via the
-//    round-half-up form `Clip3(-32768, 32767, (sf * mMvdL1[k] + 16) >> 5)`.
-//
-// 3. `Abs(currPocDiffL0) < Abs(currPocDiffL1)` — L0 closer
-//    (eqs. 602-606): symmetric to case 2 with the roles swapped.
-//
-// After case 2 / case 3, if `currPocDiffL0 * currPocDiffL1 < 0` (the
-// reference pictures sit on opposite sides of `currPic` in display order),
-// eqs. 607-610 negate `mMvdL1` to flip its sign relative to `mMvdL0`. (The
-// no-op identities `mMvdL0 = mMvdL0` at eqs. 607/608 are the spec's way of
-// emphasising that only `mMvdL1` is touched.)
-//
-// The "Otherwise" branch at eqs. 611-612 covers the one-list-active case
-// (`predFlagL0 ^ predFlagL1 == 1`): each active list gets `MmvdOffset`, the
-// inactive list gets zero.
-//
-// Eqs. 613-616 close out the process by adding `mMvdLX` to the merge
-// candidate's `mvLX[0][0]`, producing the final MMVD motion vectors.
-//
-// All arithmetic uses signed 32-bit intermediates and clips the per-list
-// MVD components to signed 16-bit range. The spec's `Clip3(-32768, 32767,
-// ...)` wrapping ensures the upstream `mMvL0 += mMvdL0` accumulation
-// (eqs. 613-614) operates on already-clipped values; the addition then
-// goes through the same `wrap16` modular semantics as eqs. 436/439.
-//
-// Spec typo: eq. 601 (page 170) reads
-// `Clip3( −32768, 32767 ( distScaleFactor * mMvdL1[ 1 ] + 16 ) >> 5 )` —
-// the comma between `32767` and the inner expression is missing in the
-// typeset PDF. Context-determined: the form is identical to eq. 600 on
-// the y component.
-//
-// Docs gap none. The §8.5.2.3.9 entry-point process (eqs. 531-590) covers
-// the `mmvd_group_idx ∈ { 1, 2 }` ref-list reassignment branches plus a
-// `slice_type == P` sub-branch (eq. 545-553, 574-582), both of which need
-// `slice_type`, `NumRefIdxActive[]`, and the populated `RefPicList0/1`
-// arrays — wiring that needs an §8.5.2.3.x merge-candidate-list pass to
-// land first. This round confines itself to the bipred and one-list-active
-// distribution + final accumulation, which is self-contained given the
-// inputs.
-
-/// §8.5.2.3.9 / eq. 588 (P-slice form), eq. 599, eq. 604 — POC-difference
-/// scaling factor used by the bipred MMVD branch:
-///
-/// ```text
-/// distScaleFactor = ( |pocDiffNum| << 5 ) / |pocDiffDen|
-/// ```
-///
-/// The numerator and denominator forms in eqs. 599 / 604 explicitly take
-/// `Abs(currPocDiffL?)` of both arguments, so this helper accepts already-
-/// absolute values. The result is always non-negative.
-///
-/// `pocDiffDen` must be non-zero; the bipred branch only enters with both
-/// L0 and L1 ref pictures active, and POC equality already routed the
-/// caller into the symmetric eqs. 593-596 path.
+/// Ratio of two absolute picture distances in units of 1/32. A negative
+/// input, zero denominator or unrepresentable result returns an error.
 pub fn mmvd_dist_scale_factor(abs_poc_num: i32, abs_poc_den: i32) -> Result<i32> {
     if abs_poc_den <= 0 {
         return Err(Error::unsupported(format!(
@@ -1384,71 +1313,13 @@ pub fn mmvd_dist_scale_factor(abs_poc_num: i32, abs_poc_den: i32) -> Result<i32>
             "evc inter: mmvd_dist_scale_factor needs non-negative numerator, got {abs_poc_num} (§8.5.2.3.9 eq. 599/604)"
         )));
     }
-    Ok((abs_poc_num << 5) / abs_poc_den)
+    mmvd_signed_dist_scale_factor(abs_poc_num, abs_poc_den)
 }
 
-/// `Clip3(-32768, 32767, ...)` — eq. 600 / 601 / 605 / 606 component
-/// clipper. The bipred MMVD path produces 32-bit intermediates (POC scale
-/// factor × MV component + bias) which the spec then clamps back into
-/// signed 16-bit range, matching the §6.5 storage of MV components.
-fn clip_mvd_component(v: i32) -> i32 {
-    v.clamp(-32768, 32767)
-}
-
-/// §8.5.2.3.9 — round-half-up POC scaling of a single MV component, the
-/// form used by eqs. 600 / 601 / 605 / 606:
-///
-/// ```text
-/// out = Clip3(-32768, 32767, (distScaleFactor * mvComponent + 16) >> 5)
-/// ```
-///
-/// The `+16` bias plus `>> 5` is the spec's round-half-up reduction of a
-/// 5-bit fractional scaling. Rust's arithmetic right-shift on signed
-/// integers makes the semantics deterministic for both signs of the
-/// product.
-fn mmvd_scale_component(dist_scale_factor: i32, mv_component: i32) -> i32 {
-    let raw = dist_scale_factor
-        .wrapping_mul(mv_component)
-        .wrapping_add(16)
-        >> 5;
-    clip_mvd_component(raw)
-}
-
-/// §8.5.2.3.9 / eqs. 591-616 — bipred + one-list-active MMVD offset
-/// distribution and final motion-vector accumulation.
-///
-/// This is the tail of §8.5.2.3.9: it runs after the §7.4.7 / Table-9-10
-/// derivation produced `MmvdOffset`, after merge-candidate selection
-/// produced `mvL0` / `mvL1`, and after `mmvd_group_idx ∈ { 1, 2 }`
-/// reassignment (if any) settled `refIdxLX` / `predFlagLX`.
-///
-/// Inputs:
-///
-/// * `mv_l0`, `mv_l1` — the merge candidate's per-list motion vectors,
-///   already loaded into `mMvL0` / `mMvL1` by eqs. 531-532. Components
-///   live in the same signed 16-bit range as the spec's `mvLX[0][0]`.
-/// * `mmvd_offset` — the §7.4.7 / round-218 axis-aligned `MmvdOffset`
-///   (eqs. 133-134). Magnitude is one of `{ 1, 2, 4, 8, 16, 32, 64, 128 }`
-///   with exactly one non-zero component.
-/// * `curr_poc_diff_l0` — `DiffPicOrderCnt(currPic, RefPicList0[refIdxL0])`
-///   from eqs. 586 / 591. Signed: positive when the L0 reference precedes
-///   `currPic` in display order.
-/// * `curr_poc_diff_l1` — `DiffPicOrderCnt(currPic, RefPicList1[refIdxL1])`
-///   from eqs. 587 / 592. Signed; same convention.
-/// * `pred_flag_l0`, `pred_flag_l1` — `predFlagL{0,1}[0][0]` (the
-///   `bool` form). Both true ⇒ bipred branch (eqs. 591-610); exactly
-///   one true ⇒ "Otherwise" branch (eqs. 611-612); both false is a
-///   caller bug — the §8.5.2.3.9 entry never enters the eqs. 591-616
-///   region with both list flags zero.
-///
-/// Output: the post-accumulation `(mMvL0, mMvL1)` (eqs. 613-616). When
-/// `pred_flag_lX == false` the corresponding output equals the input
-/// `mv_lX` unchanged (the spec's `mMvdLX = 0` then `mMvLX += 0`).
-///
-/// Round 223 deliberately keeps this as a pure helper: no `Sps`, no
-/// `Slice`, no merge-candidate-list state. It will be invoked by a future
-/// §8.5.2.3.9 entry point that resolves `mmvd_group_idx` and threads the
-/// POC arithmetic from a populated `RefPicList0 / RefPicList1`.
+/// Apply the offset after MMVD reference reassignment (§8.5.2.3.9).
+/// The signed distances are current POC minus reference POC.
+/// Opposite sides of the current picture reverse the offset on list 1.
+/// An inactive list keeps its input vector.
 pub fn mmvd_apply_bipred_offset(
     mv_l0: MotionVector,
     mv_l1: MotionVector,
@@ -1458,169 +1329,50 @@ pub fn mmvd_apply_bipred_offset(
     pred_flag_l0: bool,
     pred_flag_l1: bool,
 ) -> Result<(MotionVector, MotionVector)> {
-    if !pred_flag_l0 && !pred_flag_l1 {
-        return Err(Error::unsupported(
-            "evc inter: mmvd_apply_bipred_offset called with predFlagL0 == predFlagL1 == 0 (§8.5.2.3.9 eqs. 591-616 require at least one active list)"
-                .to_string(),
-        ));
-    }
-
-    if pred_flag_l0 && pred_flag_l1 {
-        // Bipred branch — eqs. 591-610.
-        let abs_l0 = curr_poc_diff_l0.unsigned_abs() as i32;
-        let abs_l1 = curr_poc_diff_l1.unsigned_abs() as i32;
-
-        let (mut mvd_l0, mut mvd_l1) = if abs_l0 == abs_l1 {
-            // Symmetric — eqs. 593-596.
-            (mmvd_offset, mmvd_offset)
-        } else if abs_l0 > abs_l1 {
-            // L1 closer — eqs. 597-601. mMvdL1 = MmvdOffset; mMvdL0 is the
-            // round-half-up POC scaling of mMvdL1 by (|L1| << 5) / |L0|.
-            let sf = mmvd_dist_scale_factor(abs_l1, abs_l0)?;
-            let mvd_l1 = mmvd_offset;
-            let mvd_l0 = MotionVector {
-                x: mmvd_scale_component(sf, mvd_l1.x),
-                y: mmvd_scale_component(sf, mvd_l1.y),
+    let (d0, d1) = match (pred_flag_l0, pred_flag_l1) {
+        (false, false) => return Err(Error::unsupported("evc MMVD requires an active list")),
+        (true, false) => (mmvd_offset, MotionVector::default()),
+        (false, true) => (MotionVector::default(), mmvd_offset),
+        (true, true) => {
+            // The 2020 equations 597–606 scale the farther offset down.
+            // MMVD_B/C and HMVP_D conformance output requires scaling the
+            // nearer offset, with negative half steps rounded away from zero.
+            let a = i64::from(curr_poc_diff_l0).abs();
+            let b = i64::from(curr_poc_diff_l1).abs();
+            let scaled =
+                |near: i64, far: i64| mmvd_signed_scale_mv(((near << 5) / far) as i32, mmvd_offset);
+            let (d0, mut d1) = match a.cmp(&b) {
+                std::cmp::Ordering::Equal => (mmvd_offset, mmvd_offset),
+                std::cmp::Ordering::Less => (scaled(a, b), mmvd_offset),
+                std::cmp::Ordering::Greater => (mmvd_offset, scaled(b, a)),
             };
-            (mvd_l0, mvd_l1)
-        } else {
-            // L0 closer — eqs. 602-606. Symmetric to case 2.
-            let sf = mmvd_dist_scale_factor(abs_l0, abs_l1)?;
-            let mvd_l0 = mmvd_offset;
-            let mvd_l1 = MotionVector {
-                x: mmvd_scale_component(sf, mvd_l0.x),
-                y: mmvd_scale_component(sf, mvd_l0.y),
-            };
-            (mvd_l0, mvd_l1)
-        };
-
-        // Eqs. 607-610: opposite-side POCs flip the sign of mMvdL1.
-        // currPocDiffL0 * currPocDiffL1 < 0 ⇔ signs of the two POC diffs
-        // disagree (neither is zero — the symmetric branch handled the
-        // zero-magnitude tie, and a single zero would route through that
-        // branch with abs equality).
-        if (curr_poc_diff_l0 < 0) ^ (curr_poc_diff_l1 < 0)
-            && curr_poc_diff_l0 != 0
-            && curr_poc_diff_l1 != 0
-        {
-            mvd_l1 = MotionVector {
-                x: -mvd_l1.x,
-                y: -mvd_l1.y,
-            };
-            // eqs. 607/608 leave mvd_l0 unchanged (`mMvdL0 = mMvdL0`).
-            let _ = &mut mvd_l0;
+            if i64::from(curr_poc_diff_l0) * i64::from(curr_poc_diff_l1) < 0 {
+                d1.x = d1.x.wrapping_neg();
+                d1.y = d1.y.wrapping_neg();
+            }
+            (d0, d1)
         }
-
-        // Eqs. 613-616: mMvLX += mMvdLX with the same wrap16 semantics
-        // shared with eqs. 436/439.
-        Ok((mv_l0.wrapping_add(&mvd_l0), mv_l1.wrapping_add(&mvd_l1)))
-    } else {
-        // One-list-active "Otherwise" branch — eqs. 611-612.
-        // mMvdLX = predFlagLX == 1 ? MmvdOffset : 0
-        let mvd_l0 = if pred_flag_l0 {
-            mmvd_offset
-        } else {
-            MotionVector::default()
-        };
-        let mvd_l1 = if pred_flag_l1 {
-            mmvd_offset
-        } else {
-            MotionVector::default()
-        };
-        Ok((mv_l0.wrapping_add(&mvd_l0), mv_l1.wrapping_add(&mvd_l1)))
-    }
+    };
+    Ok((mv_l0.wrapping_add(&d0), mv_l1.wrapping_add(&d1)))
 }
 
-// =====================================================================
-// §8.5.2.3.9 — Round 229: entry-process signed POC scaling primitives
-//
-// The §8.5.2.3.9 entry process (eqs. 531-590) reassigns the merge
-// candidate's `(refIdxL0, refIdxL1, predFlagL0[0][0], predFlagL1[0][0])`
-// and pre-scales one list's MV against the other when
-// `mmvd_group_idx ∈ { 1, 2 }`. The scaling form that repeats across
-// eqs. 543/544, 552/553, 560/561, 572/573, 581/582, 589/590 is
-//
-//   distScaleFactor = ( currPocDiffNum << 5 ) / currPocDiffDen      [signed]
-//   mMv[k] = Clip3(-32768, 32767,
-//               Sign(distScaleFactor * mMv[k])
-//             * ( ( Abs(distScaleFactor * mMv[k]) + 16 ) >> 5 ))
-//
-// This is arithmetically distinct from the bipred-tail eqs. 600/601/
-// 605/606 form (which uses absolute POC diffs into
-// `mmvd_dist_scale_factor` and plain `(s*v + 16) >> 5`): here the
-// POC diffs flow in **signed**, and the magnitude is scaled with
-// **round-toward-zero** semantics via `Sign(x) * ((Abs(x) + 16) >> 5)`.
-// Negative products therefore round differently from r223's arithmetic
-// right-shift form.
-//
-// Round 229 lands the two shared helpers + the `targetRefIdxL0 ==
-// refIdxL0` magic offset constant (eqs. 547 / 576). The full §8.5.2.3.9
-// entry process (mmvd_group_idx + slice_type dispatch, refIdx /
-// predFlag updates) still waits on the merge-candidate-list builder +
-// `NumRefIdxActive[]` / `RefPicListX` threading that the round-218 /
-// round-223 followups documented.
-// =====================================================================
-
-/// §8.5.2.3.9 eqs. 547 / 576 — "same target ref" P-slice offset.
-///
-/// In the `mmvd_group_idx == 1` / `slice_type == P` branch (eqs. 545-548)
-/// the entry process adds 3 to `mMvL0[0]` when the selected
-/// `targetRefIdxL0 == refIdxL0`. The `mmvd_group_idx == 2` mirror branch
-/// (eqs. 574-577) subtracts 3 instead. The y component is untouched in
-/// both cases.
-///
-/// The constant is exposed so the future §8.5.2.3.9 entry-point can use
-/// the same symbol on both sign sides.
+/// Horizontal displacement for MMVD groups 1 and 2 when a P slice
+/// cannot switch to a different reference.
 pub const MMVD_P_SAME_TARGET_SHIFT: i32 = 3;
 
-/// §8.5.2.3.9 eqs. 542 / 551 / 559 / 571 / 580 / 588 — signed POC-diff
-/// scaling factor used by the entry-process branches:
-///
-/// ```text
-/// distScaleFactor = ( pocDiffNum << 5 ) / pocDiffDen
-/// ```
-///
-/// Both operands flow in **signed** here (unlike `mmvd_dist_scale_factor`
-/// which takes pre-absoluted operands). A zero denominator surfaces
-/// `Error::Unsupported`; the §8.5.2.3.9 sub-branches all guard against
-/// the zero-POC-diff case upstream (the spec enters the scaled form only
-/// after picking a `currPocDiffL0` from a distinct reference picture).
+/// Signed picture distance ratio in units of 1/32 for MMVD group reassignment.
 pub fn mmvd_signed_dist_scale_factor(poc_diff_num: i32, poc_diff_den: i32) -> Result<i32> {
     if poc_diff_den == 0 {
         return Err(Error::unsupported(format!(
             "evc inter: mmvd_signed_dist_scale_factor needs non-zero denominator, got {poc_diff_den} (§8.5.2.3.9 eqs. 542/551/559/571/580/588)"
         )));
     }
-    // Signed left-shift then signed integer division. `i64` widening
-    // avoids overflow when `poc_diff_num` lives near i32 bounds; in
-    // practice POC diffs are tiny but the spec's arithmetic domain is
-    // the same i32 the surrounding equations use.
-    let num = (poc_diff_num as i64) << 5;
-    let den = poc_diff_den as i64;
-    Ok((num / den) as i32)
+    i32::try_from((i64::from(poc_diff_num) << 5) / i64::from(poc_diff_den))
+        .map_err(|_| Error::unsupported("evc MMVD signed scale factor exceeds i32"))
 }
 
-/// §8.5.2.3.9 eqs. 543 / 544 / 552 / 553 / 560 / 561 / 572 / 573 / 581 /
-/// 582 / 589 / 590 — round-toward-zero scaling of one MV component:
-///
-/// ```text
-/// out = Clip3(-32768, 32767,
-///             Sign(distScaleFactor * v)
-///           * ( ( Abs(distScaleFactor * v) + 16 ) >> 5 ))
-/// ```
-///
-/// The `Sign(x) * ((Abs(x) + 16) >> 5)` form is **round-toward-zero**
-/// (symmetric in `±x`) with a half-up bias on the magnitude. The bipred
-/// tail (eqs. 600 / 601 / 605 / 606, round-223 `mmvd_scale_component`)
-/// uses the simpler `Clip3(-32768, 32767, (s * v + 16) >> 5)` arithmetic
-/// right-shift form, which rounds toward `-infinity` for negative
-/// products. For most operand pairs both forms agree, but the symmetric
-/// form is what §8.5.2.3.9 spells out for every entry-process scaling
-/// equation (eqs. 543-590), so we keep it as the literal arithmetic.
-///
-/// Worked example: `s = 32`, `v = -1` ⇒ product `-32`,
-/// `(|−32| + 16) >> 5 = 48 >> 5 = 1`, `Sign(−32) = −1`, result `−1`.
-/// At `s = 32`, `v = 1` the same calculation flips sign back to `+1`.
+/// Scale a signed motion component, rounding half steps away from zero
+/// and clipping to the signed 16-bit motion range.
 pub fn mmvd_signed_scale_component(dist_scale_factor: i32, mv_component: i32) -> i32 {
     let product = (dist_scale_factor as i64).wrapping_mul(mv_component as i64);
     let sign: i64 = match product.cmp(&0) {
@@ -1634,10 +1386,7 @@ pub fn mmvd_signed_scale_component(dist_scale_factor: i32, mv_component: i32) ->
     scaled.clamp(-32768, 32767) as i32
 }
 
-/// §8.5.2.3.9 — scale both axes of an MV with the round-toward-zero
-/// signed form. Convenience wrapper around `mmvd_signed_scale_component`
-/// matching the shape the entry-process sub-branches use (each emits
-/// two eqs., one per axis, with the same `distScaleFactor`).
+/// Apply [`mmvd_signed_scale_component`] to both axes.
 pub fn mmvd_signed_scale_mv(dist_scale_factor: i32, mv: MotionVector) -> MotionVector {
     MotionVector {
         x: mmvd_signed_scale_component(dist_scale_factor, mv.x),
@@ -2640,51 +2389,35 @@ mod tests {
         assert_eq!(out_l1, MotionVector::quarter_pel(-32, 0));
     }
 
-    /// Eqs. 597-601 — `Abs(L0) > Abs(L1)` ⇒ `mMvdL1 = MmvdOffset`,
-    /// `mMvdL0` is scaled by `sf = (|L1| << 5) / |L0|`. With
-    /// `|L0| = 8`, `|L1| = 4`, `MmvdOffset = (64, 0)`, scaled component
-    /// is `((4<<5)/8 * 64 + 16) >> 5 = (16 * 64 + 16) >> 5 = 1040 >> 5
-    /// = 32`. Same-sign POCs, no sign flip.
     #[test]
-    fn round223_bipred_l1_closer_scales_l0() {
-        let mv_l0 = MotionVector::quarter_pel(0, 0);
-        let mv_l1 = MotionVector::quarter_pel(0, 0);
-        let offset = MotionVector::quarter_pel(64, 0);
-        let (out_l0, out_l1) =
-            mmvd_apply_bipred_offset(mv_l0, mv_l1, offset, 8, 4, true, true).unwrap();
-        assert_eq!(out_l0, MotionVector::quarter_pel(32, 0));
-        assert_eq!(out_l1, MotionVector::quarter_pel(64, 0));
+    fn bipred_scales_only_the_nearer_offset() {
+        let zero = MotionVector::default();
+        let x = |v| MotionVector::quarter_pel(v, 0);
+        let apply = |a, b| mmvd_apply_bipred_offset(zero, zero, x(64), a, b, true, true).unwrap();
+        assert_eq!(apply(8, 4), (x(64), x(32)));
+        assert_eq!(apply(4, 8), (x(32), x(64)));
+        assert_eq!(apply(8, -4), (x(64), x(-32)));
+        assert_eq!(apply(-4, 8), (x(32), x(-64)));
     }
 
-    /// Eqs. 602-606 — `Abs(L0) < Abs(L1)` ⇒ `mMvdL0 = MmvdOffset`,
-    /// `mMvdL1` is scaled by `sf = (|L0| << 5) / |L1|`. With `|L0| = 4`,
-    /// `|L1| = 8`, `MmvdOffset = (0, 64)`, scaled y is `((4<<5)/8 * 64
-    /// + 16) >> 5 = 32`.
     #[test]
-    fn round223_bipred_l0_closer_scales_l1() {
-        let mv_l0 = MotionVector::quarter_pel(0, 0);
-        let mv_l1 = MotionVector::quarter_pel(0, 0);
-        let offset = MotionVector::quarter_pel(0, 64);
-        let (out_l0, out_l1) =
-            mmvd_apply_bipred_offset(mv_l0, mv_l1, offset, 4, 8, true, true).unwrap();
-        assert_eq!(out_l0, MotionVector::quarter_pel(0, 64));
-        assert_eq!(out_l1, MotionVector::quarter_pel(0, 32));
+    fn bipred_rounds_negative_half_steps_before_mirroring() {
+        let zero = MotionVector::default();
+        let y = |v| MotionVector::quarter_pel(0, v);
+        assert_eq!(
+            mmvd_apply_bipred_offset(zero, zero, y(-1), 2, -1, true, true).unwrap(),
+            (y(-1), y(1))
+        );
     }
 
-    /// Eqs. 597-601 followed by 607-610 — asymmetric magnitudes with
-    /// opposite POC signs ⇒ the scaled `mMvdL1` is negated.
-    /// `|L0| = 8`, `|L1| = 4`, POC signs differ, `MmvdOffset = (64, 0)`:
-    /// `mMvdL1 = (64, 0)` (raw offset), then negated to `(-64, 0)`;
-    /// `mMvdL0` = scaled = `(32, 0)` (no sign flip on L0).
     #[test]
-    fn round223_bipred_l1_closer_opposite_sign_flips_l1_only() {
-        let mv_l0 = MotionVector::quarter_pel(0, 0);
-        let mv_l1 = MotionVector::quarter_pel(0, 0);
-        let offset = MotionVector::quarter_pel(64, 0);
-        let (out_l0, out_l1) =
-            mmvd_apply_bipred_offset(mv_l0, mv_l1, offset, 8, -4, true, true).unwrap();
-        assert_eq!(out_l0, MotionVector::quarter_pel(32, 0));
-        assert_eq!(out_l1, MotionVector::quarter_pel(-64, 0));
+    fn bipred_accepts_large_poc_distances() {
+        let zero = MotionVector::default();
+        let x = |v| MotionVector::quarter_pel(v, 0);
+        assert_eq!(
+            mmvd_apply_bipred_offset(zero, zero, x(4), i32::MIN, 1 << 30, true, true).unwrap(),
+            (x(4), x(-2))
+        );
     }
 
     /// Eqs. 611-612 — only L0 active. `mMvdL0 = MmvdOffset`, `mMvdL1 =
@@ -2736,37 +2469,15 @@ mod tests {
         assert_eq!(out_l0.x, -32536);
     }
 
-    /// Eqs. 600 / 601 / 605 / 606 — the clip step caps the post-scale
-    /// MV component to signed 16-bit. Force a giant scale factor and
-    /// confirm the clip engages (rather than overflowing into the wrap
-    /// semantics of the eq. 613 accumulation).
     #[test]
-    fn round223_scaled_component_clips_to_signed16() {
-        // sf = (1 << 5) / 1 = 32; mv component = 8000.
-        // raw = (32 * 8000 + 16) >> 5 = 256016 >> 5 = 8000 (fits, identity).
-        // We instead pin clip explicitly:
-        assert_eq!(clip_mvd_component(40000), 32767);
-        assert_eq!(clip_mvd_component(-40000), -32768);
-        assert_eq!(clip_mvd_component(0), 0);
+    fn mmvd_absolute_scale_widens_before_shifting() {
+        assert_eq!(mmvd_dist_scale_factor(i32::MAX, i32::MAX).unwrap(), 32);
+        assert!(mmvd_dist_scale_factor(i32::MAX, 1).is_err());
     }
-
-    /// `mmvd_scale_component` matches eq. 600's `(sf * mv + 16) >> 5`
-    /// form on a worked positive example and on a negative-mv example
-    /// (Rust's arithmetic right-shift on signed types makes the result
-    /// deterministic on both signs).
     #[test]
-    fn round223_scale_component_eq600_form() {
-        // (32 * 100 + 16) >> 5 = 3216 >> 5 = 100. Identity sf = 32.
-        assert_eq!(mmvd_scale_component(32, 100), 100);
-        // (16 * 100 + 16) >> 5 = 1616 >> 5 = 50.5 ⇒ 50 (round-half-up
-        // semantics on positive values give 50 here because 1616 = 50*32
-        // + 16, the round-half-up of 50.5 gives 51 — but the spec's form
-        // is `(x + 16) >> 5` which is "add half, truncate"; with x=1600
-        // we get (1600 + 16) >> 5 = 1616 >> 5 = 50).
-        assert_eq!(mmvd_scale_component(16, 100), 50);
-        // Negative MV: (16 * -100 + 16) >> 5 = (-1584) >> 5 = -50
-        // (arithmetic right shift: -1584 / 32 = -49.5 ⇒ -50 floor).
-        assert_eq!(mmvd_scale_component(16, -100), -50);
+    fn signed_scale_clips_large_products() {
+        assert_eq!(mmvd_signed_scale_component(i32::MAX, 100), 32767);
+        assert_eq!(mmvd_signed_scale_component(i32::MIN, 100), -32768);
     }
 
     /// Cross-check: when the bipred branch enters with all-zero
@@ -2849,10 +2560,16 @@ mod tests {
         assert_eq!(mmvd_signed_dist_scale_factor(0, -4).unwrap(), 0);
     }
 
-    /// Eq. 543 / 544 / 552 / 553 / … symmetric round-toward-zero
-    /// scaling. `sf = 32`, `v = ±1` ⇒ ±1 (magnitude (1+16)>>5 ... no,
-    /// 32*1 = 32, |32|+16 = 48, 48>>5 = 1). `sf = 16`, `v = 2` ⇒
-    /// 32 → (|32|+16)>>5 = 1, sign +1 → +1.
+    #[test]
+    fn signed_mmvd_scale_detects_unrepresentable_ratios() {
+        assert_eq!(
+            mmvd_signed_dist_scale_factor(i32::MIN, i32::MIN).unwrap(),
+            32
+        );
+        assert!(mmvd_signed_dist_scale_factor(i32::MAX, -1).is_err());
+        assert!(mmvd_signed_dist_scale_factor(i32::MIN, 1).is_err());
+    }
+
     #[test]
     fn round229_signed_scale_component_symmetric_in_sign() {
         assert_eq!(mmvd_signed_scale_component(32, 1), 1);
@@ -2941,23 +2658,14 @@ mod tests {
         assert_eq!(MMVD_P_SAME_TARGET_SHIFT, 3);
     }
 
-    /// Differential property: at the half-up rounding boundary the
-    /// symmetric and arithmetic-shift forms can diverge for negative
-    /// products. Eq. 600 (round-223 `mmvd_scale_component`) uses
-    /// `(s*v + 16) >> 5` (arithmetic right shift). Eq. 543 (round-229
-    /// `mmvd_signed_scale_component`) uses `Sign(s*v) * ((|s*v| + 16)
-    /// >> 5)`. For `s = 1`, `v = -1` both forms produce 0:
-    /// arithmetic-shift form `(-1 + 16) >> 5 = 15 >> 5 = 0`; symmetric
-    /// form `Sign(-1) * ((1 + 16) >> 5) = -1 * 0 = 0`. Establish the
-    /// agreement-at-zero baseline; the negative-rounding bias only
-    /// matters for products where `((|p| - 16) / 32)` and
-    /// `((p + 16) / 32)` disagree in sign.
     #[test]
-    fn round229_signed_scale_agreement_at_zero_threshold() {
-        // Both eq. 600 form (mmvd_scale_component) and eq. 543 form
-        // (mmvd_signed_scale_component) agree at the zero crossing.
-        assert_eq!(mmvd_signed_scale_component(1, -1), 0);
-        assert_eq!(mmvd_scale_component(1, -1), 0);
+    fn signed_scale_rounding_is_symmetric_at_zero() {
+        for v in 0..=16 {
+            assert_eq!(
+                mmvd_signed_scale_component(1, v),
+                -mmvd_signed_scale_component(1, -v)
+            );
+        }
     }
 
     // ----------------------------------------------------------------

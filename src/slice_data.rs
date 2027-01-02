@@ -12743,13 +12743,8 @@ mod tests {
         assert_eq!(mv, MotionVector { x: 1, y: 0 }, "base (0,0) + offset (1,0)");
     }
 
-    /// Round 384: with real reference POCs threaded, the §8.5.2.3.9
-    /// bi-pred offset assignment is POC-asymmetric — the nearer list
-    /// takes the full `MmvdOffset` and the farther one the eqs.-599-601
-    /// scaled copy. curr POC 4, L0[0] POC 0 (diff 4), L1[0] POC 2
-    /// (diff 2): |L0| > |L1| → offset (8, 0) rides L1, L0 gets
-    /// `((2·32/4)·8 + 16) >> 5 = 4`. Same-side references (product > 0)
-    /// so no negation.
+    // L0 is twice as far as L1. Both references are in the past,
+    // so both offsets point in the same direction.
     #[test]
     fn round384_admvp_mmvd_poc_scaled_offset() {
         use crate::mmvd_syntax::MmvdDecision;
@@ -12772,16 +12767,8 @@ mod tests {
                 .unwrap();
         let (mv0, _) = p0.expect("L0 present");
         let (mv1, _) = p1.expect("L1 present");
-        assert_eq!(
-            mv1,
-            MotionVector { x: 8, y: 0 },
-            "nearer L1 takes the offset"
-        );
-        assert_eq!(
-            mv0,
-            MotionVector { x: 4, y: 0 },
-            "farther L0 gets the scaled copy"
-        );
+        assert_eq!(mv0, MotionVector { x: 8, y: 0 });
+        assert_eq!(mv1, MotionVector { x: 4, y: 0 });
     }
 
     /// Round 384: `mmvd_group_idx = 1` on a bi-pred base drops L1
