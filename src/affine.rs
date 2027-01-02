@@ -449,6 +449,21 @@ pub fn inherited_cp_mvs(
     ctb_size_y: i32,
     src: NeighbourAffineSource,
 ) -> Vec<ControlPointMv> {
+    let cps = inherited_cp_array(x_cb, y_cb, cb_width, cb_height, num_cp_mv, ctb_size_y, src);
+    cps[..if num_cp_mv == 3 { 3 } else { 2 }].to_vec()
+}
+
+/// Fixed storage for the decoder. An unused third control point stays zero.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inherited_cp_array(
+    x_cb: i32,
+    y_cb: i32,
+    cb_width: u32,
+    cb_height: u32,
+    num_cp_mv: u32,
+    ctb_size_y: i32,
+    src: NeighbourAffineSource,
+) -> [ControlPointMv; 3] {
     let n_nb_h = src.n_nb_h as i32;
     // isCTUboundary: the neighbour's bottom edge is on a CTB boundary AND
     // is exactly the current block's top edge.
@@ -497,28 +512,28 @@ pub fn inherited_cp_mvs(
     let cb_h = cb_height as i32;
 
     // eqs. 756-761 — project onto the current control points.
-    let mut cps = Vec::with_capacity(num_cp_mv as usize);
+    let mut cps = [MotionVector::default(); 3];
     // cpMvLX[0] (eqs. 756/757).
-    cps.push(MotionVector {
+    cps[0] = MotionVector {
         x: mv_scale_hor + d_hor_x * dx + d_hor_y * dy,
         y: mv_scale_ver + d_ver_x * dx + d_ver_y * dy,
-    });
+    };
     // cpMvLX[1] (eqs. 758/759): + cbWidth in the horizontal projection.
-    cps.push(MotionVector {
+    cps[1] = MotionVector {
         x: mv_scale_hor + d_hor_x * (dx + cb_w) + d_hor_y * dy,
         y: mv_scale_ver + d_ver_x * (dx + cb_w) + d_ver_y * dy,
-    });
+    };
     if num_cp_mv == 3 {
         // cpMvLX[2] (eqs. 760/761): + cbHeight in the vertical projection.
-        cps.push(MotionVector {
+        cps[2] = MotionVector {
             x: mv_scale_hor + d_hor_x * dx + d_hor_y * (dy + cb_h),
             y: mv_scale_ver + d_ver_x * dx + d_ver_y * (dy + cb_h),
-        });
+        };
     }
 
     // eqs. 762/763 — §8.5.3.10 rightShift=7 rounding, then Clip3.
     const C: i32 = 1 << 15;
-    for cp in &mut cps {
+    for cp in &mut cps[..if num_cp_mv == 3 { 3 } else { 2 }] {
         let r = round_motion_vector(*cp, 7, 0);
         cp.x = r.x.clamp(-C, C - 1);
         cp.y = r.y.clamp(-C, C - 1);

@@ -57,7 +57,7 @@
 //! [`crate::tmvp`]) and supplies it as the corner's [`CornerMv`], so this
 //! module's corner logic is uniform over spatial and temporal sources.
 
-use crate::affine::{ControlPointMv, NeighbourAffineSource, inherited_cp_mvs};
+use crate::affine::{ControlPointMv, NeighbourAffineSource, inherited_cp_array};
 use crate::inter::MotionVector;
 use crate::merge::NeighbourMv;
 use crate::neighbour::AvailLr;
@@ -179,7 +179,7 @@ pub struct AffineCorners {
 
 /// One inherited-affine neighbour for §8.5.3.2 / §8.5.3.5: an
 /// affine-coded neighbour block whose corner MVs project (via §8.5.3.3
-/// [`inherited_cp_mvs`]) onto the current block's control points.
+/// [`crate::affine::inherited_cp_mvs`]) onto the current block's control points.
 ///
 /// `available_flag` is the §8.5.3.2-step-3 `availableFlagBLK` (the
 /// neighbour is §6.4.3-available **and** `MotionModelIdc > 0`). The two
@@ -207,7 +207,7 @@ pub struct AffineNeighbour {
 
 impl AffineNeighbour {
     /// Project this inherited neighbour into an [`AffineCand`] for the
-    /// current block via §8.5.3.3 [`inherited_cp_mvs`] per active list.
+    /// current block via §8.5.3.3 [`crate::affine::inherited_cp_mvs`] per active list.
     ///
     /// `numCpMv` is the neighbour's `motion_model_idc + 1` (§8.5.3.2
     /// step-5). The current block's CPMVs are derived independently for
@@ -225,11 +225,8 @@ impl AffineNeighbour {
             if !used {
                 return AffineListMv::absent();
             }
-            let cps = inherited_cp_mvs(x_cb, y_cb, cb_width, cb_height, num_cp_mv, ctb_size_y, src);
-            let mut cp_mv = [MotionVector::default(); 3];
-            for (i, c) in cps.iter().enumerate().take(3) {
-                cp_mv[i] = *c;
-            }
+            let cp_mv =
+                inherited_cp_array(x_cb, y_cb, cb_width, cb_height, num_cp_mv, ctb_size_y, src);
             AffineListMv {
                 pred_flag: true,
                 ref_idx,
@@ -843,33 +840,46 @@ pub fn build_affine_merge_cand_list(
     cb_height: u32,
     ctb_size_y: i32,
 ) -> Vec<AffineCand> {
-    let mut list: Vec<AffineCand> = Vec::with_capacity(AFFINE_MERGE_CANDIDATES);
+    affine_merge_candidates(
+        inherited,
+        || *corners,
+        slice_is_b,
+        x_cb,
+        y_cb,
+        cb_width,
+        cb_height,
+        ctb_size_y,
+    )
+    .collect()
+}
 
-    // Step 7 — inherited (model-based) candidates.
-    for nb in inherited.iter() {
-        if list.len() >= AFFINE_MERGE_CANDIDATES {
-            break;
-        }
-        if nb.available_flag {
-            list.push(nb.as_affine_cand(x_cb, y_cb, cb_width, cb_height, ctb_size_y));
-        }
-    }
-
-    // Step 7 (continued) — constructed candidates Const1..Const6.
-    let consts = constructed_merge_candidates(corners, cb_width, cb_height);
-    for c in consts.into_iter().flatten() {
-        if list.len() >= AFFINE_MERGE_CANDIDATES {
-            break;
-        }
-        list.push(c);
-    }
-
-    // Step 9 — zero-CPMV tail.
-    while list.len() < AFFINE_MERGE_CANDIDATES {
-        list.push(AffineCand::zero(slice_is_b));
-    }
-
-    list
+/// The decoder stops at the selected index. In particular, an inherited
+/// candidate needs neither the temporal corners nor the constructed list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn affine_merge_candidates<'a>(
+    inherited: &'a InheritedNeighbours,
+    corners: impl FnOnce() -> AffineCorners + 'a,
+    slice_is_b: bool,
+    x_cb: i32,
+    y_cb: i32,
+    cb_width: u32,
+    cb_height: u32,
+    ctb_size_y: i32,
+) -> impl Iterator<Item = AffineCand> + 'a {
+    let inherited = inherited
+        .iter()
+        .filter(|nb| nb.available_flag)
+        .map(move |nb| nb.as_affine_cand(x_cb, y_cb, cb_width, cb_height, ctb_size_y));
+    let constructed = std::iter::once_with(move || {
+        constructed_merge_candidates(&corners(), cb_width, cb_height)
+            .into_iter()
+            .flatten()
+    })
+    .flatten();
+    inherited
+        .chain(constructed)
+        .chain(std::iter::repeat(AffineCand::zero(slice_is_b)))
+        .take(AFFINE_MERGE_CANDIDATES)
 }
 
 /// §8.5.3.2 step-after-9 — project a decoded `affine_merge_idx` into the
@@ -1014,68 +1024,37 @@ pub fn build_affine_mvp_cand_list(
     cb_height: u32,
     ctb_size_y: i32,
 ) -> [[ControlPointMv; 3]; 2] {
-    let mut list: Vec<[ControlPointMv; 3]> = Vec::with_capacity(2);
-
-    let project = |src: NeighbourAffineSource| -> [ControlPointMv; 3] {
-        let cps = inherited_cp_mvs(x_cb, y_cb, cb_width, cb_height, num_cp_mv, ctb_size_y, src);
-        let mut out = [MotionVector::default(); 3];
-        for (i, c) in cps.iter().enumerate().take(3) {
-            out[i] = *c;
-        }
-        out
-    };
-
-    // Step 4 — first matched group-A neighbour.
-    if let Some(nb) = neigh.group_a.iter().find(|n| n.matched)
-        && list.len() < 2
-    {
-        list.push(project(nb.src));
-    }
-
-    // Step 5 — first matched group-B neighbour.
-    if let Some(nb) = neigh.group_b.iter().find(|n| n.matched)
-        && list.len() < 2
-    {
-        list.push(project(nb.src));
-    }
-
-    // Step 6 — first matched group-C neighbour (only while < 2).
-    if list.len() < 2
-        && let Some(nb) = neigh.group_c.iter().find(|n| n.matched)
-    {
-        list.push(project(nb.src));
-    }
-
-    // Step 7 — constructed predictor (only while < 2 AND numCpMvpCand == 0).
-    if list.len() < 2 && list.is_empty() && constructed.0 {
-        list.push(constructed.1);
-    }
-
-    // Step 8 — per-corner translational fill, cpIdx = 2..0 (with the
-    // cpIdx-2 → cpIdx-3 redirect when corner 2 unavailable).
-    for cp_idx_raw in (0..=2).rev() {
-        if list.len() >= 2 {
-            break;
-        }
-        // eq.-before-859: if cpIdx == 2 and availableFlag[2] == 0, use 3.
-        let cp_idx = if cp_idx_raw == 2 && !corner_avail[2] {
-            3
-        } else {
-            cp_idx_raw
-        };
-        if corner_avail[cp_idx] {
-            let mv = corner_mv[cp_idx];
-            // eqs. 859-861 — replicate across all control points.
-            list.push([mv, mv, mv]);
+    let mut list = [[MotionVector::default(); 3]; 2];
+    let mut n = 0;
+    for group in [&neigh.group_a[..], &neigh.group_b[..], &neigh.group_c[..]] {
+        if let Some(nb) = group.iter().find(|nb| nb.matched) {
+            list[n] = inherited_cp_array(
+                x_cb, y_cb, cb_width, cb_height, num_cp_mv, ctb_size_y, nb.src,
+            );
+            n += 1;
+            if n == list.len() {
+                return list;
+            }
         }
     }
-
-    // Step 9 — zero-CPMV fill to 2.
-    while list.len() < 2 {
-        list.push([MotionVector::default(); 3]);
+    if n == 0 && constructed.0 {
+        list[0] = constructed.1;
+        n = 1;
     }
 
-    [list[0], list[1]]
+    // Complete the predictor pair with constant motion at the available
+    // corners in step 8 order. Any unfilled slots keep the zero predictor.
+    let lower = if corner_avail[2] { 2 } else { 3 };
+    for i in [lower, 1, 0] {
+        if corner_avail[i] {
+            list[n] = [corner_mv[i]; 3];
+            n += 1;
+            if n == list.len() {
+                break;
+            }
+        }
+    }
+    list
 }
 
 /// §8.5.3.5 eq. 867 + §8.5.3.1 eqs. 688-691 — the AMVP affine
@@ -1315,6 +1294,17 @@ mod tests {
             ..nb
         };
         let inherited: InheritedNeighbours = [nb, nb, absent, absent, absent];
+        let mut lazy = affine_merge_candidates(
+            &inherited,
+            || panic!("inherited candidate must not probe corners"),
+            false,
+            32,
+            32,
+            16,
+            16,
+            128,
+        );
+        assert_eq!(lazy.nth(1).unwrap().l0.cp_mv[0], mv(4, 4));
         // A full Const5 available (corners 0,1 L0).
         let mut corners = AffineCorners::default();
         corners.corner[0] = corner(true, true, 0, mv(10, 20));

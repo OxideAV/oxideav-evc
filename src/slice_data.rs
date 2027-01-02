@@ -5143,30 +5143,32 @@ fn admvp_affine_merge_motion(
         pic_height_in_luma_samples: inputs.walk.pic_height as i32,
     };
     let lr = admvp_avail_lr(side_info, x0 as i32, y0 as i32, n_cb_w as i32);
-    let corners = crate::affine_cand::resolve_affine_corners_with_poc(
-        x0 as i32,
-        y0 as i32,
-        n_cb_w,
-        n_cb_h,
-        lr,
-        inputs.slice_is_b,
-        inputs.walk.ctb_log2_size_y,
-        bounds,
-        |xn, yn| merge_neighbour_mv_from_grid(side_info, xn, yn),
-        |x_col, y_col| {
-            let col = inputs.col_pic.as_ref()?;
-            let &r0 = inputs.pocs.ref_pocs_l0.first()?;
-            let cell = col.cell_at(x_col, y_col, source);
-            let poc = crate::tmvp::PocInputs {
-                curr_poc: inputs.pocs.curr_poc,
-                ref_l0_poc: r0,
-                ref_l1_poc: inputs.pocs.ref_pocs_l1.first().copied().unwrap_or(r0),
-                col_pic_poc: col.col_poc,
-            }
-            .derive(cell.col_ref_l0_poc, cell.col_ref_l1_poc);
-            Some((cell.mv, poc))
-        },
-    );
+    let corners = || {
+        crate::affine_cand::resolve_affine_corners_with_poc(
+            x0 as i32,
+            y0 as i32,
+            n_cb_w,
+            n_cb_h,
+            lr,
+            inputs.slice_is_b,
+            inputs.walk.ctb_log2_size_y,
+            bounds,
+            |xn, yn| merge_neighbour_mv_from_grid(side_info, xn, yn),
+            |x_col, y_col| {
+                let col = inputs.col_pic.as_ref()?;
+                let &r0 = inputs.pocs.ref_pocs_l0.first()?;
+                let cell = col.cell_at(x_col, y_col, source);
+                let poc = crate::tmvp::PocInputs {
+                    curr_poc: inputs.pocs.curr_poc,
+                    ref_l0_poc: r0,
+                    ref_l1_poc: inputs.pocs.ref_pocs_l1.first().copied().unwrap_or(r0),
+                    col_pic_poc: col.col_poc,
+                }
+                .derive(cell.col_ref_l0_poc, cell.col_ref_l1_poc);
+                Some((cell.mv, poc))
+            },
+        )
+    };
     // §8.5.3.2 steps 2-4 use the same neighbour availability as the
     // corner scan, including right-first partitions.
     let nb_pos =
@@ -5178,9 +5180,9 @@ fn admvp_affine_merge_motion(
         inherited[slot] = affine_neighbour_from_grid(side_info, xn, yn);
     }
     prune_inherited_neighbours(&mut inherited);
-    let list = crate::affine_cand::build_affine_merge_cand_list(
+    let mut candidates = crate::affine_cand::affine_merge_candidates(
         &inherited,
-        &corners,
+        corners,
         inputs.slice_is_b,
         x0 as i32,
         y0 as i32,
@@ -5188,10 +5190,9 @@ fn admvp_affine_merge_motion(
         n_cb_h,
         1i32 << inputs.walk.ctb_log2_size_y,
     );
-    let cand = crate::affine_cand::select_affine_merge_candidate(&list, affine_merge_idx as usize)
-        .ok_or_else(|| {
-            Error::invalid("evc admvp affine-merge: affine_merge_idx past candidate list")
-        })?;
+    let cand = candidates.nth(affine_merge_idx as usize).ok_or_else(|| {
+        Error::invalid("evc admvp affine-merge: affine_merge_idx past candidate list")
+    })?;
     let active = |lm: crate::affine_cand::AffineListMv| {
         (lm.pred_flag && lm.ref_idx >= 0).then_some((lm.ref_idx as u32, lm.cp_mv))
     };
